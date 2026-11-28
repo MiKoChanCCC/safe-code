@@ -755,6 +755,7 @@ if sys.stdin.buffer.read(1) == b'\r':
 
         entry = SimpleNamespace(pw_name='fixture',pw_dir=str(home))
         with (patch.object(Path, 'stat', stat),
+              patch.object(agent, 'STATE', folder),
               patch.object(agent, 'API_DIRECTORY', app), patch.object(agent, 'API_UNIT', api),
               patch.object(agent, 'CLOUD_UNIT', cloud_unit), patch.object(agent, 'cleanup_paths'),
               patch.object(agent, 'managed_service'), patch.object(agent, 'run', side_effect=run),

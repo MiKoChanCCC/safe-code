@@ -1011,7 +1011,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       repairStart.textContent=cleanup?'继续卸载':'开始重装';
       repairStart.classList.toggle('danger',cleanup);
     }
-    repairCleanup.onchange=renderRepairScope;
+    repairCleanup.onchange=()=>{
+      if(repairCleanup.checked)repairCloud.checked=false;
+      renderRepairScope();
+    };
     function setRepairBusy(value){
       repairing=value;
       repairStart.disabled=value;
