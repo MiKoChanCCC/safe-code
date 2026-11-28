@@ -376,6 +376,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         foreach(var h in new[]{"anthropic-version","anthropic-beta","x-claude-code-session-id"})
             if(ctx.Request.Headers.TryGetValue(h,out var v))req.Headers.TryAddWithoutValidation(h,v.ToArray());
+        if (path == "/v1/messages")
+            req.Headers.Add("X-SafeCode-Portable-History", "1");
         Guid? desktopSession = null;
         string? desktopTurn = null;
         var requestStarted = DateTimeOffset.UtcNow;
@@ -723,6 +725,19 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return canonical;
     }
 
+    private string DeviceHistoryOrganization(string library,string previous)
+    {
+        var marker=Path.Combine(dataDirectory,"desktop-history-organization");
+        var organization=File.Exists(marker)?File.ReadAllText(marker):previous;
+        if(!Guid.TryParse(organization,out var parsed)||parsed==Guid.Empty)
+            throw new IOException("无法读取本机会话标识。");
+        organization=parsed.ToString("D");
+        if(!File.Exists(marker))WriteProfileFile(marker,Encoding.UTF8.GetBytes(organization));
+        DesktopWebHistory.MergeLocalHistory(Path.GetDirectoryName(library)!,organization,
+            ReadEntries().Select(entry=>entry.HistoryOrganization).OfType<string>());
+        return organization;
+    }
+
     internal static bool ApplyHistoryOrganization(JsonObject profile,string organization)
     {
         if(ProfileText(profile,"deploymentOrganizationUuid")==organization&&
@@ -1056,25 +1071,22 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(relay.Port!=saved.Port)
                 throw new InvalidOperationException("本机网关连接已中断，请重新启用接入后再打开 Claude Desktop。");
             var library=Library(saved);
-            var organization=OperatingSystem.IsMacOS()?BindHistoryOrganization(saved.Remote,saved):null;
+            var source=BindHistoryOrganization(saved.Remote,saved);
+            var organization=DeviceHistoryOrganization(library,source);
             var profile=PrepareProfile(library,saved.Profile,saved.Port,saved.Local,organization);
-            organization??=ProfileText(profile,"deploymentOrganizationUuid");
             await relay.Connection.CheckDeviceAsync(true,ct);
             var (models,classifier)=await ReadLaunchCatalogAsync(saved.Port,saved.Local,ct);
             saved=UpdateModelCatalog(saved,profile,models,classifier);
-            if(syncHistory&&(organization!=null || saved.Device!=null))
+            if(syncHistory)
             {
                 var userData=Path.GetDirectoryName(library)!;
                 using var time=CancellationTokenSource.CreateLinkedTokenSource(ct);
                 time.CancelAfter(TimeSpan.FromMinutes(10));
                 if(saved.Device!=null)
                     await DesktopWebHistory.SyncFollowupsAsync(relay.Client,userData,
-                        organization??ProfileText(profile,"deploymentOrganizationUuid"),time.Token);
-                if(organization!=null)
-                {
-                    var fallback=ProfileText(profile["inferenceModels"]![0]!.AsObject(),"name")!;
-                    await DesktopWebHistory.SyncAsync(relay.Client,userData,dataDirectory,organization,fallback,time.Token,unprotect);
-                }
+                        organization,time.Token);
+                var fallback=ProfileText(profile["inferenceModels"]![0]!.AsObject(),"name")!;
+                await DesktopWebHistory.SyncAsync(relay.Client,userData,dataDirectory,organization,fallback,time.Token,unprotect,source);
             }
             if(OperatingSystem.IsWindows())
             {
@@ -1255,7 +1267,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     " 已被占用。请先退出占用该端口的程序，再恢复接入。",error);
             }
             Action? undoPolicy=null,undoLegacyPolicy=null;
-            string historyOrganization;
+            string historyOrganization,historySource;
             bool profileWritten=false,metaWritten=false;
             try
             {
@@ -1266,7 +1278,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     ["deploymentMode"]="3p",["disableDeploymentModeChooser"]=true,["deploymentDisplayName"]="SafeCode",
                     ["inferenceModels"]=models,["modelDiscoveryEnabled"]=false,["autoModeEnabled"]=true,
                     ["codeDefaultPermissionMode"]="auto",["inferenceGatewayAutoModeServerChecks"]=false,["chatTabEnabled"]=true};
-                historyOrganization=BindHistoryOrganization(t,previous,device!=null);
+                historySource=BindHistoryOrganization(t,previous,device!=null);
+                historyOrganization=DeviceHistoryOrganization(lib,historySource);
                 ApplyHistoryOrganization(profile,historyOrganization);
                 if(classifier!=null)SetClassifier(profile,classifier);
                 if(OperatingSystem.IsWindows())
@@ -1308,7 +1321,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(oldRelay!=null)await oldRelay.DisposeAsync();
             if(device!=null)
                 next.StartHistory(token=>DesktopWebHistory.PrefetchAsync(next.Client,Path.GetDirectoryName(lib)!,
-                    dataDirectory,historyOrganization,protect,token));
+                    dataDirectory,historyOrganization,protect,token,historySource));
             return Status();
         }
         catch(Exception error)when(IsProfileAccessError(error)){throw ProfileError(error);}
@@ -1453,7 +1466,9 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(Configured)
             {
                 var s=Load();
-                BindHistoryOrganization(s.Remote,s);
+                var history=BindHistoryOrganization(s.Remote,s);
+                if(!File.Exists(Path.Combine(dataDirectory,"desktop-history-organization")))
+                    DeviceHistoryOrganization(Library(s),history);
                 if(s.Device is {} binding)
                 {
                     if(!s.UnbindPending)

@@ -39,6 +39,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 MAX_REQUEST = 8 * 1024 * 1024
 MAX_MESSAGES_REQUEST = 64 * 1024 * 1024
@@ -827,11 +828,8 @@ def gateway_activity_block(block):
             and isinstance(marker, str) and re.fullmatch(r'srvtoolu_sc[0-9a-f]{32}', marker) is not None)
 
 
-def history_signature(messages, scope):
-    if not scope:
-        return signature(messages)
+def visible_history(messages):
     # Desktop can refresh its context reminders or omit private thinking when it resends history.
-    clean = []
     for msg in messages:
         visible = []
         for item in blocks(msg['content']):
@@ -844,8 +842,29 @@ def history_signature(messages, scope):
                 item['text'] = value
             visible.append(item)
         if visible:
-            clean.append({'role':msg['role'], 'content':visible})
-    return signature(clean)
+            yield {'role':msg['role'], 'content':visible}
+
+
+def history_signature(messages, scope):
+    return signature(visible_history(messages) if scope else messages)
+
+
+def history_prefixes(messages):
+    """Index the normal history signatures in one pass."""
+    prefixes = {}
+    digest = hashlib.sha256(b'[')
+    empty = True
+    encode = json.JSONEncoder(sort_keys=True, ensure_ascii=False).encode
+    for index, message in enumerate(messages, 1):
+        for row in normalized(visible_history((message,))):
+            if not empty:
+                digest.update(b', ')
+            digest.update(encode(row).encode())
+            empty = False
+        current = digest.copy()
+        current.update(b']')
+        prefixes[current.hexdigest()] = index
+    return prefixes
 
 
 DESKTOP_INTERRUPTIONS = frozenset(('[Request interrupted by user]', '[Request interrupted by user for tool use]'))
@@ -2484,6 +2503,8 @@ class ActiveCloudCliTurn:
 
 class CloudCliBackend:
     project_lock = threading.Lock()
+    portable_lock = threading.Lock()
+    portable_turns = WeakValueDictionary()
 
     def __init__(self, directory, config, device=None):
         self.config = config
@@ -2492,6 +2513,7 @@ class CloudCliBackend:
         self.desktop_policy = None
         self.desktop_key = None
         self.desktop_key_note = None
+        self.portable_sources = None
         self.parallel = False
         self.active_conversations = {}
         self.active_lock = threading.Lock()
@@ -2520,6 +2542,7 @@ class CloudCliBackend:
         authority = [config['port'], identity['apiKey'], config['projectPath'],
                      (config['hostControl'] or {}).get('clientId')]
         binding = hashlib.sha256(json.dumps(authority).encode()).hexdigest()
+        self.upstream_binding = binding
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS upstream_scopes (binding TEXT PRIMARY KEY, scope TEXT NOT NULL)')
             db.execute('INSERT OR IGNORE INTO upstream_scopes VALUES (?,?)', (binding,legacy_scope))
@@ -2843,14 +2866,51 @@ class CloudCliBackend:
             pass
         return cwd
 
-    def desktop_project_identity(self, cwd):
+    def desktop_project_identity(self, cwd, *, portable=False, key=None):
         machine = self.device.get('workspace_machine') if self.device else None
-        if not (machine and self.desktop_key and self.config.get('desktopQuestions') and self.allowed_workspace(cwd)):
+        key = key or self.desktop_key
+        if not (machine and key and self.config.get('desktopQuestions') and self.allowed_workspace(cwd)):
             return None
         folder = cwd.as_posix().casefold() if cwd.drive else cwd.as_posix()
-        return hashlib.sha256(json.dumps(['desktop-project-v1', self.desktop_key, machine, folder]).encode()).hexdigest()
+        parts = ['desktop-project-v2', machine, folder] if portable else ['desktop-project-v1', key, machine, folder]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
-    def project_for_directory(self, cwd):
+    def portable_databases(self):
+        yield self.desktop_key, self.path
+        if self.portable_sources:
+            yield from self.portable_sources()
+
+    @contextmanager
+    def portable_slot(self, scope):
+        identity = (self.path.parent.parent, self.device['workspace_machine'], scope)
+        with self.portable_lock:
+            lock = self.portable_turns.get(identity)
+            if lock is None:
+                lock = self.portable_turns[identity] = threading.Lock()
+        if not lock.acquire(blocking=False):
+            raise CloudCliError('这条桌面对话仍在当前网关执行，请等待后重试。', 409)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def portable_project_path(self, cwd, root):
+        portable_bucket = root/self.desktop_project_identity(cwd, portable=True)
+        candidates = {}
+        for key, path in self.portable_databases():
+            if not path.is_file():
+                continue
+            bucket = root/self.desktop_project_identity(cwd, key=key)
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+                for saved_path, project_id in db.execute('SELECT path,project_id FROM desktop_projects'):
+                    if Path(saved_path).parent in (bucket, portable_bucket):
+                        candidates[saved_path] = project_id
+        if candidates:
+            return next((row['path'] for row in self.managed_projects()
+                         if candidates.get(row['path']) == row['project_id']), None)
+        return None
+
+    def project_for_directory(self, cwd, *, portable=False):
         project, workspace = self.default_project()
         host = self.config['hostControl']
         adaptive = host is not None and 'projectWorkspaces' in host
@@ -2861,14 +2921,14 @@ class CloudCliBackend:
         folder = cwd.as_posix() if cwd is not None else None
         if cwd is not None and cwd.drive:
             folder = folder.casefold()
-        automatic = self.desktop_project_identity(cwd)
+        automatic = self.desktop_project_identity(cwd, portable=portable)
         identity = automatic or hashlib.sha256(json.dumps([device, folder]).encode()).hexdigest()
         # CloudCLI uses the basename as the initial display name. Keep the
         # identity in a separate component so equally named folders stay distinct.
         label = cwd.name.encode()[:160].decode('utf-8', errors='ignore').strip() if cwd is not None else 'Desktop Chat'
         if not label or label in ('.', '..'):
             label = 'Desktop project'
-        if automatic:
+        if automatic and not portable:
             def component(value, fallback):
                 value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', value)
                 return value.encode()[:72].decode('utf-8', errors='ignore').strip(' .') or fallback
@@ -2877,9 +2937,13 @@ class CloudCliBackend:
             key_label = component((self.desktop_key_note() if self.desktop_key_note else '') or '',
                                   'Key-'+self.desktop_key[:8])
             label = ' · '.join((hostname, key_label, component(cwd.name, 'Desktop project')))
-        elif self.device:
+        elif self.device and not portable:
             label += ' · '+self.device['alias']
         root = Path.home()/CLOUDCLI_CONFIG.parent/'cloudcli-projects'
+        if portable and automatic:
+            previous = self.portable_project_path(cwd, root)
+            if previous is not None:
+                return previous, self.allowed_workspace(cwd)
         bucket = root/identity
         try:
             for directory in (root.parent, root, bucket):
@@ -3984,6 +4048,65 @@ class CloudCliBackend:
         original = partial_history if missing else partial_history[:-1]
         return history_signature([*original, reply], 'cloudcli')
 
+    def imported_history_gap(self, session, messages):
+        # Match a unique last web user message before transporting later desktop turns.
+        head = self.history_users(session)
+        if not head:
+            return 0
+        users = [(index, '\n'.join(part['text'] for part in blocks(message['content'])
+                                  if part.get('type') == 'text').strip())
+                 for index, message in enumerate(messages) if message['role'] == 'user']
+        latest = head[-1]['content'].strip()
+        matches = [index for index, (_, text) in enumerate(users) if text == latest]
+        if len(matches) != 1:
+            raise CloudCliHistoryMismatch('网页原会话已更新，请重新打开桌面端同步后继续。', 409)
+        following = matches[0]+1
+        return users[following][0] if following < len(users) else None
+
+    def portable_binding(self, scope, messages, bindings, imported_session=None):
+        prefixes = history_prefixes(messages)
+        best = None
+        furthest = 0
+        sources = list(self.portable_databases())
+        for _, path in sources:
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+                source = db.execute('SELECT scope FROM upstream_scopes WHERE binding=?', (self.upstream_binding,)).fetchone()
+                if not source:
+                    continue
+                namespace = source[0]+':'+scope
+                pending = db.execute('SELECT 1 FROM requests JOIN request_operations USING(identity) '
+                                     'WHERE scope=? AND pending=1 UNION ALL '
+                                     'SELECT 1 FROM question_receipts WHERE scope=? LIMIT 1', (namespace, namespace))
+                if pending.fetchone():
+                    raise CloudCliError('请先在网页端核对这条对话上一轮的执行状态。', 409)
+                rows = db.execute('SELECT s.history,s.session,p.project,p.workspace,t.model,t.tip_anchor '
+                                  'FROM sessions s JOIN session_projects p USING(session) '
+                                  'LEFT JOIN session_state t USING(scope,session) '
+                                  'LEFT JOIN imported_session_receipts i ON i.scope=s.scope AND i.session=s.session '
+                                  'WHERE s.scope=? AND (i.session IS NULL OR i.session=?) ORDER BY s.created DESC',
+                                  (namespace, imported_session))
+                for history, session, project, workspace, model, anchor in rows:
+                    end = prefixes.get(history, 0)
+                    if end <= furthest:
+                        continue
+                    if not workspace:
+                        if workspace != '' or (session != imported_session and
+                                               not any(item['path'] == project for item in bindings)):
+                            continue
+                    else:
+                        path_type = PureWindowsPath if self.device['platform'] == 'windows' else PurePosixPath
+                        cwd = path_type(workspace)
+                        allowed = {self.desktop_project_identity(cwd, key=key) for key, _ in sources}
+                        allowed.add(self.desktop_project_identity(cwd, portable=True))
+                        if (Path(project).parent.name not in allowed or Path(project).parent.parent !=
+                                Path.home()/CLOUDCLI_CONFIG.parent/'cloudcli-projects'):
+                            continue
+                    best = session, project, workspace, model, anchor
+                    furthest = end
+        return best, furthest
+
     def session_binding(self, db, namespace, prefix, position, compact_context, interrupted_prefixes=(),
                         partial_history=None, legacy_prefix=None):
         fields = ('SELECT DISTINCT sessions.session, project, workspace, model, tip_anchor FROM sessions '
@@ -4559,6 +4682,8 @@ class CloudCliBackend:
         if not messages or messages[-1]['role'] != 'user':
             raise CloudCliError('CloudCLI messages must end with a user task', 400)
         scope = conversation_scope(data, session_header)
+        portable = bool(scope and self.portable_sources and self.config.get('desktopQuestions')
+                        and data.get('_safeCodePortableHistory') is True)
         interrupted_prefixes = []
         partial_history = None
         stopped_requests = ()
@@ -4681,7 +4806,7 @@ class CloudCliBackend:
         conversation = namespace if scope else before if len(messages) > 1 else identity
         history = history_signature(messages, 'cloudcli') if scope and stream is not None else None
         with (self.conversation_slot(conversation, history, stopped_requests, stream) as active_turn,
-              self.configuration_lock()):
+              self.portable_slot(scope) if portable else nullcontext(), self.configuration_lock()):
             paused = self.paused_turns.get(namespace)
             if paused is not None:
                 if paused.request == identity:
@@ -4743,8 +4868,8 @@ class CloudCliBackend:
                 compact_context = desktop_compact_context(messages[:-1]) if scope else None
                 saved = self.closed_question_binding(db, namespace, interrupted_prefixes) if interrupted_prefixes else None
                 edit = None
-                recovering = False
-                imported = self.imported_session(db, namespace, scope, developer)
+                restore_from = None
+                imported = self.imported_session(db, namespace, scope, developer) if not portable or developer else None
                 bindings = self.project_bindings() if self.project_bindings is not None else []
                 synced_import = False
                 if imported is not None:
@@ -4757,10 +4882,12 @@ class CloudCliBackend:
                             raise CloudCliHistoryMismatch('请从桌面打开已导入的网页历史再发送。', 409)
                         saved = (imported_id, imported_path, '', None, None)
                     self.verify_imported_session(project_id, imported_path, imported_id)
+                    if portable and saved is not None and synced_import:
+                        restore_from = self.imported_history_gap(imported_id, messages[:-1])
                     if any(item.get('sessionId') == imported_id and item.get('background') is not True
                            for item in self.running_sessions() if isinstance(item, dict)):
                         raise CloudCliError('网页原会话正在执行，请等当前回复结束再发送。', 409)
-                may_restore = (imported is None and not raw and manager.restore_desktop_history and position
+                may_restore = (imported is None and (portable or not raw) and manager.restore_desktop_history and position
                             and not db.execute('SELECT 1 FROM requests JOIN request_operations USING(identity) '
                                                'WHERE scope=? AND pending=1 LIMIT 1', (namespace,)).fetchone()
                             and not db.execute('SELECT 1 FROM question_receipts WHERE scope=?', (namespace,)).fetchone())
@@ -4771,7 +4898,14 @@ class CloudCliBackend:
                         saved, edit = self.session_binding(db, namespace, before, position, compact_context,
                                                            (*interrupted_prefixes,*followup_prefixes), partial_history, legacy_prefix)
                     except (CloudCliHistoryMismatch, CloudCliSessionMissing):
-                        if synced_import and position:
+                        if synced_import and position and portable:
+                            saved, matched = self.portable_binding(scope, messages[:-1], bindings, imported_id)
+                            if saved and saved[0] == imported_id:
+                                restore_from = matched if matched < position else None
+                            else:
+                                restore_from = self.imported_history_gap(imported_id, messages[:-1])
+                                saved = (imported_id, imported_path, '', None, None)
+                        elif synced_import and position:
                             visible_users = [row for row in messages[:-1] if row.get('role') == 'user']
                             visible_tip = ('\n'.join(part['text'] for part in blocks(visible_users[-1]['content'])
                                                      if part.get('type') == 'text') if visible_users else None)
@@ -4782,7 +4916,21 @@ class CloudCliBackend:
                         elif not may_restore:
                             raise
                         else:
-                            recovering = True
+                            restore_from = 0
+                            if portable:
+                                saved, matched = self.portable_binding(scope, messages[:-1], bindings)
+                                if saved:
+                                    if any(row.get('sessionId') == saved[0] and row.get('background') is not True
+                                           for row in self.running_sessions() if isinstance(row, dict)):
+                                        raise CloudCliError('网页原会话正在执行，请等当前回复结束再发送。', 409)
+                                    restore_from = matched if matched < position else None
+                if portable and not developer and saved and saved[2] == '':
+                    imported_original = db.execute(
+                        'SELECT 1 FROM desktop_web_history WHERE scope=? AND session=? UNION ALL '
+                        'SELECT 1 FROM imported_session_receipts WHERE scope=? AND session=? LIMIT 1',
+                        (scope, saved[0], namespace, saved[0])).fetchone()
+                    if imported_original or not any(item['path'] == saved[1] for item in bindings):
+                        saved, edit, restore_from = None, None, 0
                 if imported is not None and (saved is None or saved[:3] != (imported_id, imported_path, '') or edit is not None):
                     raise CloudCliHistoryMismatch('已导入的网页会话只支持在末尾继续发送。', 409)
                 existing_project = bool(saved and saved[2] == '')
@@ -4825,11 +4973,11 @@ class CloudCliBackend:
                                 re.fullmatch(r'[a-f0-9-]{36}', part) for part in cwd.parts[-3:-1]):
                             catalog = self.managed_projects()
                             bound = next((entry['path'] for entry in catalog if entry['project_id'] == cwd.parts[-2]), None)
-                            if bound is None:
+                            if bound is None and not portable:
                                 raise CloudCliError('网页项目已移除，请重新同步。', 409)
 
                     if bound is None:
-                        project, workspace = self.project_for_directory(cwd)
+                        project, workspace = self.project_for_directory(cwd, portable=portable)
                     else:
                         project, workspace = bound, ''
                         existing_project = True
@@ -4838,7 +4986,7 @@ class CloudCliBackend:
                 workspace_path = (PureWindowsPath if self.device and self.device['platform'] == 'windows'
                                   else PurePosixPath)(workspace) if workspace else None
                 automatic = self.desktop_project_identity(workspace_path)
-                desktop_project = bool(automatic and Path(project).parent.name == automatic)
+                desktop_project = bool(automatic and (portable or Path(project).parent.name == automatic))
                 chat_mode = (chat_mode or bool(native_tools) or edit is not None or approval_transport
                              or existing_project or desktop_project
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
@@ -4865,12 +5013,14 @@ class CloudCliBackend:
                 label = desktop_session_label(data.get('_safeCodeLabels'), messages, scope or identity)
                 base_message = payload['message']
                 recovery_note = '已从当前窗口的历史记录恢复，在新的 CloudCLI 会话中继续'
-                def prepare_message(restore):
+                if restore_from and saved:
+                    recovery_note = '已将另一网关的后续内容带入当前 CloudCLI 原会话'
+                def prepare_message(start):
                     nonlocal recovery_note
                     user_task = forwarded_task
-                    if restore:
+                    if start is not None:
                         archive = attachments if self.config.get('desktopQuestions') else None
-                        transcript, source = recovery_context(messages[:-1], archive, context_1m)
+                        transcript, source = recovery_context(messages[start:-1], archive, context_1m)
                         if source:
                             recovery_note += '。'+RECOVERY_STATUS[source]
                         if compact_context and re.fullmatch(r'Continue the existing CloudCLI conversation\. SafeCode checkpoint [a-f0-9]{32}\.',compact_context.strip()):
@@ -4878,7 +5028,7 @@ class CloudCliBackend:
                         user_task = ('The following JSON lines are conversation history. Do not repeat past tasks or tool calls.'
                                      +(' '+source if source else '')+'\n'
                                      +transcript+'\n\nCurrent user message:\n'+(forwarded_task or 'Please review the attached files.'))
-                    if restore and user_task and manager.review_prompt:
+                    if start is not None and user_task and manager.review_prompt and not raw:
                         user_task = manager.review_prompt(user_task)
                     suffix = base_message[len(forwarded_task):] if forwarded_task else base_message
                     payload['message'] = (user_task or '')+suffix
@@ -4886,7 +5036,8 @@ class CloudCliBackend:
                         # Agent-only CloudCLI derives its title from exactly four words.
                         user, gateway_name, topic = label.split('·')
                         payload['message'] = f'{user} · {gateway_name} ·{topic}\n\n'+payload['message']
-                prepare_message(recovering)
+                base_attachments = tuple(attachments)
+                prepare_message(restore_from)
                 if not existing_project:
                     self.prepare_project(project, workspace)
                 # Commit before POST. A lost connection or process exit cannot
@@ -4925,7 +5076,7 @@ class CloudCliBackend:
                         if chat_mode or attachments else self.call(payload, progress))
             def native_events():
                 nonlocal edit
-                if recovering:
+                if restore_from is not None:
                     progress.notice(recovery_note)
                 try:
                     if chat_mode and manager.restore_desktop_history and payload.get('sessionId') and position:
@@ -4939,7 +5090,8 @@ class CloudCliBackend:
                     edit = None
                     progress.edit_anchor = None
                     del payload['sessionId']
-                    prepare_message(True)
+                    attachments[:] = base_attachments
+                    prepare_message(0)
                     progress.forwarded_text = payload['message']
                     progress.notice(recovery_note)
                     return (yield from dispatch())

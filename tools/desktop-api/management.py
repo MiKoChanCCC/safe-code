@@ -166,6 +166,12 @@ class KeyRegistry:
             return db.execute('SELECT device FROM desktop_history_devices WHERE key_id=? AND platform=? AND machine=?',
                               (key_id, platform, machine)).fetchone()['device']
 
+    def desktop_history_sources(self, platform, machine):
+        with self.connect() as db:
+            return [(row['key_id'], row['device']) for row in db.execute(
+                'SELECT key_id,device FROM desktop_history_devices WHERE platform=? AND machine=? ORDER BY key_id',
+                (platform, machine))]
+
     def key_note(self, key_id):
         with self.connect() as db:
             row = db.execute('SELECT note FROM keys WHERE id=? AND revoked=0', (key_id,)).fetchone()

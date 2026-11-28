@@ -1007,6 +1007,92 @@ class CloudCLIGatewayTests(unittest.TestCase):
                          [*identifiers[:3], identifiers[0], identifiers[3]])
         self.assertIn('ssh desk-mac-new', commands[3]['content'])
 
+    def test_portable_history_reuses_project_and_session_across_gateway_and_key_switches(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.register_projects = True
+        directory = '/Users/example/Creative'
+        scope = str(uuid.uuid4())
+        commands = []
+        local_projects = []
+        foreign_projects = []
+        first_session, foreign_session, new_session = [str(uuid.uuid4()) for _ in range(3)]
+        self.cloud.project_session_ids = iter((first_session, foreign_session, new_session))
+
+        def open_socket(*args, **kwargs):
+            def send(command):
+                commands.append(command)
+                socket.events = iter([
+                    {'kind': 'text', 'role': 'assistant', 'content': f'Answer {len(commands)}.',
+                     'sessionId': command['sessionId']},
+                    {'kind': 'complete', 'exitCode': 0, 'sessionId': command['sessionId']},
+                ])
+            socket = ChatSocketFixture(send)
+            return socket
+
+        def activate(backend, key, sources):
+            backend.device = {'id': CLIENT_ID, 'platform': 'macos', 'alias': 'example', 'hostname': 'Example',
+                              'command': 'ssh example', 'workspace_machine': 'a' * 64}
+            backend.desktop_key = key
+            backend.portable_sources = lambda: sources
+
+        history = []
+
+        def turn(text, session=scope):
+            payload = conversation(text, messages=[*history, {'role': 'user', 'content': text}],
+                                   system=desktop_environment(directory), _safeCodePortableHistory=True)
+            reply = self.manager.run(payload, session_header=session)
+            history[:] = [*payload['messages'], {'role': 'assistant', 'content': reply['content']}]
+
+        local_manager = self.manager
+        local_backend = self.manager.cloudcli
+        self.manager.restore_desktop_history = True
+        activate(local_backend, 'b' * 64, [])
+        self.cloud.projects = local_projects
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(open_socket, OSError)):
+            turn('Original question.')
+            local_path = self.cloud.created_sessions[0]['projectPath']
+
+            foreign_home = self.home/'foreign'
+            foreign_home.mkdir()
+            self.working_state = self.home/'foreign-state'
+            self.working_state.mkdir()
+            self.start_gateway()
+            self.manager.restore_desktop_history = True
+            activate(self.manager.cloudcli, 'd' * 64, [])
+            self.cloud.projects = foreign_projects
+            self.assertEqual(len(self.cloud.registered_projects), 1)
+            with patch.object(gateway.Path, 'home', return_value=foreign_home):
+                turn('Question on the second gateway.')
+            self.assertIn('Original question.', commands[-1]['content'])
+            self.assertIn('Answer 1.', commands[-1]['content'])
+            self.assertEqual(Path(self.cloud.created_sessions[1]['projectPath']).name, 'Creative')
+
+            self.manager = local_manager
+            self.cloud.projects = local_projects
+            self.cloud.existing_session = {'sessionId': first_session}
+            turn('Return to the first gateway.')
+            self.assertEqual(commands[-1]['sessionId'], first_session)
+            self.assertIn('Question on the second gateway.', commands[-1]['content'])
+            self.assertNotIn('Original question.', commands[-1]['content'])
+
+            self.working_state = self.home/'rotated-key-state'
+            self.working_state.mkdir()
+            self.start_gateway()
+            self.manager.restore_desktop_history = True
+            activate(self.manager.cloudcli, 'c' * 64, [('b' * 64, local_backend.path)])
+            turn('Continue after rotating the Key.')
+            self.assertEqual(commands[-1]['sessionId'], first_session)
+            self.assertNotIn('conversation history', commands[-1]['content'])
+            history.clear()
+            turn('A separate thread in the same project.', str(uuid.uuid4()))
+            self.assertEqual(commands[-1]['sessionId'], new_session)
+
+        self.assertEqual(len(self.cloud.registered_projects), 2)
+        self.assertEqual(len(self.cloud.created_sessions), 3)
+        self.assertEqual(self.cloud.created_sessions[-1]['projectPath'], local_path)
+        self.assertEqual([command['sessionId'] for command in commands],
+                         [first_session, foreign_session, first_session, first_session, new_session])
+
     def test_developer_raw_send_preserves_whitespace_and_omits_gateway_text(self):
         self.enable_cloudcli_web_fixture()
         backend = self.manager.cloudcli

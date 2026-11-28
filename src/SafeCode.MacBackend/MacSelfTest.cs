@@ -487,10 +487,28 @@ internal static class MacSelfTest
                 model="claude-fixture";
             }
             Console.WriteLine("MAC_DESKTOP_RELAY_RESTART_PRESERVES_ENDPOINT_OK");
+            var account=Guid.NewGuid().ToString("D");
+            var oldOrganization=Guid.NewGuid().ToString("D");
+            var sessionName=$"local_{Guid.NewGuid():D}.json";
+            var history=Path.Combine(directory,"claude-code-sessions",account);
+            var oldRecord=Path.Combine(history,oldOrganization,sessionName);
+            var sharedRecord=Path.Combine(history,firstHistory,sessionName);
+            DesktopKeyAccess.WriteProfileFile(Path.Combine(directory,"config.json"),
+                JsonSerializer.SerializeToUtf8Bytes(new { lastKnownAccountUuid=account }));
+            var oldTranscript=Path.Combine(history,oldOrganization,"imported-staging","fixture.jsonl");
+            DesktopKeyAccess.WriteProfileFile(oldTranscript,"fixture transcript"u8.ToArray());
+            var original=JsonSerializer.SerializeToUtf8Bytes(new { stagedTranscriptPath=oldTranscript });
+            DesktopKeyAccess.WriteProfileFile(oldRecord,original);
+            DesktopWebHistory.MergeLocalHistory(directory,firstHistory,[oldOrganization]);
+            var sharedTranscript=(string?)JsonNode.Parse(File.ReadAllText(sharedRecord))?["stagedTranscriptPath"];
+            if (sharedTranscript==null || sharedTranscript==oldTranscript ||
+                File.ReadAllText(sharedTranscript)!="fixture transcript" || !File.ReadAllBytes(oldRecord).SequenceEqual(original))
+                throw new Exception("迁移桌面历史后，原档或已暂存记录丢失。");
             await access.DisableAsync(deadline.Token);
             await access.EnableAsync(Encode(second),deadline.Token);
             var secondHistory=CurrentHistory();
-            if(secondHistory==firstHistory)throw new Exception("同一个网关的不同 Key 共用了历史标识。");
+            if(secondHistory!=firstHistory || !File.Exists(sharedRecord))
+                throw new Exception("切换 Key 后没有保留设备上的会话标识和历史。");
             await access.DisableAsync(deadline.Token);
             await access.EnableAsync(Encode(first),deadline.Token);
             if(CurrentHistory()!=firstHistory)throw new Exception("切回原 Key 没有加载原来的历史标识。");
@@ -498,7 +516,7 @@ internal static class MacSelfTest
             await gateway.StopAsync();
             await WaitForConnectivity(false);
             Console.WriteLine("MAC_GATEWAY_DISCONNECT_DETECTED_OK");
-            Console.WriteLine("MAC_DESKTOP_KEY_HISTORY_ISOLATION_AND_RESTORE_OK");
+            Console.WriteLine("MAC_DESKTOP_KEY_HISTORY_SHARED_AND_MIGRATED_OK");
         }
         finally { await gateway.StopAsync(); Directory.Delete(directory,true); }
     }

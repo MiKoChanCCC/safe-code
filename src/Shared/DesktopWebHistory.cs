@@ -209,14 +209,53 @@ internal static class DesktopWebHistory
         return frame.ToJsonString();
     }
 
+    internal static void MergeLocalHistory(string userData,string organization,IEnumerable<string> previous)
+    {
+        var root=SessionRoot(userData,organization);
+        if (root is null) return;
+        var marker=Path.Combine(root,"safecode-migrated-organizations.json");
+        var migrated=File.Exists(marker)
+            ? JsonSerializer.Deserialize<HashSet<string>>(File.ReadAllBytes(marker)) ?? []
+            : new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in previous.Select(Uuid).Distinct())
+        {
+            if (id == organization || migrated.Contains(id)) continue;
+            var source=Path.Combine(Path.GetDirectoryName(root)!,id);
+            if (!Directory.Exists(source) || File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint)) continue;
+            foreach (var file in Directory.EnumerateFiles(source,"local_*.json"))
+            {
+                var name=Path.GetFileName(file);
+                var destination=Path.Combine(root,name);
+                if (!Guid.TryParse(Path.GetFileNameWithoutExtension(name)[6..],out _) ||
+                    File.Exists(destination) || File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) continue;
+                var bytes=File.ReadAllBytes(file);
+                var metadata=JsonNode.Parse(bytes)?.AsObject() ?? throw new InvalidDataException("无法读取旧桌面会话。");
+                if (metadata["stagedTranscriptPath"]?.GetValue<string>() is string staged &&
+                    Path.GetDirectoryName(staged) == Path.Combine(source,"imported-staging") &&
+                    File.Exists(staged) && !File.GetAttributes(staged).HasFlag(FileAttributes.ReparsePoint) &&
+                    !File.GetAttributes(Path.GetDirectoryName(staged)!).HasFlag(FileAttributes.ReparsePoint))
+                {
+                    var transcript=Path.Combine(root,"imported-staging",Path.GetFileName(staged));
+                    DesktopKeyAccess.WriteProfileFile(transcript,File.ReadAllBytes(staged));
+                    metadata["stagedTranscriptPath"]=transcript;
+                    bytes=JsonSerializer.SerializeToUtf8Bytes(metadata);
+                }
+                DesktopKeyAccess.WriteProfileFile(destination,bytes);
+            }
+            migrated.Add(id);
+            DesktopKeyAccess.WriteProfileFile(marker,JsonSerializer.SerializeToUtf8Bytes(migrated));
+        }
+    }
+
     internal static async Task PrefetchAsync(HttpClient gateway, string userData, string dataDirectory,
-                                             string organization, Func<byte[],byte[]> protect, CancellationToken ct)
+                                             string organization, Func<byte[],byte[]> protect, CancellationToken ct,
+                                             string? source=null)
     {
         var root = SessionRoot(userData,organization);
         if (root is null) return;
         using var index = await GetAsync(gateway,Endpoint,optional:true,ct,prefetch:true);
         if (index is null) return;
-        var cache = HistoryCache(dataDirectory,organization,root);
+        var cache = HistoryCache(dataDirectory,source??organization,root);
         if (!index.RootElement.GetProperty("developer").GetBoolean())
         {
             PruneCache(cache,[]);
@@ -224,7 +263,7 @@ internal static class DesktopWebHistory
         }
         if (!index.RootElement.TryGetProperty("deferredSessions",out var deferred)) return;
         var running = deferred.EnumerateArray().Select(row => row.GetString()).ToHashSet();
-        var before = ReadManifest(root);
+        var before = ReadManifest(ManifestPath(root,source));
         var pending = new List<(string File,string Project,string Session,string Scope,long Updated)>();
         foreach (var project in index.RootElement.GetProperty("projects").EnumerateArray())
         {
@@ -267,19 +306,23 @@ internal static class DesktopWebHistory
 
     internal static async Task SyncAsync(HttpClient gateway, string userData, string dataDirectory,
                                         string organization, string fallbackModel, CancellationToken ct,
-                                        Func<byte[],byte[]>? unprotect=null)
+                                        Func<byte[],byte[]>? unprotect=null,string? source=null)
     {
         using var index = await GetAsync(gateway, Endpoint, optional:true, ct);
         if (index is null) return;
         var root = SessionRoot(userData,organization);
         if (root is null) return;
-        var cache = HistoryCache(dataDirectory,organization,root);
+        var cache = HistoryCache(dataDirectory,source??organization,root);
         var staging = Path.Combine(root, "imported-staging");
-        var manifest = Path.Combine(root, "safecode-web-history.json");
-        var before = ReadManifest(root);
+        var manifest = ManifestPath(root,source);
+        var before = ReadManifest(manifest);
         var enabled = index.RootElement.GetProperty("developer").GetBoolean();
-        if (!enabled) PruneCache(cache,[]);
-        var projectManifest = Path.Combine(root, "safecode-web-projects.json");
+        if (!enabled)
+        {
+            PruneCache(cache,[]);
+            if (source is not null) return;
+        }
+        var projectManifest = Path.Combine(root,source is null?"safecode-web-projects.json":$"safecode-web-projects-{Uuid(source)}.json");
         var oldFolders = File.Exists(projectManifest)
             ? JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(projectManifest)) ?? [] : Array.Empty<string>();
         if (!enabled && before.Count == 0 && oldFolders.Length == 0) return;
@@ -310,8 +353,10 @@ internal static class DesktopWebHistory
                     var updated = Timestamp(row, "updated", 0);
                     var stamp = HistoryStamp(row);
                     var entry = new Entry(stamp, cwd);
-                    next.Add(scope, entry);
                     var metadata = Path.Combine(root, "local_"+scope+".json");
+                    if (source is not null && File.Exists(metadata) &&
+                        (!before.ContainsKey(scope) || !IsStagedMirror(metadata,staging))) continue;
+                    next.Add(scope, entry);
                     if (before.TryGetValue(scope, out var prior) && File.Exists(metadata))
                     {
                         if (!prior.Stamp.StartsWith(MirrorFormat,StringComparison.Ordinal))
@@ -347,7 +392,12 @@ internal static class DesktopWebHistory
             });
         // CloudCLI can publish the session to its list before its transcript is indexed.
         foreach (var scope in empty) next[scope] = next[scope] with { Stamp = "" };
-        foreach (var scope in before.Keys.Concat(removed).Except(next.Keys))
+        if (source is not null)
+        {
+            foreach (var (scope, entry) in before) next.TryAdd(scope,entry);
+            folders.UnionWith(oldFolders);
+        }
+        foreach (var scope in source is null?before.Keys.Concat(removed).Except(next.Keys):[])
         {
             Uuid(scope);
             var file = Path.Combine(root, "local_"+scope+".json");
@@ -378,10 +428,17 @@ internal static class DesktopWebHistory
             ? Path.Combine(userData,"claude-code-sessions",account.ToString("D"),Uuid(organization)) : null;
     }
 
-    private static Dictionary<string,Entry> ReadManifest(string root)
+    private static string ManifestPath(string root,string? source) => Path.Combine(root,
+        source is null?"safecode-web-history.json":$"safecode-web-history-{Uuid(source)}.json");
+
+    private static Dictionary<string,Entry> ReadManifest(string path) =>
+        File.Exists(path) ? JsonSerializer.Deserialize<Dictionary<string,Entry>>(File.ReadAllBytes(path)) ?? new() : new();
+
+    private static bool IsStagedMirror(string metadata,string staging)
     {
-        var path = Path.Combine(root,"safecode-web-history.json");
-        return File.Exists(path) ? JsonSerializer.Deserialize<Dictionary<string,Entry>>(File.ReadAllBytes(path)) ?? new() : new();
+        using var record=JsonDocument.Parse(File.ReadAllBytes(metadata));
+        return Text(record.RootElement,"stagedTranscriptPath") is string transcript &&
+            Path.GetDirectoryName(transcript)==staging && File.Exists(transcript);
     }
 
     private static bool HasNativeScope(string root,JsonElement row,string scope) =>

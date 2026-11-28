@@ -38,7 +38,7 @@ from prompt_review import PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 60
+GATEWAY_REVISION = 61
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -565,7 +565,10 @@ class PublicHandler(Handler):
                     origin = self.server.public_origin
                     gateway = urlsplit(origin).hostname if origin else socket.gethostname()
                     labels = (user, gateway) if (encoded or options.get('session_header') or data.get('metadata')) else None
-                    return manager.run({**data, '_safeCodeLabels':labels}, **options, check_model=self.check_model)
+                    portable = (self.headers.get('X-SafeCode-Portable-History') == '1'
+                                and bool(device.get('workspace_machine')))
+                    return manager.run({**data, '_safeCodeLabels':labels, '_safeCodePortableHistory':portable},
+                                       **options, check_model=self.check_model)
                 except GatewayError as error:
                     record.update(outcome='failed', status=error.status)
                     raise
@@ -721,6 +724,10 @@ class PublicServer(ThreadingHTTPServer):
                     if device and device.get('workspace_machine'):
                         m.cloudcli.desktop_key = digest
                         m.cloudcli.desktop_key_note = lambda: self.registry.key_note(digest)
+                        m.cloudcli.portable_sources = lambda: [
+                            (key, self.root/'sessions'/f'{key}-{platform}-{anchor}'/'cloudcli-history.sqlite3')
+                            for key, anchor in self.registry.desktop_history_sources(platform, device['workspace_machine'])
+                            if key != digest]
                 m.live_slots = self.turns
                 m.webfetch_slots = self.webfetch_turns
                 self.accounts[identity] = m
