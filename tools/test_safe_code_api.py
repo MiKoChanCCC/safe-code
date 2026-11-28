@@ -600,6 +600,7 @@ if sys.stdin.buffer.read(1) == b'\r':
     def test_install_checks_cloudcli_and_upgrades_existing_service_without_enabling_public(self):
         app = self.root/'desktop-api'
         unit = self.root/'safe-code-desktop-api.service'
+        cloud_unit = self.root/'safe-code-cloudcli.service'
         entry = SimpleNamespace(pw_uid=1000, pw_name='fixture', pw_dir=str(self.root))
         files = {name: base64.b64encode(b'fixture').decode() for name in agent.API_FILES}
         cloud_config = self.root/'.config/safe-code/cloudcli-gateway.json'
@@ -608,12 +609,18 @@ if sys.stdin.buffer.read(1) == b'\r':
         start_fails = True
         expected_bind = '127.0.0.1'
 
-        def run(args, **kwargs):
+        def run(args, check=True, **kwargs):
             if args[0] == 'systemctl':
+                if args[1] == 'is-active':
+                    return SimpleNamespace(returncode=0)
+                if 'Environment' in args:
+                    return SimpleNamespace(stdout='SERVER_PORT=3456\n')
                 return SimpleNamespace(stdout='fixture\n' if 'User' in args else 'not-found\n')
             if '--check-cloudcli' in args:
                 return SimpleNamespace(returncode=0,stdout=json.dumps({'needsSetup':False}))
             if '--prepare-public-gateway' in args:
+                if cloud_unit.is_file():
+                    self.assertEqual(json.loads(kwargs['stdin'])['port'],3456)
                 preflight = {'bind':expected_bind} if cloud_config.exists() else {'cloudcliKeyRequired':True}
                 return SimpleNamespace(stdout=json.dumps(preflight))
             if args[0] == '/bin/bash':
@@ -631,6 +638,7 @@ if sys.stdin.buffer.read(1) == b'\r':
         with (patch.object(agent, 'STATE', self.root),
               patch.object(agent, 'API_DIRECTORY', app),
               patch.object(agent, 'API_UNIT', unit),
+              patch.object(agent, 'CLOUD_UNIT', cloud_unit),
               patch.object(agent, 'NODE_ROOT', self.root/'node'),
               patch.object(agent, 'CODEX_BRIDGE_SOURCE_HASH', hashlib.sha256(b'fixture').hexdigest()),
               patch.object(agent, 'account', return_value={'username': 'fixture'}),
@@ -658,6 +666,7 @@ if sys.stdin.buffer.read(1) == b'\r':
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
             (self.root/'legacy-key-data').write_text('fixture')
+            cloud_unit.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
             self.assertEqual((app/'server.py').read_bytes(), b'fixture')
