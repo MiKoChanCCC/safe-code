@@ -1093,6 +1093,15 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual([command['sessionId'] for command in commands],
                          [first_session, foreign_session, first_session, first_session, new_session])
 
+    def test_portable_web_mirror_accepts_repeated_prompt_at_the_current_tip(self):
+        backend = self.manager.cloudcli
+        with patch.object(backend, 'history_users', return_value=[{'content': 'Continue.'}]):
+            messages = [{'role': 'user', 'content': 'Continue.'},
+                        {'role': 'assistant', 'content': 'First answer.'},
+                        {'role': 'user', 'content': 'Continue.'},
+                        {'role': 'assistant', 'content': 'Later answer.'}]
+            self.assertIsNone(backend.imported_history_gap(CLOUD_SESSION, messages))
+
     def test_developer_raw_send_preserves_whitespace_and_omits_gateway_text(self):
         self.enable_cloudcli_web_fixture()
         backend = self.manager.cloudcli

@@ -4057,6 +4057,8 @@ class CloudCliBackend:
                                   if part.get('type') == 'text').strip())
                  for index, message in enumerate(messages) if message['role'] == 'user']
         latest = head[-1]['content'].strip()
+        if users and users[-1][1] == latest:
+            return None
         matches = [index for index, (_, text) in enumerate(users) if text == latest]
         if len(matches) != 1:
             raise CloudCliHistoryMismatch('网页原会话已更新，请重新打开桌面端同步后继续。', 409)
