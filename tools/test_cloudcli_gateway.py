@@ -1964,7 +1964,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         login = self.use_patch(patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token'))
         seen = []
 
-        def auth(path, payload, token=None):
+        def auth(path, payload, token=None, *, port=3001):
             seen.append(path)
             if path == '/api/auth/register':
                 return {'success': True, 'user': {'username':payload['username']}, 'token':'fixture.web.token'}
@@ -1985,6 +1985,42 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(gateway.load_cloudcli_config()['apiKey'], API_KEY)
         self.assertFalse(self.cloud.requests)
         self.assertNoNativeFallback()
+
+    def test_existing_web_login_issues_then_reuses_owned_key_without_replacing_account(self):
+        self.config_path.unlink()
+        supplied = {'username': 'manual-user', 'password': 'fixture-only'}
+        with (patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False),
+              patch.object(setup_cloudcli, 'cloudcli_websocket'),
+              patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token') as login,
+              patch.object(setup_cloudcli, 'cloudcli_auth_request', return_value={'apiKey':{'apiKey':API_KEY}}) as auth,
+              patch.object(setup_cloudcli, 'verify_cloudcli_agent') as verify):
+            status = setup_cloudcli.prepare_public_gateway(self.home, self.working_state,
+                                                          {'login': supplied, 'port': 3456})
+            self.assertIsNone(status['cloudcliAccount'])
+            self.assertEqual(gateway.load_cloudcli_config()['desktopQuestions'], supplied)
+            self.assertEqual(gateway.load_cloudcli_config()['port'], 3456)
+            verify.assert_called_once_with({'apiKey':API_KEY, 'port':3456})
+            self.config_path.unlink()  # Install rolled back after creating the upstream key.
+            setup_cloudcli.prepare_public_gateway(self.home, self.working_state,
+                                                 {'login': supplied, 'port': 3456})
+        auth.assert_called_once_with('/api/settings/api-keys', {'keyName':'Safe Code Gateway'},
+                                    'fixture.web.token', port=3456)
+        self.assertEqual(login.call_count, 2)
+
+    def test_rejected_saved_key_can_be_replaced_without_losing_route_settings(self):
+        original = json.loads(self.config_path.read_text())
+        key = 'fixture-replacement-key'
+        with (patch.object(setup_cloudcli, 'verify_cloudcli_agent', side_effect=gateway.CloudCliKeyRejected('rejected')),
+              patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False)):
+            self.assertEqual(setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {}),
+                             {'cloudcliKeyRequired':True})
+        self.assertEqual(json.loads(self.config_path.read_text()), original)
+        with patch.object(setup_cloudcli, 'verify_cloudcli_agent'):
+            setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {'apiKey':key})
+        saved = json.loads(self.config_path.read_text())
+        self.assertEqual(saved['apiKey'], key)
+        for name in ('port','projectPath','models'):
+            self.assertEqual(saved[name], original[name])
 
     def test_local_desktop_question_token_is_private_short_lived_and_reloaded(self):
         token_path = self.home/'question.jwt'

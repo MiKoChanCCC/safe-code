@@ -696,6 +696,88 @@ if sys.stdin.buffer.read(1) == b'\r':
             login.assert_called_once_with(work_python)
             admin.assert_not_called()
 
+    def test_cleanup_removes_only_managed_state_and_is_repeatable(self):
+        folder = self.root.resolve()
+        app = folder/'opt/desktop-api'
+        cloud = app.with_name('cloudcli')
+        unit_dir = folder/'units'
+        unit_dir.mkdir()
+        api = unit_dir/agent.API_UNIT.name
+        cloud_unit = unit_dir/agent.CLOUD_UNIT.name
+        frp = unit_dir/'safe-code-desktop-frps.service'
+        auth = unit_dir/'safe-code-desktop-device-auth.service'
+        device = app.with_name('desktop-device')
+        manifest = device/'managed.json'
+        home = folder/'home'
+        state = home/agent.API_STATE
+        database = home/'.local/state/safe-code-cloud/auth.db'
+        config = home/'.config/safe-code/cloudcli-gateway-onboarding.json'
+        project = home/'work/project.txt'
+        history = home/'.claude/projects/native.jsonl'
+        independent = home/'.cloudcli/auth.db'
+        for path in (state/'key.pem', database, database.with_name('auth.db-wal'), config, project,
+                     history, independent, home/'.ssh/safe-code-devices/demo/identity', app/'server.py',
+                     cloud/'package.json', api, cloud_unit, frp, auth, manifest):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        manifest.write_text(json.dumps({'user':'fixture', 'state':str(state),
+                                        'units':{frp.name:frp.read_text(),auth.name:auth.read_text()}}))
+        running = {unit.name for unit in (api, cloud_unit, frp, auth)}
+        transitions = []
+        uid = os.stat(app).st_uid
+        actual_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            info = actual_stat(path, *args, **kwargs)
+            if path in (app, cloud, device, frp, auth, manifest) and uid:
+                return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+            return info
+
+        def run(args, **kwargs):
+            transitions.append(args)
+            if args[1:3] == ['disable','--now']:
+                running.remove(args[-1])
+            if 'Environment' in args:
+                return SimpleNamespace(stdout=f'HOME={home} DATABASE_PATH={database}')
+            unit = unit_dir/args[-1]
+            if 'FragmentPath' in args:
+                return SimpleNamespace(stdout=str(unit))
+            return SimpleNamespace(stdout='loaded' if 'LoadState' in args and unit.exists() else
+                                   'not-found' if 'LoadState' in args else '')
+
+        def user_files(operation, relative, **parameters):
+            self.assertEqual(operation, 'gateway_cleanup')
+            self.assertFalse(running)
+            completed = subprocess.run([sys.executable, '-I', '-c', agent.USER_FILES],
+                input=json.dumps({'operation':operation,'relative':relative,**parameters}), text=True,
+                capture_output=True, env={**os.environ,'HOME':str(home)})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+        entry = SimpleNamespace(pw_name='fixture',pw_dir=str(home))
+        with (patch.object(Path, 'stat', stat),
+              patch.object(agent, 'API_DIRECTORY', app), patch.object(agent, 'API_UNIT', api),
+              patch.object(agent, 'CLOUD_UNIT', cloud_unit), patch.object(agent, 'cleanup_paths'),
+              patch.object(agent, 'managed_service'), patch.object(agent, 'run', side_effect=run),
+              patch.object(agent, 'active', side_effect=lambda unit:unit in running),
+              patch.object(agent, 'user_files', side_effect=user_files),
+              patch.object(agent, 'safe_code_api_admin', return_value={'busy':True}) as admin):
+            with self.assertRaisesRegex(ValueError, '再次确认'):
+                agent.cleanup_safe_code_api(entry, [], {'accepted':True})
+            with self.assertRaisesRegex(RuntimeError, '排队'):
+                agent.remove_managed_gateway_and_cloudcli(entry, [])
+            self.assertTrue(database.is_file())
+            admin.return_value={'busy':False}
+            for _ in range(2):
+                self.assertTrue(agent.remove_managed_gateway_and_cloudcli(entry, [])['cloudcliUninstalled'])
+        self.assertFalse(state.exists())
+        self.assertFalse(database.parent.exists())
+        self.assertFalse(config.exists())
+        self.assertFalse((home/'.ssh/safe-code-devices').exists())
+        self.assertFalse(any(path.exists() for path in (api, cloud_unit, frp, auth, app, cloud, device)))
+        self.assertEqual([path.read_text() for path in (project, history, independent)], ['fixture']*3)
+        self.assertEqual([args[-1] for args in transitions if args[1:3]==['disable','--now']],
+                         [api.name, frp.name, auth.name, cloud_unit.name])
+
     def test_cloudcli_login_only_returns_verified_credentials_through_the_foreground_agent(self):
         account = {'username': 'fixture-web', 'password': 'fixture password'}
         requests = []

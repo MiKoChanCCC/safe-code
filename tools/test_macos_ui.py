@@ -126,7 +126,8 @@ with sync_playwright() as p:
   action.click()
   if needs_key:
    expect(newbie.locator('#safe-code-cloudcli-config')).to_be_visible()
-   expect(newbie.locator('#safe-code-cloudcli-config input')).to_have_count(1)
+   expect(newbie.locator('#safe-code-cloudcli-username')).to_be_visible()
+   newbie.locator('#safe-code-cloudcli-auth-mode').select_option('key')
    newbie.locator('#safe-code-cloudcli-api-key').fill('fixture-cloudcli-key')
    action.click()
    newbie.wait_for_function("calls.filter(message=>message.op==='safeCodeApi.install').length===2")

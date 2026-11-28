@@ -17,7 +17,7 @@ import stat
 import sys
 import tempfile
 
-from desktop_gateway import (CLOUDCLI_CONFIG, CLOUDCLI_MODEL_ID, DEFAULT_CLOUDCLI_MODELS, DEFAULT_CLOUDCLI_PROJECT, GatewayError,
+from desktop_gateway import (CLOUDCLI_CONFIG, CLOUDCLI_MODEL_ID, DEFAULT_CLOUDCLI_MODELS, DEFAULT_CLOUDCLI_PROJECT, CloudCliKeyRejected, GatewayError,
                              cloudcli_config, cloudcli_extended_context,
                              cloudcli_web_login, cloudcli_web_origin, cloudcli_websocket,
                              load_cloudcli_config, verify_cloudcli_agent)
@@ -126,79 +126,148 @@ def cloudcli_needs_setup(port=3001):
     return status['needsSetup']
 
 
-def provision_cloudcli_key(pending_path, needs_setup):
+GATEWAY_KEY_NAME = 'Safe Code Gateway'
+
+
+def saved_gateway_key(pending_path, original, record, credentials, token, port):
+    key = record.get('apiKey')
+    if key:
+        try:
+            verify_cloudcli_agent({'apiKey': key, 'port': port})
+            return key
+        except CloudCliKeyRejected:
+            pass
+    created = cloudcli_auth_request('/api/settings/api-keys', {'keyName': GATEWAY_KEY_NAME},
+                                    token, port=port)
+    key = created.get('apiKey', {}).get('apiKey')
+    if not isinstance(key, str) or not re.fullmatch(r'[!-~]{16,512}', key):
+        raise ValueError('CloudCLI 未返回有效的新网关 Key，请检查 CloudCLI 版本后重试。')
+    atomic_settings(pending_path, {**record, **credentials, 'apiKey': key}, original)
+    verify_cloudcli_agent({'apiKey': key, 'port': port})
+    return key
+
+
+def authorize_cloudcli(pending_path, credentials, port, *, existing_login=None, allow_register=True):
+    credentials_from_request = credentials
     original, record = read_object(pending_path, allow_missing=True)
-    if original is None:
-        record = {'username': 'safecode-'+secrets.token_hex(4),
-                  'password': secrets.token_urlsafe(24)}
-        atomic_settings(pending_path, record, None)
-        original, _ = read_object(pending_path)
-    credentials = {name: record[name] for name in ('username', 'password')}
+    needs_setup = cloudcli_needs_setup(port)
+    if needs_setup and not allow_register:
+        raise ValueError('请先在现有 CloudCLI 网页完成首次注册，再启用网关。')
+    manual = credentials is not None or existing_login is not None
+    if credentials is None and existing_login:
+        credentials = existing_login
+    if credentials is None and original is not None:
+        credentials = {name: record[name] for name in ('username', 'password')}
+        manual = record.get('manual') is True
+        cloudcli_websocket()
+    if needs_setup and manual:
+            credentials = None
+    if credentials is None:
+        if not needs_setup:
+            return None, None, False
+        credentials = {'username': 'safecode-'+secrets.token_hex(4),
+                       'password': secrets.token_urlsafe(24)}
+        manual = False
+    cloudcli_websocket()
+    if needs_setup and manual:
+        raise ValueError('CloudCLI 尚未注册。请先在网页上注册，再提交网页登录信息；也可以清空输入让 SafeCode 创建账号。')
+    if not all(credentials.get(name) == record.get(name) for name in ('username', 'password')):
+        record = {**credentials, 'manual': manual}
+        if needs_setup:
+            atomic_settings(pending_path, record, original)
+            original, _ = read_object(pending_path)
     if needs_setup:
-        login = cloudcli_auth_request('/api/auth/register', credentials)
+        login = cloudcli_auth_request('/api/auth/register', credentials, port=port)
         token = login.get('token')
         if (login.get('success') is not True or not isinstance(token, str)
                 or login.get('user', {}).get('username') != credentials['username']):
             raise ValueError('CloudCLI 未确认新账户，请重试网关安装。')
     else:
-        token = cloudcli_web_login(3001, credentials)
-    key = record.get('apiKey')
-    if not key:
-        created = cloudcli_auth_request('/api/settings/api-keys', {'keyName': 'Safe Code Gateway'}, token)
-        key = created.get('apiKey', {}).get('apiKey')
-        if not isinstance(key, str) or not key:
-            raise ValueError('CloudCLI 未返回新建的 API Key，请重试网关安装。')
-        atomic_settings(pending_path, {**credentials, 'apiKey': key}, original)
-    return key, credentials
+        try:
+            token = cloudcli_web_login(port, credentials)
+        except GatewayError:
+            if credentials_from_request is None:
+                return None, None, False
+            raise ValueError('CloudCLI 网页登录未通过，请检查用户名和密码后重试。') from None
+    key = saved_gateway_key(pending_path, original, record, credentials, token, port)
+    return key, credentials, not manual
 
 
 def prepare_public_gateway(home, state, options):
-    """Reuse an existing backend, or authorize a new one through CloudCLI's loopback API."""
+    """Verify saved credentials and use CloudCLI's loopback API to authorize new ones."""
     config_path = home/CLOUDCLI_CONFIG
     pending_path = config_path.with_name('cloudcli-gateway-onboarding.json')
     _, listener = read_object(state/'config.json', allow_missing=True)
-    created = None
-    generated = None
+    credentials = options.get('login')
+    if credentials is not None and (not isinstance(credentials, dict)
+            or credentials.keys() != {'username', 'password'}
+            or any(not isinstance(value, str) or not 0 < len(value) <= 512 for value in credentials.values())):
+        raise ValueError('请填写有效的 CloudCLI 网页用户名和密码。')
     with setup_lock(config_path.parent):
+        original, original_config = read_object(config_path, allow_missing=True)
         config = load_cloudcli_config(home)
         questions = config['desktopQuestions'] if config else None
         trusted_ingress = config and (config['hostControl'] or (
             questions and ('tokenFile' in questions or not config['desktopToolApprovals'])))
         bind = listener.get('bind', '127.0.0.1' if trusted_ingress else '0.0.0.0')
         direct = not ipaddress.ip_address(bind).is_loopback
-        if config is None:
-            key = options.get('apiKey')
+        if direct and trusted_ingress:
+            raise ValueError('公网直连需要启用 Desktop 工具审批，且不能绑定共享的工作站。')
+        port = options.get('port', config['port'] if config else 3001)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('CloudCLI 的本机监听端口无效。')
+        if config and not options.get('apiKey') and credentials is None:
+            try:
+                verify_cloudcli_agent({**config, 'port': port})
+                if direct and config['desktopToolApprovals']:
+                    try:
+                        cloudcli_web_login(port, questions)
+                    except GatewayError:
+                        return {'cloudcliKeyRequired': True, 'cloudcliLoginRequired': True}
+                    cloudcli_websocket()
+                if port != config['port']:
+                    atomic_settings(config_path, {**original_config, 'port': port}, original)
+                return {'bind': bind, 'created': None, 'cloudcliAccount': None}
+            except CloudCliKeyRejected:
+                pass
+        key = options.get('apiKey')
+        if key and credentials is not None:
+            raise ValueError('请选择一种 CloudCLI 授权方式。')
+        show_account = False
+        supplied_login = None
+        if not key:
+            existing_login = questions if questions and 'password' in questions else None
+            key, supplied_login, show_account = authorize_cloudcli(pending_path, credentials, port,
+                existing_login=existing_login, allow_register=options.get('allowRegister', True))
             if not key:
-                needs_setup = cloudcli_needs_setup()
-                if not needs_setup and not pending_path.exists():
-                    return {'cloudcliKeyRequired': True}
-                cloudcli_websocket()
-                key, generated = provision_cloudcli_key(pending_path, needs_setup)
+                return {'cloudcliKeyRequired': True}
+        if config is None:
             project = home/DEFAULT_CLOUDCLI_PROJECT
             if not project.resolve().is_relative_to(home):
                 raise ValueError('CloudCLI 项目目录必须位于 VPS 工作账户的主目录内。')
             project.mkdir(mode=0o700, parents=True, exist_ok=True)
-            config = {
-                'apiKey': key, 'projectPath': str(project), 'port': 3001,
-                'models': list(DEFAULT_CLOUDCLI_MODELS),
-            }
-            if generated:
-                config.update(desktopQuestions=generated, desktopToolApprovals=True)
-            try:
-                config = cloudcli_config(config)
-            except ValueError:
-                raise ValueError('CloudCLI API Key 格式无效。') from None
-            verify_cloudcli_agent(config)
-            atomic_settings(config_path, config, None)
-            created = hashlib.sha256(config_path.read_bytes()).hexdigest()
-        else:
-            if direct and trusted_ingress:
-                raise ValueError('公网直连需要启用 Desktop 工具审批，且不能绑定共享的工作站。已有工作站配置可沿用回环监听及 HTTPS 入口。')
+            config = {'projectPath': str(project), 'port': port, 'models': list(DEFAULT_CLOUDCLI_MODELS)}
+        config.update(apiKey=key, port=port)
+        if supplied_login and not (questions and 'tokenFile' in questions):
+            config['desktopQuestions'] = supplied_login
+            if direct or original is None:
+                config['desktopToolApprovals'] = True
+        try:
+            config = cloudcli_config(config)
+        except ValueError:
+            raise ValueError('CloudCLI API Key 或网关配置格式无效。') from None
+        if not supplied_login:
             verify_cloudcli_agent(config)
             if direct and config['desktopToolApprovals']:
-                cloudcli_web_login(config['port'], config['desktopQuestions'])
+                try:
+                    cloudcli_web_login(port, config['desktopQuestions'])
+                except GatewayError:
+                    return {'cloudcliKeyRequired': True, 'cloudcliLoginRequired': True}
                 cloudcli_websocket()
-    return {'bind': bind, 'created': created, 'cloudcliAccount': generated}
+        atomic_settings(config_path, {**original_config, **config}, original)
+        created = None if original else hashlib.sha256(config_path.read_bytes()).hexdigest()
+    return {'bind': bind, 'created': created, 'cloudcliAccount': supplied_login if show_account else None,
+            'finishOnboarding': supplied_login is not None}
 
 
 @contextmanager
@@ -416,6 +485,21 @@ if __name__ == '__main__':
             original, _ = read_object(config_path, allow_missing=True)
             if original and hashlib.sha256(original).hexdigest() == sys.argv[2]:
                 config_path.unlink()
+    elif len(sys.argv) == 2 and sys.argv[1] == '--validate-gateway-key' and os.getuid():
+        try:
+            config = load_cloudcli_config()
+            if config is not None:
+                verify_cloudcli_agent(config)
+                login = config['desktopQuestions']
+                if config['desktopToolApprovals'] and login and 'password' in login:
+                    try:
+                        cloudcli_web_login(config['port'], login)
+                    except GatewayError:
+                        print(json.dumps({'cloudcliKeyRequired': True, 'cloudcliLoginRequired': True}))
+        except CloudCliKeyRejected:
+            print(json.dumps({'cloudcliKeyRequired': True}))
+        except GatewayError as error:
+            print(json.dumps({'cloudcliBackendError': str(error)}))
     elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-public-gateway' and os.getuid():
         try:
             print(json.dumps(prepare_public_gateway(Path.home(), Path(sys.argv[2]), json.load(sys.stdin))))

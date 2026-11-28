@@ -97,7 +97,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         'mount-dialog':[540,510],'client-window':[745,490],
         'login-help-dialog':[620,495],'ip-policy-dialog':[490,495],'socks-dialog':[490,505],
         'remote-folder-dialog':[460,435],'operation-log-dialog':[540,425],
-        'claude-desktop-dialog':[450,320],'gateway-repair-dialog':[450,320],'cloud-remote-dialog':[470,445],
+        'claude-desktop-dialog':[450,470],'gateway-repair-dialog':[450,420],'cloud-remote-dialog':[470,445],
         'advanced-dialog':[355,235],'resolution-dialog':[355,305],
         'create-folder-dialog':[380,250],'desktop-key-dialog':[360,190],'key-list-dialog':[480,265],
         'app-message-dialog':[400,300]
@@ -151,7 +151,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     let publicGatewayError;
     let publicGatewayCreatedAccount;
     let publicGatewayEnabled=false,publicGatewayLoading=false,publicGatewayReachable=false,publicGatewayMissing=false;
-    let publicGatewayUpgrade=false,publicGatewayNeedsCloudKey=false;
+    let publicGatewayUpgrade=false,publicGatewayNeedsCloudKey=false,publicGatewayNeedsCloudLogin=false;
     const minimumGatewayRevision=23;
     let bundledGatewayRevision=minimumGatewayRevision, publicGatewayLegacy=false;
     let publicGatewayTask,publicGatewayTimer;
@@ -292,7 +292,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function prepareWorkspace(settings){
       stopConnectionMonitors();
       publicGatewayEnabled=false;publicGatewayReachable=false;publicGatewayLoading=false;publicGatewayMissing=false;
-      publicGatewayUpgrade=false;publicGatewayNeedsCloudKey=false;
+      publicGatewayUpgrade=false;publicGatewayNeedsCloudKey=false;publicGatewayNeedsCloudLogin=false;
       bundledGatewayRevision=minimumGatewayRevision;publicGatewayLegacy=false;
       publicGatewayOperation=publicGatewayStatusError='';
       publicGatewayError=undefined;
@@ -841,14 +841,15 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       updateButton.type=updateAvailable?'submit':'button';
       updateButton.disabled=unavailable||!updateAvailable;
       $('#public-gateway-runtime').disabled=!ready;
-      $('#safe-code-api-enable').disabled=unavailable||checking||publicGatewayEnabled||updateAvailable;
-      $('#safe-code-api-enable').textContent=publicGatewayEnabled?'已启用':'启用';
+      $('#safe-code-api-enable').disabled=unavailable||checking||(publicGatewayEnabled&&!publicGatewayNeedsCloudKey)||updateAvailable;
+      $('#safe-code-api-enable').textContent=publicGatewayNeedsCloudKey&&publicGatewayEnabled?'重新授权':publicGatewayEnabled?'已启用':'启用';
       $('#safe-code-api-manage').disabled=unavailable||!publicGatewayEnabled||publicGatewayLegacy;
-      $('#safe-code-api-repair').disabled=unavailable||publicGatewayMissing;
+      $('#safe-code-api-repair').disabled=unavailable;
       $('#safe-code-cloudcli-config').hidden=!publicGatewayNeedsCloudKey;
-      $('#safe-code-cloudcli-api-key').disabled=!!publicGatewayOperation;
+      for(const field of $('#safe-code-cloudcli-config').querySelectorAll('input,select'))field.disabled=!!publicGatewayOperation;
+      $('#safe-code-cloudcli-auth-mode').disabled=!!publicGatewayOperation||publicGatewayNeedsCloudLogin;
       $('#claude-desktop-dialog-state').textContent=publicGatewayOperation?'处理中…':checking?'正在读取…':
-        !publicGatewayReachable?'状态待确认':publicGatewayEnabled?'公网已启用':publicGatewayUpgrade?'待升级':
+        !publicGatewayReachable?'状态待确认':publicGatewayNeedsCloudKey?'待授权':publicGatewayEnabled?'公网已启用':publicGatewayUpgrade?'待升级':
         publicGatewayMissing?'待安装':'未启用';
       $('#safe-code-api-progress').textContent=gatewayInstructions(ready,checking);
     }
@@ -864,7 +865,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }
       if(!publicGatewayReachable&&publicGatewayStatusError)return publicGatewayStatusError+
         (publicGatewayEnabled?' 点击「管理网关」重试，也可以关闭窗口后检查 SSH 连接。':' 检查 SSH 连接后，点击「启用」重试。');
-      if(publicGatewayNeedsCloudKey)return '填写下方的 CloudCLI API Key，再点击「'+(publicGatewayUpgrade?'更新网关':'启用')+'」。';
+      if(publicGatewayNeedsCloudKey)return publicGatewayNeedsCloudLogin
+        ?'请用当前的 CloudCLI 网页账号重新授权，以恢复桌面工具审批。'
+        :'请使用已有的 CloudCLI 网页账号授权，或填入 CloudCLI API Key。';
       if(publicGatewayUpgrade)return '当前客户端包含新版网关。点击「更新网关」更新 VPS，保留已有 API Key。';
       if(publicGatewayEnabled)return '点击「管理网关」创建 API Key，再回到主界面粘贴。';
       if(publicGatewayMissing)return '点击「启用」安装并开放公网网关。首次安装可能需要几分钟。';
@@ -889,7 +892,6 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         publicGatewayLegacy=!publicGatewayMissing&&(status.backend!=='cloudcli'||(status.gatewayRevision??0)<minimumGatewayRevision);
         publicGatewayUpgrade=!publicGatewayMissing&&(publicGatewayLegacy||(status.gatewayRevision??0)<bundledGatewayRevision);
         publicGatewayEnabled=status.enabled===true;
-        if(status.cloudcliConfigured===true||(publicGatewayEnabled&&!publicGatewayLegacy))publicGatewayNeedsCloudKey=false;
         if(!publicGatewayUpgrade&&(publicGatewayError?.action==='update'||(publicGatewayEnabled&&publicGatewayError?.action==='enable')))publicGatewayError=undefined;
       }
       publicGatewayReachable=reachable;
@@ -973,25 +975,57 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         void openManagedGateway();
     };
     $('#claude-desktop-close').onclick=()=>publicGatewayDialog.close();
+    const cloudAuthMode=$('#safe-code-cloudcli-auth-mode');
+    const cloudUsername=$('#safe-code-cloudcli-username'),cloudPassword=$('#safe-code-cloudcli-password');
+    const cloudKey=$('#safe-code-cloudcli-api-key');
+    function clearCloudAuthorization(){
+      cloudUsername.value=cloudPassword.value=cloudKey.value='';
+    }
+    function renderCloudAuthorization(){
+      const useLogin=cloudAuthMode.value==='login';
+      $('#safe-code-cloudcli-login-fields').hidden=!useLogin;
+      $('#safe-code-cloudcli-key-fields').hidden=useLogin;
+    }
+    cloudAuthMode.onchange=()=>{clearCloudAuthorization();renderCloudAuthorization();};
+    function requireCloudAuthorization(status){
+      publicGatewayNeedsCloudKey=true;
+      publicGatewayNeedsCloudLogin=!!status.cloudcliLoginRequired;
+      if(publicGatewayNeedsCloudLogin)cloudAuthMode.value='login';
+      renderCloudAuthorization();
+    }
     publicGatewayDialog.addEventListener('close',()=>{
-      if(!publicGatewayDialog.open)$('#safe-code-cloudcli-api-key').value='';
+      if(!publicGatewayDialog.open)clearCloudAuthorization();
     });
     const repairDialog=$('#gateway-repair-dialog'), repairStatus=$('#gateway-repair-status');
     const repairCloud=$('#gateway-repair-cloudcli'), repairStart=$('#gateway-repair-start');
-    const repairBack=$('#gateway-repair-back');
+    const repairBack=$('#gateway-repair-back'),repairCleanup=$('#gateway-repair-cleanup');
     let repairing=false;
+    function renderRepairScope(){
+      const cleanup=repairCleanup.checked;
+      repairCloud.disabled=repairing||cleanup||publicGatewayMissing;
+      repairCleanup.disabled=repairing||publicGatewayMissing;
+      $('#gateway-repair-heading').textContent=cleanup?'彻底卸载两个服务':'重装公网网关';
+      $('#gateway-repair-description').textContent=cleanup
+        ?'卸载完成后，可先安装 CloudCLI 并注册网页账号，也可直接启用网关。'
+        :'使用当前 Safe Code 客户端内置版本重新安装，保留 API Key、证书、用量记录和监听设置。';
+      repairStart.textContent=cleanup?'继续卸载':'开始重装';
+      repairStart.classList.toggle('danger',cleanup);
+    }
+    repairCleanup.onchange=renderRepairScope;
     function setRepairBusy(value){
       repairing=value;
-      repairCloud.disabled=repairStart.disabled=value;
+      repairStart.disabled=value;
+      renderRepairScope();
       for(const button of repairDialog.querySelectorAll('[data-close-gateway-repair]'))button.disabled=value;
     }
     $('#safe-code-api-repair').onclick=()=>{
       if($('#safe-code-api-repair').disabled||repairDialog.open)return;
       repairCloud.checked=false;
+      repairCleanup.checked=publicGatewayMissing;
       setRepairBusy(false);
       repairStart.hidden=false;
       repairBack.textContent='取消';
-      repairStatus.textContent='重装期间服务会短暂中断，建议等正在运行的请求完成。';
+      repairStatus.textContent='请等正在运行的请求完成后再继续。';
       repairDialog.showModal();
     };
     for(const button of repairDialog.querySelectorAll('[data-close-gateway-repair]')){
@@ -1013,21 +1047,39 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     $('#gateway-repair-form').onsubmit=async event=>{
       event.preventDefault();
       if(repairing||repairStart.hidden||!connectionReady||publicGatewayOperation)return;
-      const attempt=connectionAttempt, reinstallCloudCLI=repairCloud.checked;
+      const attempt=connectionAttempt, cleanup=repairCleanup.checked, reinstallCloudCLI=repairCloud.checked&&!cleanup;
+      if(cleanup){
+        setRepairBusy(true);
+        const confirmed=await showAppMessage(
+          '将停止并卸载当前连接服务器上的 Safe Code API 网关和 CloudCLI。CloudCLI 网页账号、项目与对话索引，以及网关 Key、证书、配对和用量将永久删除。工作目录、挂载和 Claude Code 原生记录会保留。',
+          {title:'确认彻底卸载',confirm:'彻底卸载',cancel:'返回',danger:true,
+           showIf:()=>attempt===connectionAttempt&&connectionReady&&repairDialog.open});
+        if(!confirmed||attempt!==connectionAttempt||!connectionReady||!repairDialog.open){setRepairBusy(false);return;}
+      }
       setRepairBusy(true);
-      setPublicGatewayOperation('正在修复网关。');
-      repairStatus.textContent=reinstallCloudCLI?'正在重装网关和 CloudCLI，下载安装可能需要几分钟。':'正在重装网关并检查服务。';
+      setPublicGatewayOperation(cleanup?'正在彻底卸载网关和 CloudCLI。':'正在修复网关。');
+      repairStatus.textContent=cleanup?'正在停止服务并删除受管数据。':
+        reinstallCloudCLI?'正在重装网关和 CloudCLI，下载安装可能需要几分钟。':'正在重装网关并检查服务。';
       try{
         await publicGatewayTask?.promise;
         if(attempt!==connectionAttempt)return;
-        const status=await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI});
+        const status=await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI,...(cleanup?{cleanup}: {})});
         if(attempt!==connectionAttempt)return;
         publicGatewayError=undefined;
+        if(cleanup){
+          publicGatewayNeedsCloudKey=publicGatewayNeedsCloudLogin=false;
+          publicGatewayCreatedAccount=undefined;
+          clearCloudAuthorization();
+          applyServer({...nativeServer,cloudReady:false});
+        }
         renderPublicGatewayStatus(status);
-        repairStatus.textContent=status.cloudcliReinstalled?'网关和 CloudCLI 已重装，服务检查通过。':'网关已重装，服务检查通过。';
+        if(status.cloudcliKeyRequired)requireCloudAuthorization(status);
+        repairStatus.textContent=cleanup?'两个服务和受管数据已卸载。':
+          status.cloudcliKeyRequired?'网关程序已重装。请回到网关设置，重新授权 CloudCLI。':
+          status.cloudcliBackendError|| (status.cloudcliReinstalled?'网关和 CloudCLI 已重装，服务检查通过。':'网关已重装，服务检查通过。');
         repairStart.hidden=true;
         repairBack.textContent='完成';
-        if(reinstallCloudCLI&&status.cloudcliReinstalled&&repairDialog.open)
+        if(reinstallCloudCLI&&status.cloudcliReinstalled&&!status.cloudcliKeyRequired&&repairDialog.open)
           void showCloudCliLogin(status.cloudcliLogin,{repaired:true,needsSetup:status.cloudcliNeedsSetup,
             showIf:()=>attempt===connectionAttempt&&connectionReady});
       }catch(error){
@@ -1052,10 +1104,18 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       event.preventDefault();
       const updating=event.submitter?.id==='safe-code-api-update';
       if($(updating?'#safe-code-api-update':'#safe-code-api-enable').disabled)return;
-      const attempt=connectionAttempt, keyField=$('#safe-code-cloudcli-api-key');
-      const apiKey=publicGatewayNeedsCloudKey?keyField.value.trim():'';
-      if(publicGatewayNeedsCloudKey&&!apiKey){
-        publicGatewayError={message:'请填写 CloudCLI API Key。'};renderDesktopAccess();keyField.focus();return;
+      const attempt=connectionAttempt;
+      let cloudcli;
+      const authorizationField=cloudAuthMode.value==='login'?cloudUsername:cloudKey;
+      if(publicGatewayNeedsCloudKey){
+        if(cloudAuthMode.value==='login'&&cloudUsername.value.trim()&&cloudPassword.value)
+          cloudcli={login:{username:cloudUsername.value.trim(),password:cloudPassword.value}};
+        else if(cloudAuthMode.value==='key'&&cloudKey.value.trim())
+          cloudcli={apiKey:cloudKey.value.trim()};
+        else{
+          publicGatewayError={message:cloudAuthMode.value==='login'?'请填写 CloudCLI 网页用户名和密码。':'请填写 CloudCLI API Key。'};
+          renderDesktopAccess();authorizationField.focus();return;
+        }
       }
       publicGatewayError=undefined;
       let needsCloudKey=false;
@@ -1069,21 +1129,24 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           renderPublicGatewayStatus(status);
         }
         if(updating!==publicGatewayUpgrade)return;
-        if(publicGatewayMissing||publicGatewayUpgrade){
-          keyField.value='';
+        if(publicGatewayMissing||publicGatewayUpgrade||cloudcli){
+          clearCloudAuthorization();
           setPublicGatewayOperation(updating?'正在更新公网网关。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
-          const status=updating&&!publicGatewayLegacy?
+          const status=updating&&!publicGatewayLegacy&&!cloudcli?
             await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false}):
-            await native('safeCodeApi.install',apiKey?{accepted:true,cloudcli:{apiKey}}:{accepted:true},{
+            await native('safeCodeApi.install',cloudcli?{accepted:true,cloudcli}:{accepted:true},{
             ms:13*60000,message:'等待网关部署结果超时，服务器可能仍在处理。'
           });
           if(attempt!==connectionAttempt)return;
           if((status.cloudcliKeyRequired||status.backend==='cloudcli')&&!nativeServer.cloudReady)
             applyServer({...nativeServer,cloudReady:true});
           if(status.cloudcliKeyRequired){
-            publicGatewayNeedsCloudKey=needsCloudKey=true;
+            needsCloudKey=true;
+            requireCloudAuthorization(status);
             return;
           }
+          publicGatewayNeedsCloudKey=publicGatewayNeedsCloudLogin=false;
+          if(status.cloudcliBackendError)throw new Error(status.cloudcliBackendError);
           publicGatewayCreatedAccount=status.cloudcliAccount;
           renderPublicGatewayStatus(status);
         }
@@ -1103,12 +1166,12 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(error){
         if(attempt===connectionAttempt){
           publicGatewayReachable=false;
-          publicGatewayError={action:updating?'update':'enable',message:error.message+(updating?' 检查连接后重试更新。':' 检查连接后，点击「启用」重试。')};
+          publicGatewayError={action:updating?'update':'enable',message:error.message+(publicGatewayNeedsCloudKey?'':updating?' 检查连接后重试更新。':' 检查连接后，点击「启用」重试。')};
         }
       }finally{
         if(attempt===connectionAttempt){
           setPublicGatewayOperation('');
-          if(needsCloudKey&&publicGatewayDialog.open)keyField.focus();
+          if(needsCloudKey&&publicGatewayDialog.open)(cloudAuthMode.value==='login'?cloudUsername:cloudKey).focus();
           showCreatedGatewayAccount();
           void refreshPublicGateway();
         }

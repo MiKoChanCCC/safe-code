@@ -148,8 +148,21 @@
       <p class="config-description">为 Claude Desktop 签发 Safe Code API Key。请妥善保管密钥，持有者可以通过网关使用 VPS 上的 CloudCLI。</p>
       <p id="safe-code-api-progress" class="config-description" role="status"></p>
       <div id="safe-code-cloudcli-config" hidden>
-        <p class="config-description">此 VPS 已有 CloudCLI 账户。请在 <a id="safe-code-open-cloudcli" href="#">CloudCLI 设置</a> 中创建后端 API Key，填入下方后继续启用。</p>
-        <label for="safe-code-cloudcli-api-key">CloudCLI API Key<input id="safe-code-cloudcli-api-key" type="password" maxlength="512" autocomplete="off"></label>
+        <label for="safe-code-cloudcli-auth-mode">CloudCLI 授权方式
+          <select id="safe-code-cloudcli-auth-mode">
+            <option value="login">使用 CloudCLI 网页账号</option>
+            <option value="key">使用 CloudCLI API Key</option>
+          </select>
+        </label>
+        <div id="safe-code-cloudcli-login-fields">
+          <label for="safe-code-cloudcli-username">CloudCLI 用户名<input id="safe-code-cloudcli-username" maxlength="512" autocomplete="off" spellcheck="false"></label>
+          <label for="safe-code-cloudcli-password">CloudCLI 密码<input id="safe-code-cloudcli-password" type="password" maxlength="512" autocomplete="off"></label>
+          <p class="config-description">SafeCode 会在服务器本机验证登录，自行为网关创建 Key。登录信息会保存在服务器的私有配置里，供桌面工具审批和查询密码使用。</p>
+        </div>
+        <div id="safe-code-cloudcli-key-fields" hidden>
+          <p class="config-description">在 <a id="safe-code-open-cloudcli" href="#">CloudCLI 设置</a> 中创建 API Key，再粘贴到下方。</p>
+          <label for="safe-code-cloudcli-api-key">CloudCLI API Key<input id="safe-code-cloudcli-api-key" type="password" maxlength="512" autocomplete="off"></label>
+        </div>
       </div>
     </div>
     <div class="config-footer">
@@ -166,11 +179,15 @@
 <dialog id="gateway-repair-dialog" class="config-dialog gateway-repair-dialog" aria-labelledby="gateway-repair-title">
   <header class="titlebar"><span class="app-name" id="gateway-repair-title">Safe Code API · 故障修复</span><button type="button" class="close" data-close-gateway-repair aria-label="关闭故障修复">×</button></header>
   <form class="config-body" id="gateway-repair-form">
-    <h2>重装公网网关</h2>
-    <p class="config-description">使用当前 Safe Code 客户端内置版本重新安装，保留 API Key、证书、用量记录和监听设置。</p>
+    <h2 id="gateway-repair-heading">重装公网网关</h2>
+    <p id="gateway-repair-description" class="config-description">使用当前 Safe Code 客户端内置版本重新安装，保留 API Key、证书、用量记录和监听设置。</p>
     <label class="policy-toggle">
       <input type="checkbox" id="gateway-repair-cloudcli">
       <span>同时重装 CloudCLI<small>重新安装已部署的官方版本，保留账号、对话和项目。</small></span>
+    </label>
+    <label class="policy-toggle gateway-cleanup-option">
+      <input type="checkbox" id="gateway-repair-cleanup">
+      <span>彻底卸载网关和 CloudCLI<small>删除服务、CloudCLI 账号及项目和对话索引，以及网关 Key、证书、配对、用量和配置。工作目录和 Claude Code 原生记录会保留。</small></span>
     </label>
     <p id="gateway-repair-status" class="config-description" role="status">重装期间服务会短暂中断，建议等正在运行的请求完成。</p>
     <div class="config-footer">

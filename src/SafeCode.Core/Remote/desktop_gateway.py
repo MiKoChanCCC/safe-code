@@ -232,6 +232,10 @@ class GatewayError(Exception):
         self.status = status
 
 
+class CloudCliKeyRejected(GatewayError):
+    pass
+
+
 CLOUDCLI_CONFIG = Path('.config/safe-code/cloudcli-gateway.json')
 DEFAULT_CLOUDCLI_PROJECT = Path('.local/share/safe-code/cloudcli-workspace')
 DEFAULT_CLOUDCLI_MODELS = ('claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5')
@@ -313,7 +317,7 @@ def verify_cloudcli_agent(config):
             conn.request('POST', '/api/agent', b'{}', {'Content-Type': 'application/json', 'x-api-key': config['apiKey']})
             with conn.getresponse() as response:
                 if response.status in (401, 403):
-                    raise GatewayError('CloudCLI 拒绝了网关使用的 API Key，请检查 CloudCLI 的密钥设置。', 503)
+                    raise CloudCliKeyRejected('CloudCLI 拒绝了网关使用的 API Key，请检查 CloudCLI 的密钥设置。', 503)
                 if response.status == 400 and json.loads(response.read(4096)).get('error') == 'Either githubUrl or projectPath is required':
                     return
     except (OSError, HTTPException, ValueError, AttributeError):

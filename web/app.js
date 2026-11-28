@@ -422,6 +422,7 @@ function appDialog(message,options={}){
     body.style.whiteSpace=options.preserveWhitespace?'pre-wrap':'';
     $('#app-message-details').hidden=!options.details;$('#app-message-details').open=false;$('#app-message-details').ontoggle=()=>{$('#app-message-details summary').textContent=$('#app-message-details').open?'收起服务器指纹':'查看服务器指纹';};$('#app-message-detail-text').textContent=options.details||'';
     const yes=$('#app-message-confirm'),no=$('#app-message-cancel');yes.textContent=options.confirm||'知道了';no.textContent=options.cancel||'取消';no.hidden=!options.cancel;
+    yes.classList.toggle('danger',Boolean(options.danger));
     yes.onclick=()=>dialog.close('confirm');no.onclick=()=>dialog.close('cancel');dialog.querySelector('[data-dialog-dismiss]').onclick=()=>dialog.close('cancel');
     dialog.addEventListener('close',()=>{
       if(options.clearOnClose)body.textContent='';

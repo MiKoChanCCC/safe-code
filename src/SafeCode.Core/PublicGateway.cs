@@ -239,6 +239,15 @@ public sealed partial class SshSession
         return JsonSerializer.SerializeToElement(response);
     }
 
+    public async Task<JsonElement> CleanupPublicGatewayAsync(CancellationToken ct)
+    {
+        var result = await RequestAsync<JsonElement>("safe_code_api_repair",
+            new { action = "cleanup", accepted = true, confirmation = "delete_gateway_and_cloudcli" }, ct);
+        RememberPublicGateway(result);
+        if (Server is { } server) server.CloudReady = false;
+        return result;
+    }
+
     private static async Task<Dictionary<string, string>> LoadGatewayPackageAsync(CancellationToken ct)
     {
         var assembly = Assembly.GetExecutingAssembly();

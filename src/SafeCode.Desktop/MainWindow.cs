@@ -575,7 +575,10 @@ public sealed class MainWindow : Window
                 if(deploying||gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前操作完成。");
                 var repairSession=RequireGatewaySession();
                 deploying=true;activeStep="gateway_repair";
-                try{return await repairSession.RepairPublicGatewayAsync(
+                try{
+                    if(args.TryGetProperty("cleanup",out var cleanup) && cleanup.ValueKind==JsonValueKind.True)
+                        return await repairSession.CleanupPublicGatewayAsync(lifetime.Token);
+                    return await repairSession.RepairPublicGatewayAsync(
                     args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.enablePublic":

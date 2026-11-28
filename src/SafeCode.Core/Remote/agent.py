@@ -2,6 +2,7 @@
 """Safe Code Ubuntu 部署端。仅由客户端显式请求运行；不包含服务凭据。"""
 import base64,contextlib,fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shlex,shutil,subprocess,sys,time,tempfile
 from pathlib import Path
+from http.client import HTTPConnection, HTTPException
 STATE=Path('/var/lib/safe-code')
 SECRETS_PATH=Path('/etc/davfs2/secrets')
 REDACTIONS=[]
@@ -107,6 +108,18 @@ target=base/relative;operation=request['operation']
 checked=target.parent.resolve() if operation in ['alias','check_alias','remove_alias'] else target.resolve()
 if not checked.is_relative_to(base):raise ValueError('用户配置路径指向主目录之外，已拒绝操作。')
 os.umask(0o077)
+if operation=='gateway_cleanup':
+    import shutil
+    for path in request['paths']:
+        item=base/path
+        if not item.is_relative_to(base) or '..' in item.parts or item.resolve()!=item:
+            raise ValueError('检测到重定向的数据路径，已停止清理。')
+        if item.exists():
+            if item.is_dir():shutil.rmtree(item)
+            else:item.unlink()
+        if item.exists() or item.is_symlink():
+            raise ValueError('服务数据未能删除，请重试彻底卸载。')
+    sys.exit(0)
 if operation=='mkdir':
     if not target.parent.is_dir():raise ValueError('上级文件夹不存在，请重新选择。')
     try:target.mkdir(mode=0o700)
@@ -864,6 +877,23 @@ def setup_cloud_onboarding(options):
     sync_cloud_mount_projects()
     return report
 
+def wait_for_cloudcli_start(port=3001):
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        with contextlib.closing(HTTPConnection('127.0.0.1',port,timeout=2)) as connection:
+            try:
+                connection.request('GET','/api/auth/status')
+                with connection.getresponse() as response:
+                    if response.status==200 and type(json.loads(response.read(16384)).get('needsSetup')) is bool:
+                        return
+            except (OSError,HTTPException,ValueError,AttributeError):
+                pass
+        if not active('safe-code-cloudcli'):
+            raise RuntimeError('CloudCLI 启动失败，请检查专属服务日志。')
+        time.sleep(.5)
+    raise RuntimeError('CloudCLI 已启动，但本机授权接口未就绪。请检查 CloudCLI 服务日志后重试。')
+
+
 def setup_cloud(options):
     secure_root_directory('/mnt/safe-code',0o755)
     a=account();apt(['curl','xz-utils','ca-certificates','git'])
@@ -893,8 +923,7 @@ def setup_cloud(options):
     write(path,unit)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
     if changed:run(['systemctl','restart','safe-code-cloudcli'])
-    time.sleep(3)
-    if not active('safe-code-cloudcli'):raise RuntimeError('CloudCLI 启动失败，请检查专属服务日志。')
+    wait_for_cloudcli_start()
     setup_cloud_onboarding(options)
     log('CloudCLI 已就绪。首次创建网页账户后可直接进入主界面，Claude 账号授权由本人完成。')
 
@@ -1148,6 +1177,8 @@ def safe_code_api(options):
         return install_safe_code_api(entry, command, options, work_python)
     if action=='repair':
         return repair_safe_code_api(entry, command, options, work_python)
+    if action=='cleanup':
+        return cleanup_safe_code_api(entry, command, options)
     if action=='repair_cloudcli_login':
         return read_cloudcli_login(work_python, options.get('port') or 0)
     if action=='cloudcli_login':
@@ -1261,6 +1292,135 @@ def installed_gateway_revision(path):
     with path.open('rb') as stream:
         match=re.search(rb'^GATEWAY_REVISION\s*=\s*(\d+)\s*$',stream.read(2*1024*1024),re.M)
     return int(match[1]) if match else None
+
+def cleanup_paths(paths):
+    mounts = [Path(re.sub(r'\\([0-7]{3})',lambda match:chr(int(match[1],8)), line.split()[4]))
+              for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    for path in paths:
+        if path.resolve()!=path or any(mount.is_relative_to(path) for mount in mounts):
+            raise RuntimeError('发现符号链接或挂载点，未清理 '+str(path)+'。')
+
+
+def cleanup_safe_code_api(entry, command, options):
+    if options.get('accepted') is not True or options.get('confirmation')!='delete_gateway_and_cloudcli':
+        raise ValueError('请再次确认彻底卸载网关和 CloudCLI。')
+    secure_root_directory(STATE,0o700)
+    with (STATE/'install.lock').open('a') as install_lock, (STATE/'desktop-api-port.lock').open('a') as port_lock:
+        try:
+            for lock in (install_lock,port_lock):fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OperationError('deployment_busy','VPS 有部署或网关设置正在处理，请稍后再试。') from None
+        return remove_managed_gateway_and_cloudcli(entry,command)
+
+
+def remove_managed_gateway_and_cloudcli(entry, command):
+    work_home=Path(entry.pw_dir)
+    cloud=API_DIRECTORY.parent/'cloudcli'
+    devices=API_DIRECTORY.parent/'desktop-device'
+    state=work_home/API_STATE
+    cloud_state=work_home/'.local/state/safe-code-cloud'
+    cloud_default=work_home/'.cloudcli/auth.db'
+    cloud_database=cloud_state/'auth.db'
+    cleanup_paths([API_DIRECTORY,cloud,devices,API_UNIT,CLOUD_UNIT])
+    for directory in (API_DIRECTORY,cloud,devices):
+        if directory.exists():
+            info=directory.stat()
+            if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
+                raise RuntimeError('服务程序目录归属异常，未清理 '+str(directory)+'。')
+    for fixture in ('safe-code-cloudcli-ingress-214.service','safe-code-device-frps-214.service'):
+        if run(['systemctl','show','-p','LoadState','--value',fixture],check=False,timeout=8).stdout.strip()=='loaded':
+            raise RuntimeError('这台服务器运行 214 共享测试服务，彻底卸载只能在隔离环境执行。')
+    starts={
+        API_UNIT:(API_DIRECTORY,f'/usr/bin/python3 -B {API_DIRECTORY}/server.py --state {state} serve'),
+        CLOUD_UNIT:(work_home,f'{cloud.parent}/node/bin/node {cloud}/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'),
+    }
+    for unit,(directory,arguments) in starts.items():
+        loaded=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8).stdout.strip()
+        if unit.exists():
+            managed_service(unit,directory,entry.pw_name,arguments)
+        elif loaded!='not-found':
+            raise RuntimeError('检测到其他安装管理的 '+unit.name+'，未卸载。')
+    if CLOUD_UNIT.exists():
+        environment=run(['systemctl','show','-p','Environment','--value',CLOUD_UNIT.name],timeout=8).stdout
+        cloud_env=dict(item.split('=',1) for item in shlex.split(environment) if '=' in item)
+        cloud_database=Path(cloud_env.get('DATABASE_PATH',str(cloud_default)))
+        environment_files=run(['systemctl','show','-p','EnvironmentFiles','--value',CLOUD_UNIT.name],timeout=8).stdout
+        if environment_files.strip() or cloud_env.get('HOME',str(work_home))!=str(work_home) or cloud_database not in (cloud_state/'auth.db',cloud_default):
+            raise RuntimeError('CloudCLI 使用自定义账号数据路径，未执行彻底卸载。')
+
+    # The provisioning manifest is root-owned and records the exact private service units.
+    device_units=[API_UNIT.with_name(name) for name in ('safe-code-desktop-frps.service','safe-code-desktop-device-auth.service')]
+    cleanup_paths(device_units)
+    manifest=devices/'managed.json'
+    saved={}
+    if manifest.exists() or manifest.is_symlink():
+        if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_uid!=0 or manifest.stat().st_mode&0o022:
+            raise RuntimeError('设备服务归属异常，未执行彻底卸载。')
+        saved=json.loads(manifest.read_text())
+        if saved.get('user')!=entry.pw_name or saved.get('state')!=str(state):
+            raise RuntimeError('设备服务属于另一个工作账户，未执行彻底卸载。')
+    for unit in device_units:
+        loaded=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8).stdout.strip()
+        if unit.exists():
+            fragment=run(['systemctl','show','-p','FragmentPath','--value',unit.name],timeout=8).stdout.strip()
+            if (fragment!=str(unit) or not unit.is_file() or unit.stat().st_uid!=0 or unit.stat().st_mode&0o022
+                or unit.read_text()!=saved.get('units',{}).get(unit.name)):
+                raise RuntimeError('无法确认 '+unit.name+' 的归属，未执行彻底卸载。')
+        elif loaded!='not-found':
+            raise RuntimeError('检测到其他安装管理的 '+unit.name+'，未卸载。')
+
+    units=[API_UNIT,*device_units,CLOUD_UNIT]
+    overrides=[unit.with_name(unit.name+'.d') for unit in units]
+    cleanup_paths(overrides)
+    for directory in overrides:
+        if directory.exists():
+            info=directory.stat()
+            if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
+                raise RuntimeError('服务覆写目录归属异常，未执行彻底卸载。')
+            if directory.name in {unit.name+'.d' for unit in device_units} and any(directory.iterdir()):
+                raise RuntimeError('设备服务具有自定义覆写，未执行彻底卸载。')
+
+    paths=[state,cloud_state,work_home/'.ssh/safe-code-devices']
+    config=work_home/'.config/safe-code'
+    paths.extend(config/name for name in ('cloudcli-gateway.json','cloudcli-gateway-onboarding.json','cloudcli-gateway.lock'))
+    # A separate stock CloudCLI can own its default database in the same home.
+    if cloud_database==cloud_default or not any(cloud_default.with_name('auth.db'+suffix).exists() for suffix in ('','-wal','-shm','-journal')):
+        paths.append(cloud_default.parent)
+    cleanup_paths(paths)
+    if active(API_UNIT.name):
+        try:
+            settings=safe_code_api_admin(command,{'action':'settings'},timeout=3)
+        except (RuntimeError,subprocess.TimeoutExpired):
+            settings={}  # The destructive recovery also supports a broken admin socket.
+        if settings.get('busy'):
+            raise RuntimeError('网关还有运行中或排队的请求，请等任务完成后再卸载。')
+
+    log('正在停止网关、CloudCLI 和专用设备服务…')
+    for unit in units:
+        if unit.exists():
+            run(['systemctl','disable','--now',unit.name],timeout=30)
+        if active(unit.name):
+            raise RuntimeError('未能停止 '+unit.name+'，请重试彻底卸载。')
+    log('正在删除受管的账号、网关凭据和程序文件…')
+    user_files('gateway_cleanup', '.',paths=[str(path.relative_to(work_home)) for path in paths])
+    # Keep the ownership manifest until the private units have been removed.
+    for directory in overrides:
+        if directory.exists():
+            shutil.rmtree(directory)
+    for unit in units:
+        if unit.exists():
+            run(['systemctl','reset-failed',unit.name],check=False,timeout=8)
+            unit.unlink()
+    run(['systemctl','daemon-reload'],timeout=15)
+    for directory in (API_DIRECTORY,cloud,devices):
+        if directory.exists():
+            shutil.rmtree(directory)
+    for unit in units:
+        state_after=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8)
+        if state_after.stdout.strip()!='not-found':
+            raise RuntimeError('服务 '+unit.name+' 仍存在，请检查服务器后重试。')
+    return {'installed':False,'enabled':False,'cloudcliConfigured':False,'cloudcliUninstalled':True}
+
 
 def stage_cloudcli_repair(cloud, staged):
     node_root=API_DIRECTORY.parent/'node'
@@ -1454,7 +1614,10 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
                 status=safe_code_api_admin(command,{'action':'public_status'},timeout=3)
                 if status.get('backend')=='cloudcli' and status.get('gatewayRevision')==revision:
                     log('网关重装完成，服务检查通过。')
-                    return {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check}
+                    probe = run([*work_python,'-B',str(API_DIRECTORY/'configure_cloudcli.py'),
+                                 '--validate-gateway-key'],timeout=8)
+                    return {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check,
+                            **json.loads(probe.stdout or '{}')}
             except (RuntimeError,subprocess.TimeoutExpired):
                 pass
             time.sleep(.5)
@@ -1508,16 +1671,26 @@ def install_safe_code_api(entry, command, options, work_python):
                 raise RuntimeError('无法确认现有 Safe Code API 服务归属，请检查 VPS 服务配置。')
         with tempfile.TemporaryDirectory(prefix='desktop-api-install-',dir=STATE) as folder:
             gateway_install_files(options,Path(folder))
+            previous_revision=installed_gateway_revision(API_DIRECTORY/'server.py')
+            candidate_revision=installed_gateway_revision(Path(folder)/'server.py')
+            if previous_revision is not None and (candidate_revision is None or candidate_revision<previous_revision):
+                raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
             # Stage code under a root-owned directory and send credentials only over stdin.
-            credentials = options.get('cloudcli') or {}
-            if not isinstance(credentials,dict):
+            supplied = options.get('cloudcli') or {}
+            if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
+                raise ValueError('CloudCLI 授权信息格式无效。')
+            key = supplied.get('apiKey')
+            login = supplied.get('login')
+            if key is not None and (not isinstance(key,str) or len(key)>512):
                 raise ValueError('CloudCLI API Key 格式无效。')
-            key = credentials.get('apiKey')
-            if key is not None and not isinstance(key,str):
-                raise ValueError('CloudCLI API Key 格式无效。')
-            credentials = {'apiKey': key} if key else {}
+            if login is not None and (not isinstance(login,dict) or login.keys()!={'username','password'}
+                or any(not isinstance(value,str) or not 0<len(value)<=512 for value in login.values())):
+                raise ValueError('CloudCLI 网页用户名或密码格式无效。')
+            credentials = dict(supplied)
             if key:
                 REDACTIONS.append(key)
+            if login:
+                REDACTIONS.append(login['password'])
             with tempfile.TemporaryDirectory(prefix='safe-code-cloudcli-') as preflight:
                 path = Path(preflight)
                 path.chmod(0o755)
@@ -1526,25 +1699,30 @@ def install_safe_code_api(entry, command, options, work_python):
                     (path/name).chmod(0o644)
                 configure = [*work_python,'-B',str(path/'configure_cloudcli.py')]
                 config_path = work_home/'.config/safe-code/cloudcli-gateway.json'
-                if not config_path.is_file():
-                    probe = run([*configure,'--check-cloudcli'],check=False,timeout=8)
+                if CLOUD_UNIT.is_file() or not config_path.is_file():
+                    if CLOUD_UNIT.is_file():
+                        environment = run(['systemctl','show','-p','Environment','--value',CLOUD_UNIT.name],timeout=8)
+                        match = re.search(r'(?:^|\s)SERVER_PORT=(\d+)(?=\s|$)', environment.stdout)
+                        if match and 1 <= int(match[1]) <= 65535:
+                            credentials['port'] = int(match[1])
+                    probe_command = [*configure,'--check-cloudcli',str(credentials.get('port',3001))]
+                    if CLOUD_UNIT.is_file() and not active(CLOUD_UNIT.name):
+                        run(['systemctl','start',CLOUD_UNIT.name],timeout=30)
+                    probe = run(probe_command,check=False,timeout=8)
                     if probe.returncode:
-                        if active('safe-code-cloudcli'):
-                            raise RuntimeError('CloudCLI 已运行，但本机授权接口不可用，请检查服务。')
-                        if Path('/etc/systemd/system/safe-code-cloudcli.service').is_file():
-                            run(['systemctl','start','safe-code-cloudcli'],timeout=30)
-                        else:
+                        if not CLOUD_UNIT.is_file() and not active(CLOUD_UNIT.name):
                             log('正在安装 CloudCLI…')
                             setup_cloud({})
                         for _ in range(6):
-                            probe = run([*configure,'--check-cloudcli'],check=False,timeout=8)
+                            probe = run(probe_command,check=False,timeout=8)
                             if not probe.returncode:
                                 break
                             time.sleep(1)
                         if probe.returncode:
-                            raise RuntimeError('CloudCLI 已启动，但本机授权接口尚未就绪。')
+                            raise RuntimeError('未能访问 CloudCLI 本机授权接口，请检查服务与监听端口。')
+                    credentials['allowRegister'] = CLOUD_UNIT.is_file()
                     pending = config_path.with_name('cloudcli-gateway-onboarding.json')
-                    if (not credentials and (json.loads(probe.stdout)['needsSetup'] or pending.is_file())
+                    if (not key and (login or json.loads(probe.stdout)['needsSetup'] or pending.is_file())
                         and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode):
                         apt(['python3-websocket'])
                 checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE)],
@@ -1552,7 +1730,8 @@ def install_safe_code_api(entry, command, options, work_python):
                 if checked.get('error'):
                     raise ValueError(checked['error'])
                 if checked.get('cloudcliKeyRequired'):
-                    return {'cloudcliKeyRequired':True}
+                    return {'cloudcliKeyRequired':True, **({'cloudcliLoginRequired':True}
+                            if checked.get('cloudcliLoginRequired') else {})}
                 bind = checked['bind']
                 created = checked.get('created')
                 generated = checked.get('cloudcliAccount')
@@ -1562,11 +1741,12 @@ def install_safe_code_api(entry, command, options, work_python):
                 def installed(state):
                     if generated:
                         REDACTIONS.append(generated['password'])
+                        state['cloudcliAccount'] = generated
+                    if checked.get('finishOnboarding'):
                         try:
                             run([*configure,'--finish-public-gateway'],check=False,timeout=8)
                         except (OSError,subprocess.TimeoutExpired):
                             pass
-                        state['cloudcliAccount'] = generated
                     return state
                 if upgrading:
                     if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
@@ -1976,7 +2156,7 @@ def main():
     if op=='create_directory':result(create_directory(request.get('options') or {}));return
     if op=='safe_code_api_repair':
         options=request.get('options') or {}
-        if options.get('action')!='repair' or options.get('accepted') is not True:
+        if options.get('action') not in ('repair','cleanup') or options.get('accepted') is not True:
             raise ValueError('请先确认故障修复范围。')
         secure_root_directory(STATE,0o700)
         result(start_job(request) if request.get('background') else safe_code_api(options));return
