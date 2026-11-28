@@ -733,6 +733,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                                         'units':{frp.name:frp.read_text(),auth.name:auth.read_text()}}))
         running = {unit.name for unit in (api, cloud_unit, frp, auth)}
         transitions = []
+        protected = True
         uid = os.stat(app).st_uid
         actual_stat = Path.stat
 
@@ -746,6 +747,8 @@ if sys.stdin.buffer.read(1) == b'\r':
             transitions.append(args)
             if args[1:3] == ['disable','--now']:
                 running.remove(args[-1])
+            if 'ExecStartPre' in args and protected:
+                return SimpleNamespace(stdout='/srv/startup-validation')
             if 'Environment' in args:
                 return SimpleNamespace(stdout=f'HOME={home} DATABASE_PATH={database}')
             unit = unit_dir/args[-1]
@@ -773,6 +776,10 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent, 'safe_code_api_admin', return_value={'busy':True}) as admin):
             with self.assertRaisesRegex(ValueError, '再次确认'):
                 agent.cleanup_safe_code_api(entry, [], {'accepted':True})
+            with self.assertRaisesRegex(RuntimeError, '自定义启动钩子'):
+                agent.remove_managed_gateway_and_cloudcli(entry, [])
+            self.assertTrue(database.is_file())
+            protected = False
             with self.assertRaisesRegex(RuntimeError, '排队'):
                 agent.remove_managed_gateway_and_cloudcli(entry, [])
             self.assertTrue(database.is_file())

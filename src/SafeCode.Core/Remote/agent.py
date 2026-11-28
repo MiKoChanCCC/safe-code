@@ -1327,9 +1327,6 @@ def remove_managed_gateway_and_cloudcli(entry, command):
             info=directory.stat()
             if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
                 raise RuntimeError('服务程序目录归属异常，未清理 '+str(directory)+'。')
-    for fixture in ('safe-code-cloudcli-ingress-214.service','safe-code-device-frps-214.service'):
-        if run(['systemctl','show','-p','LoadState','--value',fixture],check=False,timeout=8).stdout.strip()=='loaded':
-            raise RuntimeError('这台服务器运行 214 共享测试服务，彻底卸载只能在隔离环境执行。')
     starts={
         API_UNIT:(API_DIRECTORY,f'/usr/bin/python3 -B {API_DIRECTORY}/server.py --state {state} serve'),
         CLOUD_UNIT:(work_home,f'{cloud.parent}/node/bin/node {cloud}/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'),
@@ -1338,6 +1335,9 @@ def remove_managed_gateway_and_cloudcli(entry, command):
         loaded=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8).stdout.strip()
         if unit.exists():
             managed_service(unit,directory,entry.pw_name,arguments)
+            for hook in ('ExecStartPre','ExecStartPost'):
+                if run(['systemctl','show','-p',hook,'--value',unit.name],timeout=8).stdout.strip():
+                    raise RuntimeError('服务 '+unit.name+' 有自定义启动钩子，未执行彻底卸载。')
         elif loaded!='not-found':
             raise RuntimeError('检测到其他安装管理的 '+unit.name+'，未卸载。')
     if CLOUD_UNIT.exists():
