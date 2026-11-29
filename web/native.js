@@ -98,7 +98,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         'login-help-dialog':[620,495],'ip-policy-dialog':[490,495],'socks-dialog':[490,505],
         'remote-folder-dialog':[460,435],'operation-log-dialog':[540,425],
         'claude-desktop-dialog':[450,470],'gateway-repair-dialog':[450,420],'cloud-remote-dialog':[470,445],
-        'advanced-dialog':[355,235],'resolution-dialog':[355,305],
+        'advanced-dialog':[355,235],'resolution-dialog':[355,305],'desktop-credentials-dialog':[382,340],
         'create-folder-dialog':[380,250],'desktop-key-dialog':[360,190],'key-list-dialog':[480,265],
         'app-message-dialog':[400,300]
       };
@@ -493,17 +493,41 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       selecting=false;selectedTasks.clear();busy=true;
       try{for(const i of queue)await runTask(i);}catch(error){showAppMessage(error.message);}finally{busy=false;renderTasks();}
     };
+    function fillCredentialRows(container,fields){
+      container.replaceChildren();
+      for(const [name,value] of fields){
+        const row=document.createElement('div');row.className='credential-row';
+        const label=document.createElement('span');label.textContent=name;
+        const group=document.createElement('div');group.className='credential-value';
+        const code=document.createElement('code');code.textContent=value;
+        const copy=document.createElement('button');copy.className='copy-button';copy.setAttribute('aria-label','复制'+name);copy.textContent='⧉';
+        copy.onclick=async()=>{await native('copy',{text:String(value)});copy.title='已复制';setTimeout(()=>copy.title='复制',1200);};
+        group.append(code,copy);row.append(label,group);container.append(row);
+      }
+    }
     $('#account-card').onclick=async()=>{
       try{
-        const account=await native('account');$('#result-body').replaceChildren();
-        for(const [name,value] of [['用户名',account.username],['密码',account.password]]){
-          const row=document.createElement('div');row.className='credential-row';const label=document.createElement('span');label.textContent=name;
-          const group=document.createElement('div');group.className='credential-value';const code=document.createElement('code');code.textContent=value;
-          const copy=document.createElement('button');copy.className='copy-button';copy.setAttribute('aria-label','复制'+name);copy.textContent='⧉';copy.onclick=async()=>{await native('copy',{text:value});copy.title='已复制';setTimeout(()=>copy.title='复制',1200);};group.append(code,copy);row.append(label,group);$('#result-body').append(row);
-        }
+        const account=await native('account');
+        fillCredentialRows($('#result-body'),[['用户名',account.username],['密码',account.password]]);
         $('#maintenance-result').showModal();
       }catch(error){showAppMessage(error.message);}
     };
+    if(isMac){
+      const button=$('#desktop-credentials');
+      const dialog=$('#desktop-credentials-dialog');
+      const fields=$('#desktop-credentials-fields');
+      button.hidden=false;
+      button.onclick=async()=>{
+        button.disabled=true;
+        try{
+          const {ip,port,username,password}=await native('desktop.credentials');
+          fillCredentialRows(fields,[['公网 IP',ip],['端口',port],['用户名',username],['密码',password]]);
+          dialog.showModal();
+        }catch(error){showAppMessage(error.message);}
+        finally{button.disabled=false;}
+      };
+      dialog.addEventListener('close',()=>fields.replaceChildren());
+    }
     async function runMaintenanceCard(selector,action){const card=$(selector);const caption=card.querySelector('span');const text=caption.textContent;card.disabled=true;caption.textContent='正在连接…';try{await action();}catch(e){showAppMessage(e.message);}finally{card.disabled=false;caption.textContent=text;}}
     $('#desktop-card').onclick=()=>runMaintenanceCard('#desktop-card',()=>native('desktop'));
     $('#terminal-card').onclick=()=>runMaintenanceCard('#terminal-card',async()=>{const result=await native('terminal');if(result)applyServer(result);});
@@ -698,7 +722,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     };
     if(isMac){
       $('#mac-rdp-options').hidden=false;
-      $('#rdp-display-hint').textContent='下次打开桌面时生效。使用 SDL FreeRDP 可免重复输入工作用户密码；其他客户端按其自身设置连接。';
+      $('#rdp-display-hint').textContent='下次使用 Windows App 打开桌面时生效。';
     }
     $('#desktop-resolution').onclick=async()=>{
       try{

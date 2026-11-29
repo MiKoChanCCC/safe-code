@@ -4,6 +4,24 @@ from pathlib import Path
 from unittest.mock import patch,Mock
 spec=importlib.util.spec_from_file_location('agent',Path(__file__).resolve().parents[1]/'src/SafeCode.Core/Remote/agent.py');a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
 class Installation(unittest.TestCase):
+    def test_public_desktop_config_preserves_loopback_and_is_idempotent(self):
+        initial = ('[Globals]\nport=tcp://127.0.0.1:3389\nsecurity_layer=negotiate\n'
+                   '[Xorg]\nport=-1\n')
+        public, previous = a.public_desktop_config(initial, '8.8.8.8')
+        self.assertIsNone(previous)
+        self.assertIn('port=tcp://127.0.0.1:3389 tcp://8.8.8.8:3389', public)
+        self.assertIn('security_layer=tls', public)
+        self.assertTrue(public.endswith('[Xorg]\nport=-1\n'))
+        self.assertEqual(a.public_desktop_config(public, '8.8.8.8'), (public, '8.8.8.8'))
+        moved, previous = a.public_desktop_config(public, '9.9.9.9')
+        self.assertEqual(previous, '8.8.8.8')
+        self.assertNotIn('8.8.8.8', moved)
+
+    def test_public_desktop_config_keeps_admin_listener_untouched(self):
+        custom = '[Globals]\nport=tcp://10.1.2.3:3389\nsecurity_layer=tls\n'
+        with self.assertRaisesRegex(RuntimeError, '自定义监听配置'):
+            a.public_desktop_config(custom, '8.8.8.8')
+
     def test_hostname_failure_never_changes_existing_password(self):
         previous={'username':'workspace','password':'old-fixture','hostname':'old-host'}
         calls=[]

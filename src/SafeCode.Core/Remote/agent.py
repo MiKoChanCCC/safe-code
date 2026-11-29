@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Safe Code Ubuntu 部署端。仅由客户端显式请求运行；不包含服务凭据。"""
-import base64,contextlib,fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shlex,shutil,subprocess,sys,time,tempfile
+import base64,contextlib,fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shlex,shutil,socket,ssl,subprocess,sys,time,tempfile
 from pathlib import Path
 from http.client import HTTPConnection, HTTPException
 STATE=Path('/var/lib/safe-code')
@@ -721,6 +721,119 @@ def setup_desktop(options):
     run(['systemctl','enable','xrdp']);run(['systemctl','restart','xrdp'])
     if not active('xrdp'):raise RuntimeError('xrdp 启动失败，请检查系统日志。')
     log('XFCE 与 xrdp 已就绪。RDP 仅监听回环地址，通过 SSH 连接。')
+
+RDP_PORT=3389
+RDP_LOOPBACK='tcp://127.0.0.1:3389'
+RDP_PUBLIC_MARKER='; Safe Code public RDP\n'
+
+def public_desktop_address(host, observed_egress):
+    import network
+    assigned={ipaddress.IPv4Address(address) for address in network.assigned()}
+    public={address for address in assigned if address.is_global}
+    try:
+        candidates={ipaddress.IPv4Address(entry[4][0])
+                    for entry in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)}
+    except socket.gaierror:
+        candidates=set()
+    matches=public & candidates
+    if len(matches)==1:
+        address=str(next(iter(matches)))
+        return address,address
+    if len(public)==1:
+        address=str(next(iter(public)))
+        return address,address
+    if not public and observed_egress:
+        # For a NAT host, use its SSH public address only when the server also observes it.
+        egress=ipaddress.IPv4Address(observed_egress)
+        if egress.is_global and egress in candidates:
+            routes=json.loads(run(['ip','-j','-4','route','get',str(egress)],timeout=5).stdout)
+            if routes and routes[0].get('prefsrc'):
+                source=ipaddress.IPv4Address(routes[0]['prefsrc'])
+                if source in assigned:
+                    return str(egress),str(source)
+    raise RuntimeError('无法确认服务器的公网 IPv4。请用服务器的公网 SSH 地址连接后重试。')
+
+def public_desktop_config(text, listen):
+    section=re.search(r'(?ims)^\[Globals\][ \t]*\n(.*?)(?=^\[|\Z)',text)
+    if not section:
+        raise RuntimeError('无法识别 xrdp 的全局配置。')
+    settings=section[1]
+    port_lines=list(re.finditer(r'(?m)^(?P<marker>; Safe Code public RDP\n)?port=(?P<value>[^\n]+)$',settings))
+    if len(port_lines)!=1:
+        raise RuntimeError('无法识别 xrdp 的监听设置。')
+    port=port_lines[0]
+    private_port=port['value'].strip()==RDP_LOOPBACK
+    managed_port=port['marker'] and re.fullmatch(r'tcp://127\.0\.0\.1:3389 tcp://[0-9.]+:3389',port['value'])
+    if not private_port and not managed_port:
+        raise RuntimeError('xrdp 已使用自定义监听配置，请由管理员确认端口。')
+    previous=port['value'].split()[-1].removeprefix('tcp://').removesuffix(':3389') if managed_port else None
+    settings=settings[:port.start()]+f'{RDP_PUBLIC_MARKER}port={RDP_LOOPBACK} tcp://{listen}:{RDP_PORT}'+settings[port.end():]
+    settings,count=re.subn(r'(?mi)^security_layer=[^\n]+$', 'security_layer=tls', settings)
+    if count!=1:
+        raise RuntimeError('无法识别 xrdp 的 TLS 配置。')
+    return text[:section.start(1)]+settings+text[section.end(1):],previous
+
+def desktop_tls_fingerprint(address):
+    def read_exact(stream, size):
+        result=b''
+        while len(result)<size:
+            part=stream.recv(size-len(result))
+            if not part:
+                raise OSError('RDP 握手提前结束。')
+            result+=part
+        return result
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname=False
+    context.verify_mode=ssl.CERT_NONE
+    with socket.create_connection((address,RDP_PORT), timeout=4) as connection:
+        connection.sendall(bytes.fromhex('030000130ee000000000000100080001000000'))
+        header=read_exact(connection,11)
+        negotiation=read_exact(connection,8) if header[:4]==bytes.fromhex('03000013') else b''
+        if header[5]!=0xd0 or negotiation[:1]!=b'\x02' or negotiation[2:]!=bytes.fromhex('080001000000'):
+            raise OSError('xrdp 未协商 TLS。')
+        with context.wrap_socket(connection) as tls:
+            return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+
+def setup_public_desktop(options):
+    credentials=account()
+    if not active('xrdp'):
+        raise RuntimeError('请先安装虚拟桌面并启动 xrdp。')
+    sesman=Path('/etc/xrdp/sesman.ini').read_text()
+    if not re.search(r'(?mi)^AllowRootLogin[ \t]*=[ \t]*false[ \t]*$',sesman):
+        raise RuntimeError('请先在 xrdp 中禁止 root 登录。')
+    public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    path=Path('/etc/xrdp/xrdp.ini')
+    original=path.read_text()
+    updated,previous=public_desktop_config(original,listen)
+    mode=path.stat().st_mode & 0o777
+    try:
+        if updated!=original:
+            backup=STATE/'backup-xrdp-public.ini'
+            if not backup.exists():
+                write(backup,original,0o600)
+            write(path,updated,mode)
+            run(['systemctl','restart','xrdp'],timeout=20)
+        fingerprint=desktop_tls_fingerprint(listen)
+        if shutil.which('ufw'):
+            status=run(['ufw','status'],env={**os.environ,'LC_ALL':'C'},timeout=8).stdout
+            if status.startswith('Status: active'):
+                rule=['proto','tcp','to',listen,'port',str(RDP_PORT),'comment','Safe Code public RDP']
+                run(['ufw','allow',*rule],timeout=10)
+                if previous and previous!=listen and any(
+                    row.startswith(f'{previous} {RDP_PORT}/tcp ') and '# Safe Code public RDP' in row
+                    for row in status.splitlines()
+                ):
+                    run(['ufw','--force','delete','allow','proto','tcp','to',previous,'port',str(RDP_PORT)],False,timeout=10)
+    except Exception:
+        if updated!=original:
+            write(path,original,mode)
+            run(['systemctl','restart','xrdp'],False,timeout=20)
+        raise
+    result_value={'ip':public,'port':RDP_PORT,'username':credentials['username'],
+                  'certificateFingerprint':fingerprint}
+    if options.get('includePassword') is True:
+        result_value['password']=credentials['password']
+    return result_value
 
 def setup_chrome(options):
     account()
@@ -2197,6 +2310,7 @@ def main():
             if op=='ip_commit':result(network.commit(options['token']));return
             if op=='ip_rollback':result(network.rollback(options['token']));return
             raise RuntimeError('未知网络操作。')
+        if op=='desktop_public':result(setup_public_desktop(options));return
         if op=='codex_bridge':result(codex_bridge(options));return
         if op=='host_bridge':result(host_bridge(options));return
         if op=='mount_apply':result(apply_mounts(options));return

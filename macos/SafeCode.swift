@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.26"
+private let safeCodeVersion = "0.4.27"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -351,6 +351,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         guard message.webView===web else{return}
         switch op {
+        case "desktop.credentials" where smokeOutput != nil:
+            answer(id,["ip":"203.0.113.24","port":3389,"username":"demo-workspace","password":"Demo-Password-Only"])
+        case "desktop":
+            openRemoteDesktop(replyID:id)
         case "login.restoreAvailable":answer(id,!isolated && encryptionKey==nil && hasSavedLogin)
         case "login.restoreSaved":
             guard !isolated && hasSavedLogin else{answer(id);return}
@@ -777,32 +781,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         NSWorkspace.shared.open(url)
     }
     private func openFile(_ path:String) {
-        let url=URL(fileURLWithPath:path).standardizedFileURL;let root=directory.standardizedFileURL.path+"/"
-        guard url.path.hasPrefix(root),["rdp","dmg"].contains(url.pathExtension.lowercased()),FileManager.default.fileExists(atPath:url.path) else{fail("拒绝打开非客户端生成的文件。");return}
-        if url.pathExtension=="rdp" {openRemoteDesktop(url);return}
+        let url=URL(fileURLWithPath:path).standardizedFileURL
+        let root=directory.standardizedFileURL.path+"/"
+        guard url.path.hasPrefix(root),url.pathExtension.lowercased()=="dmg",FileManager.default.fileExists(atPath:url.path) else{
+            fail("拒绝打开非客户端生成的文件。");return
+        }
         NSWorkspace.shared.open(url)
     }
-    private func openRemoteDesktop(_ document:URL) {
+    private func openRemoteDesktop(replyID:String) {
         let workspace=NSWorkspace.shared
-        let bundleID="com.microsoft.rdc.macos"
-        let roots=[URL(fileURLWithPath:"/Applications",isDirectory:true),
-                   FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications",isDirectory:true)]
-        let installed=roots.flatMap{root in ["Windows App.app","Microsoft Remote Desktop.app"].map{root.appendingPathComponent($0)}}
-        let explicitClient=([workspace.urlForApplication(withBundleIdentifier:bundleID)].compactMap{$0}+installed)
-            .first{Bundle(url:$0)?.bundleIdentifier==bundleID}
-        let showLaunchError: (String)->Void = {[weak self] message in
-            self?.reportNativeFailure(.desktopLaunch){[weak self] issue in
-                self?.fail(message+(issue.map{"\n问题编号："+$0} ?? ""))
-            }
+        let identifier="com.microsoft.rdc.macos"
+        let candidates=[
+            workspace.urlForApplication(withBundleIdentifier:identifier),
+            URL(fileURLWithPath:"/Applications/Windows App.app"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Windows App.app")
+        ].compactMap{$0}
+        guard let client=candidates.first(where:{
+            guard let bundle=Bundle(url:$0) else{return false}
+            return bundle.bundleIdentifier==identifier && bundle.infoDictionary?["CFBundleName"] as? String=="Windows App"
+        }) else {
+            answer(replyID,error:"请先安装 Microsoft Windows App，再打开远程桌面。");return
         }
-        if let client=explicitClient {
-            workspace.open([document],withApplicationAt:client,configuration:NSWorkspace.OpenConfiguration()){_,error in
-                if error != nil {DispatchQueue.main.async {showLaunchError("无法打开 Windows App，请确认应用仍可运行。")}}
+        request("desktop"){[weak self] result in
+            guard let self else{return}
+            switch result {
+            case .failure:
+                self.answer(replyID,with:result)
+            case .success(let value):
+                guard let path=value as? String else{self.answer(replyID,error:"未能生成远程桌面配置。");return}
+                let document=URL(fileURLWithPath:path).resolvingSymlinksInPath()
+                let folder=self.directory.appendingPathComponent("Desktops").resolvingSymlinksInPath()
+                guard document.deletingLastPathComponent().path==folder.path,document.pathExtension=="rdp",
+                      FileManager.default.fileExists(atPath:document.path) else{
+                    self.answer(replyID,error:"拒绝打开非客户端生成的远程桌面配置。");return
+                }
+                workspace.open([document],withApplicationAt:client,configuration:NSWorkspace.OpenConfiguration()){[weak self] _,error in
+                    DispatchQueue.main.async {
+                        guard let self else{return}
+                        if error==nil {self.answer(replyID,true);return}
+                        self.reportNativeFailure(.desktopLaunch){issue in
+                            self.answer(replyID,error:"无法打开 Windows App。"+(issue.map{"\n问题编号："+$0} ?? ""))
+                        }
+                    }
+                }
             }
-        }else if let handler=workspace.urlForApplication(toOpen:document),Bundle(url:handler) != nil {
-            if !workspace.open(document) {showLaunchError("无法打开远程桌面配置，请检查默认 RDP 客户端。")}
-        }else {
-            showLaunchError("请先安装支持 RDP 的 macOS 客户端（例如 Windows App），再打开远程桌面。工作用户密码需在远程桌面客户端自行输入。")
         }
     }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
@@ -1008,7 +1030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('',0);
 
         // Guides and services already have dedicated windows. Exercise all remaining dialog layouts.
-        const all=[...document.querySelectorAll('dialog')].filter(d=>!['services-dialog','desktop-key-dialog','app-message-dialog'].includes(d.id));
+        const all=[...document.querySelectorAll('dialog')].filter(d=>!['services-dialog','desktop-key-dialog','app-message-dialog','desktop-credentials-dialog'].includes(d.id));
         for(const dialog of all){
           dialog.showModal();
           await waitPanel(dialog.id,1);
@@ -1034,6 +1056,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           if(getComputedStyle(document.querySelector('.window'),'::after').content!=='none')throw Error('Duplicate macOS border shown');
           if(getComputedStyle(document.querySelector('#public-gateway-footer')).display!=='none')throw Error('Extra gateway footer shown');
           await rpc('window.smoke.screenshot',{name:'maintenance'});
+          document.querySelector('#desktop-credentials').click();
+          await waitPanel('desktop-credentials-dialog',1);
+          const credentialValues=[...document.querySelectorAll('#desktop-credentials-fields code')].map(e=>e.textContent);
+          if(credentialValues.join('|')!=='203.0.113.24|3389|demo-workspace|Demo-Password-Only')throw Error('Incorrect RDP credentials');
+          await rpc('window.smoke.screenshot',{name:'dialog-desktop-credentials-dialog'});
+          await rpc('window.smoke.closeDialog');
+          await waitPanel('',0);
+          await waitFor(()=>!document.querySelector('#desktop-credentials-fields').textContent,'desktop credentials cleared');
           switchMode('deployment');
           await rpc('window.smoke.screenshot',{name:'deployment'});
           switchMode('maintenance');

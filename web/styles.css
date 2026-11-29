@@ -49,6 +49,10 @@
 /* 桌面入口与分辨率设置保持同一基线。 */
 .maintenance-card-trigger{display:block;padding-bottom:27px}.maintenance-card-trigger>span{position:absolute;left:14px;bottom:13px;margin:0;line-height:14px}.resolution-link{bottom:13px;padding:0;font-size:var(--type-small);line-height:14px}.maintenance-panel .advanced-heading{margin-top:16px}.maintenance-heading p{margin-bottom:8px}
 
+.rdp-credentials-link{position:absolute;left:calc(50% - 5px);bottom:13px;transform:translateX(-50%);padding:0;font-size:calc(var(--type-small) - 1px);line-height:14px;white-space:nowrap;color:var(--green)}
+#desktop-credentials-fields .credential-value{min-width:0}
+#desktop-credentials-fields code{overflow-wrap:anywhere}
+
 /* 出入口只允许选择已检测地址；选择菜单与软件的绿色、留白保持一致。 */
 #ip-policy-dialog .ip-choice-field{margin:0 0 18px}
 #ip-policy-dialog .ip-choice-field>label{margin:0 0 8px;color:#6d8271;font-size:var(--type-small)}

@@ -178,17 +178,16 @@ internal static class MacSelfTest
         CheckColdLaunchRecoveredTurn();
         await CheckHistoryPrefetchAsync();
         await CheckKeyHistoryAsync();
-        string fingerprint=new('A',64);
-        var rdp=MacClients.FreeRdpArguments(new(22119,"fixture",fingerprint),new("workspace","fixture password"),
-            new(2560,1600),RdpResizeMode.Dynamic,true);
-        if(!rdp.Contains("/cert:deny,fingerprint:sha256:"+fingerprint)||!rdp.Contains("/p:fixture password")||
-           !rdp.Contains("/f")||!rdp.Contains("/dynamic-resolution")||rdp.Contains("/smart-sizing"))
-            throw new Exception("Mac RDP 指纹和动态分辨率参数错误。");
-        var scaled=MacClients.FreeRdpArguments(new(22119,"fixture",fingerprint),new("workspace","fixture password"),
-            new(1920,1080),RdpResizeMode.Scale,false);
-        if(!scaled.Contains("/smart-sizing")||scaled.Contains("/dynamic-resolution")||scaled.Contains("/f"))
+        var desktop = new MacClients.DesktopEndpoint("203.0.113.24", 3389, "workspace", new('A', 64), "fixture password");
+        var dynamic = MacClients.DesktopSettings(desktop, new(2560,1600), RdpResizeMode.Dynamic, true);
+        if (!dynamic.Contains("full address:s:203.0.113.24:3389") || !dynamic.Contains("username:s:workspace") ||
+            !dynamic.Contains("screen mode id:i:2") || !dynamic.Contains("dynamic resolution:i:1") ||
+            dynamic.Any(line => line.Contains("fixture password", StringComparison.Ordinal)))
+            throw new Exception("Mac 公网 RDP 地址、凭据或动态分辨率参数错误。");
+        var scaled = MacClients.DesktopSettings(desktop, new(1920,1080), RdpResizeMode.Scale, false);
+        if (!scaled.Contains("smart sizing:i:1") || !scaled.Contains("dynamic resolution:i:0") || !scaled.Contains("screen mode id:i:1"))
             throw new Exception("Mac RDP 固定分辨率缩放参数错误。");
-        Console.WriteLine("MAC_RDP_PINNED_CERTIFICATE_AND_DISPLAY_MODES_OK");
+        Console.WriteLine("MAC_PUBLIC_RDP_SETTINGS_OK");
         Console.WriteLine("MAC_AES_GCM_TAMPER_SHELL_QUOTING_AND_PLATFORM_UPDATE_SELECTION_OK");
         string folder=Directory.CreateTempSubdirectory("safecode-host-resume-").FullName;
         try
