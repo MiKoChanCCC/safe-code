@@ -29,19 +29,20 @@ internal sealed class MacClients(string directory)
         string literal="\""+command.Replace("\\","\\\\").Replace("\"","\\\"").Replace("\r","\\r").Replace("\n","\\n")+"\"";
         await Run("/usr/bin/osascript",["-e","tell application \"Terminal\"","-e","activate","-e","do script "+literal,"-e","end tell"],ct);
     }
-    internal sealed record DesktopEndpoint(string Ip, int Port, string Username, string CertificateFingerprint, string? Password);
+    internal sealed record DesktopEndpoint(string Ip, int Port, string Username, string CertificateFingerprint);
+    internal sealed record DesktopCredentials(string Ip, int Port, string Username, string? Password);
 
-    public static Task<DesktopEndpoint> PrepareDesktopAsync(SshSession session, bool includePassword, CancellationToken ct)
-    {
-        if (session.Server?.DesktopReady != true)
-            throw new InvalidOperationException("请先安装虚拟桌面。");
-        return session.RequestAsync<DesktopEndpoint>("desktop_public", new { host = session.Host, observedEgress = session.Server.ObservedEgressIp, includePassword }, ct);
-    }
+    private static object DesktopOptions(SshSession session) => new { host = session.Host, observedEgress = session.Server?.ObservedEgressIp };
+
+    public static Task<DesktopCredentials> ReadDesktopCredentialsAsync(SshSession session, CancellationToken ct) =>
+        session.RequestAsync<DesktopCredentials>("desktop_credentials", DesktopOptions(session), ct);
 
     public async Task<string> DesktopAsync(SshSession session, DesktopResolution resolution,
         RdpResizePreferences display, CancellationToken ct)
     {
-        var endpoint = await PrepareDesktopAsync(session, false, ct);
+        if (session.Server?.DesktopReady != true)
+            throw new InvalidOperationException("请先安装虚拟桌面。");
+        var endpoint = await session.RequestAsync<DesktopEndpoint>("desktop_public", DesktopOptions(session), ct);
         await SshSession.VerifyPublicRemoteDesktopAsync(endpoint.Ip, endpoint.Port, endpoint.CertificateFingerprint, ct);
         string folder = Path.Combine(directory, "Desktops");
         Directory.CreateDirectory(folder);

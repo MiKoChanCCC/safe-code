@@ -178,7 +178,7 @@ internal static class MacSelfTest
         CheckColdLaunchRecoveredTurn();
         await CheckHistoryPrefetchAsync();
         await CheckKeyHistoryAsync();
-        var desktop = new MacClients.DesktopEndpoint("203.0.113.24", 3389, "workspace", new('A', 64), "fixture password");
+        var desktop = new MacClients.DesktopEndpoint("203.0.113.24", 3389, "workspace", new('A', 64));
         var dynamic = MacClients.DesktopSettings(desktop, new(2560,1600), RdpResizeMode.Dynamic, true);
         if (!dynamic.Contains("full address:s:203.0.113.24:3389") || !dynamic.Contains("username:s:workspace") ||
             !dynamic.Contains("screen mode id:i:2") || !dynamic.Contains("dynamic resolution:i:1") ||

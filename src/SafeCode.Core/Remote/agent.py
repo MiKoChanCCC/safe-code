@@ -817,14 +817,37 @@ def desktop_tls_fingerprint(address):
         with context.wrap_socket(connection) as tls:
             return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
 
-def public_desktop_endpoint(public, fingerprint, credentials, include_password):
+def public_desktop_fingerprint(listen, *, loopback_fallback=False, restarting=False):
+    try:
+        attempts=5 if restarting else 1
+        for attempt in range(attempts):
+            try:
+                return desktop_tls_fingerprint(listen)
+            except ConnectionRefusedError:
+                if attempt+1<attempts:
+                    time.sleep(.5)
+                    continue
+                if loopback_fallback and listen!='127.0.0.1':
+                    return desktop_tls_fingerprint('127.0.0.1')
+                raise
+    except ConnectionRefusedError as error:
+        raise OperationError('rdp_listener_unreachable',
+                             '服务器拒绝了远程桌面连接。请检查 xrdp 是否在服务器上监听 TCP 3389。') from error
+    except TimeoutError as error:
+        raise OperationError('rdp_probe_timeout', '检查服务器上的远程桌面时超时，请检查 xrdp 的监听和 TLS 设置。') from error
+    except OSError as error:
+        raise OperationError('rdp_tls_check_failed', '无法校验服务器上的远程桌面证书，请检查 xrdp 的监听和 TLS 设置。') from error
+
+def public_desktop_endpoint(public, credentials):
     username=credentials.get('username','')
     if not isinstance(username,str) or any(char in username for char in '\r\n\0'):
         raise RuntimeError('工作用户记录中的用户名无效。')
-    endpoint={'ip':public,'port':RDP_PORT,'username':username,'certificateFingerprint':fingerprint}
-    if include_password:
-        endpoint['password']=credentials.get('password') or None
-    return endpoint
+    return {'ip':public,'port':RDP_PORT,'username':username}
+
+def read_public_desktop_credentials(options):
+    public,_=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    credentials=read_config() or {}
+    return {**public_desktop_endpoint(public,credentials),'password':credentials.get('password') or None}
 
 def read_public_desktop(options):
     if not active('xrdp'):
@@ -838,10 +861,9 @@ def read_public_desktop(options):
         raise RuntimeError('无法识别 xrdp 的 IPv4 监听设置。')
     public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
     if listen in addresses or '0.0.0.0' in addresses:
-        # Read the certificate locally without requiring a route back to our public IP.
-        probe='127.0.0.1' if addresses & {'127.0.0.1','0.0.0.0'} else listen
-        return public_desktop_endpoint(public,desktop_tls_fingerprint(probe),read_config() or {},
-                                       options.get('includePassword') is True)
+        # Probe the local address corresponding to the external route, even on NAT hosts.
+        fingerprint=public_desktop_fingerprint(listen,loopback_fallback=bool(addresses & {'127.0.0.1','0.0.0.0'}))
+        return {**public_desktop_endpoint(public,read_config() or {}),'certificateFingerprint':fingerprint}
     # Only our own previously configured listeners may be rebound automatically.
     public_desktop_config(config,listen)
     return None
@@ -876,7 +898,7 @@ def setup_public_desktop(options):
                 write(backup,original,0o600)
             write(path,updated,mode)
             run(['systemctl','restart','xrdp'],timeout=20)
-        fingerprint=desktop_tls_fingerprint(listen)
+        fingerprint=public_desktop_fingerprint(listen,restarting=updated!=original)
         if shutil.which('ufw'):
             status=run(['ufw','status'],env={**os.environ,'LC_ALL':'C'},timeout=8).stdout
             if status.startswith('Status: active'):
@@ -892,7 +914,7 @@ def setup_public_desktop(options):
             write(path,original,mode)
             run(['systemctl','restart','xrdp'],False,timeout=20)
         raise
-    return public_desktop_endpoint(public,fingerprint,credentials,options.get('includePassword') is True)
+    return {**public_desktop_endpoint(public,credentials),'certificateFingerprint':fingerprint}
 
 def setup_chrome(options):
     account()
@@ -2324,6 +2346,7 @@ def main():
         if socks_egress.load_state():raise RuntimeError('请先停用已配置的 SOCKS5 出口。')
         result(socks_egress.probe(socks_egress.parse_proxy((request.get('options') or {}).get('proxyUrl'))));return
     if op=='desktop_public':result(prepare_public_desktop(request.get('options') or {}));return
+    if op=='desktop_credentials':result(read_public_desktop_credentials(request.get('options') or {}));return
     if op=='account_info':result(account());return
     if op=='list_directories':result(list_directories(request.get('options') or {}));return
     if op=='create_directory':result(create_directory(request.get('options') or {}));return

@@ -476,8 +476,7 @@ internal sealed class MacBackend : IDisposable
                 if(args.TryGetProperty("fullscreen",out _)) desktopDisplay.SaveFullscreen(Flag("fullscreen"));
                 return new{windows=0,dynamicUpdated=0,deferred=1};
             case "desktop.credentials":
-                var endpoint = await MacClients.PrepareDesktopAsync(RequireSession(), true, ct);
-                return new { endpoint.Ip, endpoint.Port, endpoint.Username, endpoint.Password };
+                return await MacClients.ReadDesktopCredentialsAsync(RequireSession(), ct);
             case "desktop":
                 return await clients.DesktopAsync(RequireSession(), preferences.ReadResolution(), desktopDisplay, ct);
             case "terminal":step="ssh";await clients.OpenTerminalAsync(RequireSession(),ct);return RequireSession().Server;
