@@ -31,14 +31,15 @@ from desktop_gateway import DESKTOP_STOP_PATH, IMPORTED_SESSION_NAMESPACE, IMPOR
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
-from gateway_directory import DIRECTORY, REMOTE_FIELDS, DirectoryError, GatewayDirectory, installed_directory
+from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, DirectoryError, GatewayDirectory,
+                               installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptReviewer
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 61
+GATEWAY_REVISION = 64
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -127,11 +128,28 @@ class PublicManager(Manager):
                 self.clear_turn_usage(conversation.turn_id)
 
 
+class AdminServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, address, manage):
+        self.local_lock = threading.Lock()
+        self.manage = manage
+        super().__init__(address, AdminHandler)
+
+    def dispatch(self, request):
+        # Waiting for another gateway must not block that gateway's own
+        # incoming operation when the two gateways manage each other.
+        if is_remote_issue(request):
+            return self.manage(request)
+        with self.local_lock:
+            return self.manage(request)
+
+
 class AdminHandler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(6)
         try:
-            result={'value':self.server.manage(read_admin_line(self.rfile))}
+            result={'value':self.server.dispatch(read_admin_line(self.rfile))}
         except (ValueError, KeyError, TypeError) as error:
             result={'error':str(error)}
         except (OSError, sqlite3.Error):
@@ -234,7 +252,7 @@ class PublicHandler(Handler):
         except GatewayError as error:
             return self.device_error(error.status, str(error))
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
-            return self.device_error(503, 'CloudCLI model discovery unavailable')
+            return self.device_error(503, 'CloudCLI model discovery unavailable', 'cloudcli_model_catalog_unavailable')
 
     def desktop_history(self):
         if not self.server.public_enabled:
@@ -512,10 +530,10 @@ class PublicHandler(Handler):
 
     def public_disabled(self):
         self.close_connection = True
-        return self.reply(403, {'error': {'type': 'permission_error', 'message': PUBLIC_DISABLED_MESSAGE}})
+        return self.reply(403, {'error': {'type': 'permission_error', 'message': PUBLIC_DISABLED_MESSAGE, 'code': 'public_gateway_disabled'}})
 
     def backend_required(self):
-        return self.reply(503, {'type': 'error', 'error': {'type': 'api_error', 'message': CLOUDCLI_REQUIRED}})
+        return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
 
     def check_model(self, model):
         allowed = self.server.registry.model_policy(self.digest)
@@ -805,7 +823,8 @@ class PublicServer(ThreadingHTTPServer):
         connector = 'multi-gateway.sock'
         try:
             if (self.root/connector).is_socket():
-                response = send_admin(self.root, json.dumps(request, ensure_ascii=False).encode(), socket_name=connector)
+                response = send_admin(self.root, json.dumps(request, ensure_ascii=False).encode(), socket_name=connector,
+                                      timeout=ISSUE_ADMIN_TIMEOUT if is_remote_issue(request) else 25)
             else:
                 response = installed_directory(self.root, request)
                 if response is None:
@@ -1247,7 +1266,10 @@ if __name__=='__main__':
     elif args.command=='admin':
         import sys
         try:
-            response=send_admin(args.state,sys.stdin.buffer.readline(8193))
+            raw = sys.stdin.buffer.readline(8193)
+            request = json.loads(raw)
+            timeout = ISSUE_ADMIN_TIMEOUT + 2 if is_remote_issue(request) else 25
+            response = send_admin(args.state, raw, timeout=timeout)
             print(json.dumps(response,ensure_ascii=False))
         except (ValueError,OSError) as error:
             print(json.dumps({'error':str(error)},ensure_ascii=False))
@@ -1262,9 +1284,8 @@ if __name__=='__main__':
             with open_public_server(args.state,json.loads((args.state/'config.json').read_text())) as server:
                 admin_socket=args.state/'admin.sock'
                 admin_socket.unlink(missing_ok=True)
-                with socketserver.UnixStreamServer(str(admin_socket),AdminHandler) as admin:
+                with AdminServer(str(admin_socket), server.manage) as admin:
                     admin_socket.chmod(0o600)
-                    admin.manage=server.manage
                     worker=threading.Thread(target=admin.serve_forever,daemon=True)
                     worker.start()
                     signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())

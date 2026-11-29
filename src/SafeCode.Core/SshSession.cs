@@ -476,6 +476,7 @@ public sealed partial class SshSession : IDisposable
     public static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
     public void Dispose()
     {
+        CloseCloudCliForward();
         lock (desktopForwardGate)
         {
             desktopForwardClosed = true;

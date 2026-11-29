@@ -826,10 +826,12 @@ public sealed class MainWindow : Window
             case "cloud.login":
                 return await RequireSession().ReadCloudCliLoginAsync(lifetime.Token);
             case "cloud.open":
-                if (RequireSession().Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
+                var cloudSession = RequireSession();
+                if (cloudSession.Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
                 if(deploying)throw new InvalidOperationException("请等待当前部署完成后打开 CloudCLI。");
-                await RequireSession().RequestAsync<ServerInfo>("cloud_setup",null,lifetime.Token);
-                uint cloudPort = await RequireSession().ForwardAsync(3001, lifetime.Token); WindowsClients.OpenUrl("http://127.0.0.1:" + cloudPort); return true;
+                await cloudSession.RequestAsync<ServerInfo>("cloud_setup",null,lifetime.Token);
+                uint cloudPort = await cloudSession.ForwardCloudCliAsync(lifetime.Token);
+                WindowsClients.OpenUrl("http://127.0.0.1:" + cloudPort); return true;
             case "cloud.expose":
                 if (RequireSession().Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
                 if (deploying) throw new InvalidOperationException("已有任务正在执行，请等待完成。");

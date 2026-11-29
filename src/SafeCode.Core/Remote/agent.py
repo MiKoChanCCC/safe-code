@@ -1366,7 +1366,7 @@ def safe_code_api(options):
             raise RuntimeError('不支持此远程网关操作。')
         if not script.is_file():
             raise RuntimeError('当前 VPS 尚未安装 Safe Code API 管理服务。')
-        return safe_code_api_admin(command, options, timeout=27)
+        return safe_code_api_admin(command, options, timeout=66 if remote and action == 'issue' else 27)
     if action=='install':
         return install_safe_code_api(entry, command, options, work_python)
     if action=='repair':

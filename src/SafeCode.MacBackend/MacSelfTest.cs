@@ -44,6 +44,23 @@ internal static class MacSelfTest
             throw new Exception("Claude Desktop API Key 模型、思考强度或分类器配置错误。");
         using(var transport=DesktopKeyAccess.RemoteHandler(new("https://gateway.example",new string('0',64),new string('a',43))))
             if(transport.UseProxy)throw new Exception("固定证书网关不应经过系统代理的 CONNECT 隧道。");
+        foreach(var (status,body,expected) in new (HttpStatusCode,string,string)[]
+        {
+            (HttpStatusCode.NotFound,"<html>route not found</html>","找不到 CloudCLI 模型目录"),
+            (HttpStatusCode.ServiceUnavailable,"<html>upstream busy</html>","网关或其上游暂不可用"),
+            (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_model_catalog_unavailable"}}""","暂时无法读取 CloudCLI 模型目录"),
+            (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_not_configured"}}""","尚未配置 CloudCLI 后端"),
+            (HttpStatusCode.ServiceUnavailable,"""{"error":{"message":"请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。"}}""","尚未配置 CloudCLI 后端"),
+            (HttpStatusCode.Forbidden,"""{"error":{"code":"public_gateway_disabled"}}""","公网网关未启用"),
+            (HttpStatusCode.Unauthorized,"{}","已过期或已撤销"),
+        })
+        {
+            using var rejected=new HttpResponseMessage(status){Content=new StringContent(body)};
+            var error=await DesktopKeyAccess.ModelCatalogErrorAsync(rejected,CancellationToken.None);
+            if(error.StatusCode!=status||!error.Message.Contains(expected,StringComparison.Ordinal))
+                throw new Exception("模型目录验证未保留错误类型。");
+        }
+        Console.WriteLine("MAC_GATEWAY_MODEL_CATALOG_ERRORS_DISTINCT_OK");
         Console.WriteLine("MAC_PINNED_GATEWAY_DIRECT_TRANSPORT_OK");
         Console.WriteLine("MAC_CLAUDE_PROFILE_CHAT_AND_CLASSIFIER_CONFIGURATION_OK");
         var stopScope = Guid.NewGuid();

@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import socketserver
 import sqlite3
 import ssl
 import subprocess
@@ -30,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tools/desktop-api'), str(ROOT/'src/SafeCode.Core/Remote')]
 from claude_usage import UsageUnavailable, query_usage, read_subscription
 from desktop_gateway import GatewayError
+import gateway_directory as directory
 from management import KeyRegistry, RequestQueue, send_admin
 from pricing import estimate
 
@@ -68,6 +68,108 @@ class SafeCodeApiTest(unittest.TestCase):
         for key in self.digests[:2]:
             (self.root/'keys'/key).touch()
         self.registry = KeyRegistry(self.root)
+
+    def test_remote_issue_recovers_same_job_after_lost_ack_and_delayed_receipt(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        target = X25519PrivateKey.generate()
+        sender, receiver = 'a'*32, 'b'*32
+        clock = [0]
+        submissions = []
+        waited = []
+        issued = []
+        request = {'action':'issue', 'note':'receipt fixture'}
+        expected = {'value':{'id':'fixture-id','ticket':'fixture-ticket'}}
+
+        def post(path, payload):
+            if path == '/v1/manage/target':
+                return {'public':base64.b64encode(directory.public_bytes(target)).decode()}
+            if path == '/v1/manage/submit':
+                submissions.append(dict(payload))
+                if len(submissions) == 1:
+                    raise directory.DirectoryError(503, 'lost submission acknowledgment')
+                self.assertEqual(submissions[0], payload)
+                raise directory.DirectoryError(409, 'already submitted')
+            self.assertEqual(path, '/v1/manage/wait')
+            self.assertEqual(payload['id'], submissions[0]['id'])
+            waited.append(clock[0])
+            if len(waited) == 1:
+                raise directory.DirectoryError(503, 'temporary relay outage')
+            if clock[0] < 24:
+                return {'sealed':None}
+            data = base64.b64decode(submissions[0]['sealed'])
+            context = f"SafeCode admin v1 {payload['id']} {sender} {receiver}".encode()
+            box = directory.envelope(target, data[:32], context)
+            issued.append(directory.decode(box, context+b' request', data[32:]))
+            return {'sealed':directory.encode(box, context+b' response', expected)}
+
+        def pause(_):
+            clock[0] += 4
+
+        with patch.object(directory.time,'monotonic',side_effect=lambda:clock[0]):
+            result = directory.remote_issue(post, sender, receiver, request, pause=pause)
+        self.assertEqual(result, expected)
+        self.assertEqual(issued, [request])
+        self.assertGreater(waited[-1], 19)
+
+    def test_remote_issue_sends_the_same_receipt_after_failed_result_upload(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        sender, receiver, job = 'a'*32, 'b'*32, 'c'*32
+        parent_key, child_key = X25519PrivateKey.generate(), X25519PrivateKey.generate()
+        context = f'SafeCode admin v1 {job} {sender} {receiver}'.encode()
+        box = directory.envelope(parent_key, directory.public_bytes(child_key), context)
+        request = {'action':'issue','note':'receipt fixture'}
+        result = {'id':'fixture-id','ticket':'fixture-ticket'}
+        manage = unittest.mock.Mock(return_value=result)
+        worker = directory.GatewayDirectory(self.root, manage, lambda: True)
+        worker.identity = (receiver, None, child_key)
+        saved = []
+
+        def post(path, payload):
+            self.assertEqual(path, '/v1/manage/result')
+            self.assertEqual(payload['id'], job)
+            saved.append(payload['sealed'])
+            if len(saved) <= 2:
+                raise directory.DirectoryError(503, 'upload transport closed')
+            raise directory.DirectoryError(409, 'upload already completed')
+
+        worker.post = post
+        with patch.object(worker.stop,'wait'):
+            worker.handle_job({'id':job,'parent':sender,
+                               'sealed':directory.encode(box,context+b' request',request,
+                                                         directory.public_bytes(parent_key))})
+        manage.assert_called_once_with(request)
+        self.assertEqual(len(saved), 3)
+        self.assertEqual(len(set(saved)), 1)
+        self.assertEqual(directory.decode(box, context+b' response', base64.b64decode(saved[0])),
+                         {'value':result})
+
+    def test_remote_issue_wait_does_not_block_local_admin(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def manage(request):
+            if directory.is_remote_issue(request):
+                started.set()
+                self.assertTrue(release.wait(5))
+            return request['action']
+
+        with server.AdminServer(str(self.root/'admin.sock'),manage) as admin:
+            thread = threading.Thread(target=admin.serve_forever,daemon=True)
+            thread.start()
+            try:
+                with ThreadPoolExecutor() as callers:
+                    remote = callers.submit(send_admin,self.root,b'{"action":"issue","gateway_target":"fixture"}')
+                    try:
+                        self.assertTrue(started.wait(2))
+                        self.assertEqual(send_admin(self.root,b'{"action":"list"}',timeout=2), {'value':'list'})
+                    finally:
+                        release.set()
+                    self.assertEqual(remote.result(2), {'value':'issue'})
+            finally:
+                admin.shutdown()
+                thread.join()
 
     def test_desktop_history_stays_with_the_original_key_and_verified_machine(self):
         first, second, _ = self.digests
@@ -997,8 +1099,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 return {'model':'claude-test','usage':{'input_tokens':7,'output_tokens':2}}
             fake.run=model
             public.account=lambda *args, **kwargs: fake
-            with socketserver.UnixStreamServer(str(self.root/'admin.sock'),server.AdminHandler) as admin:
-                admin.manage=public.manage
+            with server.AdminServer(str(self.root/'admin.sock'),public.manage) as admin:
                 for endpoint in (public,admin):
                     threading.Thread(target=endpoint.serve_forever,daemon=True).start()
                     self.addCleanup(endpoint.shutdown)

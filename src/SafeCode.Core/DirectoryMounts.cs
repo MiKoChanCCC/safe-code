@@ -44,13 +44,21 @@ public sealed partial class SshSession
     private SshClient NewMountConnection(ConnectionSettings? settings=null)
     {
         if(connection==null||trustedKey==null)throw new InvalidOperationException("尚未确认服务器身份，不能建立挂载通道。");
-        settings??=connection;
+        return NewPinnedConnection(settings ?? connection, trustedKey, () => mountTrustFailed = true);
+    }
+
+    private SshClient NewPinnedConnection(ConnectionSettings settings, byte[] expectedKey, Action? onTrustMismatch = null)
+    {
         var info = sshRoute.Password(settings);
         info.Timeout = TimeSpan.FromSeconds(12);
         info.RetryAttempts = 1;
         PinHostKeyAlgorithms(info);
-        var transport=new MountSshClient(info){KeepAliveInterval=TimeSpan.FromSeconds(10)};
-        transport.HostKeyReceived+=(_,e)=>{e.CanTrust=CryptographicOperations.FixedTimeEquals(trustedKey,e.HostKey);if(!e.CanTrust)mountTrustFailed=true;};
+        var transport = new MountSshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(10) };
+        transport.HostKeyReceived += (_, e) =>
+        {
+            e.CanTrust = CryptographicOperations.FixedTimeEquals(expectedKey, e.HostKey);
+            if (!e.CanTrust) onTrustMismatch?.Invoke();
+        };
         return transport;
     }
     public async Task<MountResult> ApplyMountsAsync(List<MountMapping> mappings,CancellationToken ct=default)

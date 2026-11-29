@@ -140,8 +140,8 @@ public sealed partial class SshSession
             ? request["action"].GetString() : null;
         if (request.ContainsKey("gateway_target"))
         {
-            var remote = await RequestGatewayAsync(request, ct);
-            if (action != "issue") return remote;
+            if (action != "issue") return await RequestGatewayAsync(request, ct);
+            var remote = await RequestGatewayAsync(request, ct, timeout: TimeSpan.FromSeconds(82));
             return JsonSerializer.SerializeToElement(new
             {
                 id = remote.GetProperty("id"), ticket = remote.GetProperty("ticket"),

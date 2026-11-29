@@ -484,9 +484,11 @@ internal sealed class MacBackend : IDisposable
             case "cloud.login":
                 return await RequireSession().ReadCloudCliLoginAsync(ct);
             case "cloud.open":
-                if(RequireSession().Server?.CloudReady!=true)throw new InvalidOperationException("请先安装 CloudCLI。");
+                var cloudSession=RequireSession();
+                if(cloudSession.Server?.CloudReady!=true)throw new InvalidOperationException("请先安装 CloudCLI。");
                 if(activeMutations>0)throw new InvalidOperationException("请等待当前部署完成。");
-                await RequireSession().RequestAsync<ServerInfo>("cloud_setup",null,ct);uint cloudPort=await RequireSession().ForwardAsync(3001,ct);
+                await cloudSession.RequestAsync<ServerInfo>("cloud_setup",null,ct);
+                uint cloudPort=await cloudSession.ForwardCloudCliAsync(ct);
                 await EmitAsync(new{type="openUrl",url="http://127.0.0.1:"+cloudPort});return true;
             case "cloud.expose":step="cloud_public";return await RequireSession().RequestAsync<JsonElement>("cloud_public",new{host=RequireSession().Host},ct);
             case "mount.settings":return RequireSession().ReadMountMappings();

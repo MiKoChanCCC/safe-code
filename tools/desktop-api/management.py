@@ -539,12 +539,12 @@ def read_admin_line(stream):
     return value
 
 
-def send_admin(root, request, *, socket_name='admin.sock'):
+def send_admin(root, request, *, socket_name='admin.sock', timeout=25):
     if len(request)>8192:
         raise ValueError('管理请求过长。')
     try:
         with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(25)
+            connection.settimeout(timeout)
             connection.connect(str(Path(root)/socket_name))
             connection.sendall(request.rstrip(b'\n')+b'\n')
             with connection.makefile('rb') as stream:

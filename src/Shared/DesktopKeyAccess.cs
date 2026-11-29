@@ -1388,11 +1388,54 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private static async Task<(JsonArray Models,string? Classifier)> FetchModelCatalogAsync(HttpClient client,CancellationToken ct)
     {
         using var response=await VerifyRemoteAsync(client,ct);
-        if(response.StatusCode==HttpStatusCode.Unauthorized)throw new InvalidOperationException("Key 无效、已过期或已撤销。");
-        response.EnsureSuccessStatusCode();
-        var catalog=JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))?["data"]?.AsArray()
-            ??throw new IOException("模型列表无效。");
-        return ReadModelCatalog(catalog);
+        if(!response.IsSuccessStatusCode)
+            throw await ModelCatalogErrorAsync(response,ct);
+        try
+        {
+            var catalog=JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))?["data"]?.AsArray()
+                ??throw new IOException("网关返回了无效的模型列表，请核对网关版本和 CloudCLI 状态。");
+            return ReadModelCatalog(catalog);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            throw new IOException("网关返回了无效的模型列表，请核对网关版本和 CloudCLI 状态。",error);
+        }
+    }
+
+    internal static async Task<HttpRequestException> ModelCatalogErrorAsync(HttpResponseMessage response,CancellationToken ct)
+    {
+        string? code=null,message=null;
+        if(response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.Forbidden)
+        {
+            try
+            {
+                using var body=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                if(body.RootElement.ValueKind==JsonValueKind.Object &&
+                   body.RootElement.TryGetProperty("error",out var error) && error.ValueKind==JsonValueKind.Object)
+                {
+                    if(error.TryGetProperty("code",out var value) && value.ValueKind==JsonValueKind.String)code=value.GetString();
+                    if(error.TryGetProperty("message",out value) && value.ValueKind==JsonValueKind.String)message=value.GetString();
+                }
+            }
+            catch(JsonException) { }
+        }
+        string detail=response.StatusCode switch
+        {
+            HttpStatusCode.Unauthorized=>"Key 无效、已过期或已撤销。",
+            HttpStatusCode.Forbidden when code=="public_gateway_disabled"||message=="请先在 Safe Code 中启用公网网关。"
+                =>"所连接的 Safe Code 公网网关未启用，请联系该网关的管理员。",
+            HttpStatusCode.Forbidden=>"网关拒绝了模型目录请求（HTTP 403）。请核对 Key 权限及签发网关。",
+            HttpStatusCode.NotFound=>"网关地址上找不到 CloudCLI 模型目录（HTTP 404）。请核对 Key 的签发地址、HTTPS 转发和网关版本。",
+            HttpStatusCode.ServiceUnavailable when code=="cloudcli_not_configured" ||
+                message=="请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。"
+                =>"该网关尚未配置 CloudCLI 后端，请通过 Safe Code 的公网网关完成配置。",
+            HttpStatusCode.ServiceUnavailable when code=="cloudcli_model_catalog_unavailable" || message=="CloudCLI model discovery unavailable"
+                =>"网关暂时无法读取 CloudCLI 模型目录（HTTP 503）。请检查该 VPS 的 CloudCLI 服务和授权，然后重试。",
+            HttpStatusCode.ServiceUnavailable=>"网关或其上游暂不可用（HTTP 503）。请稍后重试，或请管理员检查网关和 CloudCLI 状态。",
+            HttpStatusCode.TooManyRequests=>"网关限制了验证请求频率（HTTP 429），请稍后重试。",
+            _=>$"网关验证模型目录失败（HTTP {(int)response.StatusCode}），请检查网关状态。"
+        };
+        return new HttpRequestException(detail,null,response.StatusCode);
     }
 
     private static readonly Regex ModelId=new(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(?:\[1m\])?\z");
@@ -1439,13 +1482,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     {
         try
         {
-            var response = await client.GetAsync("/v1/cloudcli/models?catalog=web", ct);
-            if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.ServiceUnavailable)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("这个 Key 的 VPS 尚未启用 CloudCLI 网关。请通过 SSH 进入 Safe Code 的公网网关，配置 CloudCLI 并升级 API 服务。");
-            }
-            return response;
+            return await client.GetAsync("/v1/cloudcli/models?catalog=web", ct);
         }
         catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError)
         {
