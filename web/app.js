@@ -419,6 +419,12 @@ function appDialog(message,options={}){
     if(options.showIf&&!options.showIf()){resolve(false);return;}
     const dialog=$('#app-message-dialog'),body=$('#app-message-body');
     $('#app-message-title').textContent=options.title||'提示';body.textContent=message;
+    if(options.link){
+      const link=document.createElement('a');
+      link.href=options.link.url;
+      link.textContent=options.link.label;
+      body.append('\n\n',link);
+    }
     body.style.whiteSpace=options.preserveWhitespace?'pre-wrap':'';
     $('#app-message-details').hidden=!options.details;$('#app-message-details').open=false;$('#app-message-details').ontoggle=()=>{$('#app-message-details summary').textContent=$('#app-message-details').open?'收起服务器指纹':'查看服务器指纹';};$('#app-message-detail-text').textContent=options.details||'';
     const yes=$('#app-message-confirm'),no=$('#app-message-cancel');yes.textContent=options.confirm||'知道了';no.textContent=options.cancel||'取消';no.hidden=!options.cancel;

@@ -796,11 +796,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             URL(fileURLWithPath:"/Applications/Windows App.app"),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Windows App.app")
         ].compactMap{$0}
-        guard let client=candidates.first(where:{
+        guard smokeOutput == nil, let client=candidates.first(where:{
             guard let bundle=Bundle(url:$0) else{return false}
             return bundle.bundleIdentifier==identifier && bundle.infoDictionary?["CFBundleName"] as? String=="Windows App"
         }) else {
-            answer(replyID,error:"请先安装 Microsoft Windows App，再打开远程桌面。");return
+            answer(replyID,["installationRequired":true,"installationURL":"https://apps.apple.com/cn/app/windows-app/id1295203466?mt=12"]);return
         }
         request("desktop"){[weak self] result in
             guard let self else{return}
@@ -1026,6 +1026,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('desktop-key-dialog',1);
         if(keyField.value!=='fixture')throw Error('Parent form state was lost');
         keyField.value='';
+        await rpc('window.smoke.closeDialog');
+        await waitPanel('',0);
+
+        document.querySelector('#desktop-card').click();
+        await waitPanel('app-message-dialog',1);
+        const windowsAppStoreLink=document.querySelector('#app-message-body a');
+        if(windowsAppStoreLink?.getAttribute('href')!=='https://apps.apple.com/cn/app/windows-app/id1295203466?mt=12'||
+           !windowsAppStoreLink.getClientRects().length)throw Error('Missing Windows App installation link');
+        if(capture)await rpc('window.smoke.screenshot',{name:'dialog-windows-app-install'});
         await rpc('window.smoke.closeDialog');
         await waitPanel('',0);
 

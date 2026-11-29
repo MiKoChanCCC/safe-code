@@ -378,6 +378,7 @@ html.native-dialog-window dialog.native-dialog-front:not(#client-window){
 .gateway-quota:focus-visible{outline:2px solid var(--green);outline-offset:2px}
 
 #app-message-body{white-space:pre-line;overflow-wrap:anywhere}
+#app-message-body a{color:var(--green);text-decoration:underline;text-underline-offset:3px}
 
 .workspace-bottom{grid-template-columns:auto minmax(0,1fr) auto;gap:10px}
 @media(max-width:680px){.workspace-bottom{grid-template-columns:minmax(0,1fr) auto}}

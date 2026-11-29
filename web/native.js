@@ -530,7 +530,14 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       dialog.addEventListener('close',()=>fields.replaceChildren());
     }
     async function runMaintenanceCard(selector,action){const card=$(selector);const caption=card.querySelector('span');const text=caption.textContent;card.disabled=true;caption.textContent='正在连接…';try{await action();}catch(e){showAppMessage(e.message);}finally{card.disabled=false;caption.textContent=text;}}
-    $('#desktop-card').onclick=()=>runMaintenanceCard('#desktop-card',()=>native('desktop'));
+    $('#desktop-card').onclick=()=>runMaintenanceCard('#desktop-card',async()=>{
+      const result=await native('desktop');
+      if(isMac&&result?.installationRequired){
+        await showAppMessage('请先安装 Microsoft Windows App，装好后再点「打开桌面」。',{
+          link:{url:result.installationURL,label:'在 Mac App Store 安装 Windows App'}
+        });
+      }
+    });
     $('#terminal-card').onclick=()=>runMaintenanceCard('#terminal-card',async()=>{const result=await native('terminal');if(result)applyServer(result);});
     let advancedOperation=null;let displayedOperation=null;const operationHistory=new Map();
     function appendOperationLog(line){
