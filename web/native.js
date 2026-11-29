@@ -499,8 +499,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const row=document.createElement('div');row.className='credential-row';
         const label=document.createElement('span');label.textContent=name;
         const group=document.createElement('div');group.className='credential-value';
-        const code=document.createElement('code');code.textContent=value;
-        const copy=document.createElement('button');copy.className='copy-button';copy.setAttribute('aria-label','复制'+name);copy.textContent='⧉';
+        const available=value!=null&&value!=='';
+        const code=document.createElement('code');code.textContent=available?value:'未保存';
+        const copy=document.createElement('button');copy.className='copy-button';copy.setAttribute('aria-label','复制'+name);copy.textContent='⧉';copy.disabled=!available;
         copy.onclick=async()=>{await native('copy',{text:String(value)});copy.title='已复制';setTimeout(()=>copy.title='复制',1200);};
         group.append(code,copy);row.append(label,group);container.append(row);
       }

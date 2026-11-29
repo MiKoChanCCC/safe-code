@@ -552,8 +552,7 @@ def inspect():
     info=os_info();a=read_config() if os.geteuid()==0 else None
     account_ok=bool(a and run(['id',a['username']],False).returncode==0)
     h=Path(pwd.getpwnam(a['username']).pw_dir) if account_ok else Path('/home/workspace')
-    xrdp=Path('/etc/xrdp/xrdp.ini')
-    loopback=xrdp.exists() and 'port=tcp://127.0.0.1:3389' in xrdp.read_text()
+    desktop_listener=XRDP_CONFIG.is_file() and bool(xrdp_desktop_addresses(xrdp_port_settings(XRDP_CONFIG.read_text())))
     locale_state=STATE/'localization.json'
     localized=False
     if locale_state.exists():
@@ -566,7 +565,7 @@ def inspect():
     statuses={
       'account':account_ok and bool(a.get('hostname')) and a['hostname']==os.uname().nodename,
       'localization':localized,
-      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and active('xrdp') and loopback,
+      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and active('xrdp') and desktop_listener,
       'chrome':bool(version('/usr/bin/google-chrome-stable')),
       'input':pinyin and (h/INPUT_AUTOSTART).exists(),
       'claude':'Claude Code' in version(h/'.local/bin/claude'),
@@ -726,6 +725,30 @@ RDP_PORT=3389
 RDP_LOOPBACK='tcp://127.0.0.1:3389'
 RDP_PUBLIC_MARKER='; Safe Code public RDP\n'
 
+XRDP_CONFIG=Path('/etc/xrdp/xrdp.ini')
+
+def xrdp_global_section(text):
+    return re.search(r'(?ims)^\[Globals\][ \t]*\n(.*?)(?=^\[|\Z)',text)
+
+def xrdp_port_settings(text):
+    section=xrdp_global_section(text)
+    if not section:
+        return set()
+    values=re.findall(r'(?mi)^\s*port[ \t]*=[ \t]*([^\n;#]+)',section[1])
+    return set(re.split(r'[,\s]+',values[0].strip())) if len(values)==1 else set()
+
+def xrdp_desktop_addresses(ports):
+    addresses=set()
+    for port in ports:
+        if port==str(RDP_PORT):
+            addresses.add('0.0.0.0')
+            continue
+        match=re.fullmatch(r'tcp://([0-9.]+):'+str(RDP_PORT),port)
+        if match:
+            try:addresses.add(str(ipaddress.IPv4Address(match[1])))
+            except ValueError:continue
+    return addresses
+
 def public_desktop_address(host, observed_egress):
     import network
     assigned={ipaddress.IPv4Address(address) for address in network.assigned()}
@@ -754,7 +777,7 @@ def public_desktop_address(host, observed_egress):
     raise RuntimeError('无法确认服务器的公网 IPv4。请用服务器的公网 SSH 地址连接后重试。')
 
 def public_desktop_config(text, listen):
-    section=re.search(r'(?ims)^\[Globals\][ \t]*\n(.*?)(?=^\[|\Z)',text)
+    section=xrdp_global_section(text)
     if not section:
         raise RuntimeError('无法识别 xrdp 的全局配置。')
     settings=section[1]
@@ -794,6 +817,44 @@ def desktop_tls_fingerprint(address):
         with context.wrap_socket(connection) as tls:
             return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
 
+def public_desktop_endpoint(public, fingerprint, credentials, include_password):
+    username=credentials.get('username','')
+    if not isinstance(username,str) or any(char in username for char in '\r\n\0'):
+        raise RuntimeError('工作用户记录中的用户名无效。')
+    endpoint={'ip':public,'port':RDP_PORT,'username':username,'certificateFingerprint':fingerprint}
+    if include_password:
+        endpoint['password']=credentials.get('password') or None
+    return endpoint
+
+def read_public_desktop(options):
+    if not active('xrdp'):
+        raise RuntimeError('请先安装虚拟桌面并启动 xrdp。')
+    config=XRDP_CONFIG.read_text()
+    ports=xrdp_port_settings(config)
+    if ports=={RDP_LOOPBACK}:
+        return None
+    addresses=xrdp_desktop_addresses(ports)
+    if not addresses:
+        raise RuntimeError('无法识别 xrdp 的 IPv4 监听设置。')
+    public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    if listen in addresses or '0.0.0.0' in addresses:
+        return public_desktop_endpoint(public,desktop_tls_fingerprint(listen),read_config() or {},
+                                       options.get('includePassword') is True)
+    # Only our own previously configured listeners may be rebound automatically.
+    public_desktop_config(config,listen)
+    return None
+
+def prepare_public_desktop(options):
+    endpoint=read_public_desktop(options)
+    if endpoint is not None:
+        return endpoint
+    secure_root_directory(STATE,0o700)
+    with (STATE/'install.lock').open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise OperationError('deployment_busy','另一个部署正在运行，请等待完成。')
+        endpoint=read_public_desktop(options)
+        return endpoint if endpoint is not None else setup_public_desktop(options)
+
 def setup_public_desktop(options):
     credentials=account()
     if not active('xrdp'):
@@ -802,7 +863,7 @@ def setup_public_desktop(options):
     if not re.search(r'(?mi)^AllowRootLogin[ \t]*=[ \t]*false[ \t]*$',sesman):
         raise RuntimeError('请先在 xrdp 中禁止 root 登录。')
     public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
-    path=Path('/etc/xrdp/xrdp.ini')
+    path=XRDP_CONFIG
     original=path.read_text()
     updated,previous=public_desktop_config(original,listen)
     mode=path.stat().st_mode & 0o777
@@ -829,11 +890,7 @@ def setup_public_desktop(options):
             write(path,original,mode)
             run(['systemctl','restart','xrdp'],False,timeout=20)
         raise
-    result_value={'ip':public,'port':RDP_PORT,'username':credentials['username'],
-                  'certificateFingerprint':fingerprint}
-    if options.get('includePassword') is True:
-        result_value['password']=credentials['password']
-    return result_value
+    return public_desktop_endpoint(public,fingerprint,credentials,options.get('includePassword') is True)
 
 def setup_chrome(options):
     account()
@@ -2264,6 +2321,7 @@ def main():
         import socks_egress
         if socks_egress.load_state():raise RuntimeError('请先停用已配置的 SOCKS5 出口。')
         result(socks_egress.probe(socks_egress.parse_proxy((request.get('options') or {}).get('proxyUrl'))));return
+    if op=='desktop_public':result(prepare_public_desktop(request.get('options') or {}));return
     if op=='account_info':result(account());return
     if op=='list_directories':result(list_directories(request.get('options') or {}));return
     if op=='create_directory':result(create_directory(request.get('options') or {}));return
@@ -2310,7 +2368,6 @@ def main():
             if op=='ip_commit':result(network.commit(options['token']));return
             if op=='ip_rollback':result(network.rollback(options['token']));return
             raise RuntimeError('未知网络操作。')
-        if op=='desktop_public':result(setup_public_desktop(options));return
         if op=='codex_bridge':result(codex_bridge(options));return
         if op=='host_bridge':result(host_bridge(options));return
         if op=='mount_apply':result(apply_mounts(options));return

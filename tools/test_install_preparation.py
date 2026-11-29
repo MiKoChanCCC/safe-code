@@ -22,6 +22,42 @@ class Installation(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '自定义监听配置'):
             a.public_desktop_config(custom, '8.8.8.8')
 
+    def test_manual_public_desktop_is_recognized_and_reused_without_writes(self):
+        for listen in ('tcp://0.0.0.0:3389', '3389', 'tcp://192.0.2.24:3389'):
+            with self.subTest(listen=listen), tempfile.TemporaryDirectory() as folder:
+                root=Path(folder)
+                config=root/'xrdp.ini'
+                initial=f'[Globals]\n;port=tcp://127.0.0.1:3389\nport = {listen}\nsecurity_layer=negotiate\n[Xorg]\nport=-1\n'
+                config.write_text(initial)
+                self.assertTrue(a.xrdp_desktop_addresses(a.xrdp_port_settings(initial)))
+                request=root/'request.json'
+                request.write_text(json.dumps({'op':'desktop_public','options':{'includePassword':True}}))
+                with patch.object(a,'XRDP_CONFIG',config), patch.object(a,'active',return_value=True), \
+                     patch.object(a,'public_desktop_address',return_value=('203.0.113.24','192.0.2.24')), \
+                     patch.object(a,'desktop_tls_fingerprint',return_value='A'*64) as handshake, \
+                     patch.object(a,'read_config',return_value={'username':'workspace'}), \
+                     patch.object(a,'write') as write, patch.object(a,'secure_root_directory') as secure, \
+                     patch.object(a,'setup_public_desktop') as setup, patch.object(a,'result') as result, \
+                     patch.object(a,'require_ubuntu'), patch.object(a.os,'geteuid',return_value=0), \
+                     patch('sys.argv',['agent.py',str(request)]):
+                    a.main()
+                result.assert_called_once_with({'ip':'203.0.113.24','port':3389,'username':'workspace',
+                                                'certificateFingerprint':'A'*64,'password':None})
+                handshake.assert_called_once_with('192.0.2.24')
+                write.assert_not_called()
+                secure.assert_not_called()
+                setup.assert_not_called()
+                self.assertEqual(config.read_text(),initial)
+
+    def test_desktop_status_uses_the_active_global_ipv4_port(self):
+        for text in ('[Globals]\n;port=tcp://127.0.0.1:3389\nport=3390\n',
+                     '[Xorg]\nport=tcp://0.0.0.0:3389\n',
+                     '[Globals]\nport=tcp://0.0.0.0:3389\nport=3390\n'):
+            self.assertFalse(a.xrdp_desktop_addresses(a.xrdp_port_settings(text)))
+        self.assertEqual(a.xrdp_desktop_addresses(a.xrdp_port_settings(
+            '[Globals]\nport=tcp://127.0.0.1:3389,tcp://192.0.2.24:3389\n')),
+            {'127.0.0.1','192.0.2.24'})
+
     def test_hostname_failure_never_changes_existing_password(self):
         previous={'username':'workspace','password':'old-fixture','hostname':'old-host'}
         calls=[]
