@@ -43,7 +43,7 @@ class Installation(unittest.TestCase):
                     a.main()
                 result.assert_called_once_with({'ip':'203.0.113.24','port':3389,'username':'workspace',
                                                 'certificateFingerprint':'A'*64,'password':None})
-                handshake.assert_called_once_with('192.0.2.24')
+                handshake.assert_called_once_with('192.0.2.24' if listen=='tcp://192.0.2.24:3389' else '127.0.0.1')
                 write.assert_not_called()
                 secure.assert_not_called()
                 setup.assert_not_called()

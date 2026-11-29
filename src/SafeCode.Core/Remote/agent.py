@@ -838,7 +838,9 @@ def read_public_desktop(options):
         raise RuntimeError('无法识别 xrdp 的 IPv4 监听设置。')
     public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
     if listen in addresses or '0.0.0.0' in addresses:
-        return public_desktop_endpoint(public,desktop_tls_fingerprint(listen),read_config() or {},
+        # Read the certificate locally without requiring a route back to our public IP.
+        probe='127.0.0.1' if addresses & {'127.0.0.1','0.0.0.0'} else listen
+        return public_desktop_endpoint(public,desktop_tls_fingerprint(probe),read_config() or {},
                                        options.get('includePassword') is True)
     # Only our own previously configured listeners may be rebound automatically.
     public_desktop_config(config,listen)
