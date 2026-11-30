@@ -19,6 +19,8 @@ internal static class DesktopWebHistory
     private const long PrefetchLimit = 96 * 1024 * 1024;
     private sealed record Entry(string Stamp, string Cwd);
     private sealed record Pending(string Project, string Scope, string Session, string Title, long Updated, Entry Entry);
+    private sealed class HistoryAuthorizationException() : HttpRequestException(
+        "CloudCLI 网页授权不可用。请联系网关管理员检查 CloudCLI 网页登录设置。",null,HttpStatusCode.ServiceUnavailable);
 
     internal static async Task SyncFollowupsAsync(HttpClient gateway, string userData, string? organization,
                                                   CancellationToken ct)
@@ -279,7 +281,8 @@ internal static class DesktopWebHistory
                 pending.Add((CacheFile(scope,stamp),id,session,scope,Timestamp(row,"updated",0)));
             }
         }
-        PruneCache(cache,pending.Select(row => row.File).ToHashSet(StringComparer.Ordinal));
+        if (!IsPartial(index.RootElement))
+            PruneCache(cache,pending.Select(row => row.File).ToHashSet(StringComparer.Ordinal));
         Directory.CreateDirectory(cache);
         long bytes = Directory.EnumerateFiles(cache,"*.aes").Sum(path => new FileInfo(path).Length);
         foreach (var row in pending.OrderByDescending(row => row.Updated))
@@ -288,19 +291,23 @@ internal static class DesktopWebHistory
             if (bytes >= PrefetchLimit) break;
             var path = Path.Combine(cache,row.File);
             if (File.Exists(path)) continue;
-            using var document = await GetAsync(gateway,$"{Endpoint}/{row.Project}/{row.Session}",optional:true,ct,prefetch:true);
-            if (document is null || Text(document.RootElement,"scope") != row.Scope ||
-                document.RootElement.GetProperty("messages").GetArrayLength() == 0) continue;
-            var plain = JsonSerializer.SerializeToUtf8Bytes(document.RootElement);
             try
             {
-                if (plain.LongLength > ResponseLimit || plain.LongLength + 4096 > PrefetchLimit - bytes) continue;
-                var encrypted = protect(plain);
-                if (encrypted.LongLength > PrefetchLimit - bytes) continue;
-                DesktopKeyAccess.WriteProfileFile(path,encrypted);
-                bytes += encrypted.LongLength;
+                using var document = await GetAsync(gateway,$"{Endpoint}/{row.Project}/{row.Session}",optional:true,ct,prefetch:true);
+                if (document is null || Text(document.RootElement,"scope") != row.Scope ||
+                    document.RootElement.GetProperty("messages").GetArrayLength() == 0) continue;
+                var plain = JsonSerializer.SerializeToUtf8Bytes(document.RootElement);
+                try
+                {
+                    if (plain.LongLength > ResponseLimit || plain.LongLength + 4096 > PrefetchLimit - bytes) continue;
+                    var encrypted = protect(plain);
+                    if (encrypted.LongLength > PrefetchLimit - bytes) continue;
+                    DesktopKeyAccess.WriteProfileFile(path,encrypted);
+                    bytes += encrypted.LongLength;
+                }
+                finally { CryptographicOperations.ZeroMemory(plain); }
             }
-            finally { CryptographicOperations.ZeroMemory(plain); }
+            catch (HttpRequestException error) when (CanDeferSession(error,ct)) { }
         }
     }
 
@@ -317,6 +324,7 @@ internal static class DesktopWebHistory
         var manifest = ManifestPath(root,source);
         var before = ReadManifest(manifest);
         var enabled = index.RootElement.GetProperty("developer").GetBoolean();
+        var partial = IsPartial(index.RootElement);
         if (!enabled)
         {
             PruneCache(cache,[]);
@@ -377,34 +385,38 @@ internal static class DesktopWebHistory
         foreach (var (scope, entry) in next)
             tracked.TryAdd(scope, entry with { Stamp = "" });
         DesktopKeyAccess.WriteProfileFile(manifest, JsonSerializer.SerializeToUtf8Bytes(tracked));
-        var empty = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var retry = new System.Collections.Concurrent.ConcurrentBag<string>();
         await Parallel.ForEachAsync(pending, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
             async (row, token) =>
             {
-                var file = Path.Combine(cache,CacheFile(row.Scope,row.Entry.Stamp));
-                using var response = ReadCached(file,unprotect) ??
-                    await GetAsync(gateway, $"{Endpoint}/{row.Project}/{row.Session}", optional:false, token);
-                if (Text(response!.RootElement, "scope") != row.Scope)
-                    throw new InvalidDataException("CloudCLI 返回了错误的网页会话。");
-                var messages = response.RootElement.GetProperty("messages");
-                WriteSession(root, staging, row, messages, fallbackModel);
-                if (messages.GetArrayLength() == 0) empty.Add(row.Scope);
+                try
+                {
+                    var file = Path.Combine(cache,CacheFile(row.Scope,row.Entry.Stamp));
+                    using var response = ReadCached(file,unprotect) ??
+                        await GetAsync(gateway, $"{Endpoint}/{row.Project}/{row.Session}", optional:false, token);
+                    if (Text(response!.RootElement, "scope") != row.Scope)
+                        throw new InvalidDataException("CloudCLI 返回了错误的网页会话。");
+                    var messages = response.RootElement.GetProperty("messages");
+                    WriteSession(root, staging, row, messages, fallbackModel);
+                    if (messages.GetArrayLength() == 0) retry.Add(row.Scope);
+                }
+                catch (HttpRequestException error) when (CanDeferSession(error,token)) { retry.Add(row.Scope); }
             });
-        // CloudCLI can publish the session to its list before its transcript is indexed.
-        foreach (var scope in empty) next[scope] = next[scope] with { Stamp = "" };
-        if (source is not null)
+        // A missing, unfinished or temporarily unreadable transcript is eligible for the next sync.
+        foreach (var scope in retry) next[scope] = next[scope] with { Stamp = "" };
+        if (source is not null || partial)
         {
             foreach (var (scope, entry) in before) next.TryAdd(scope,entry);
             folders.UnionWith(oldFolders);
         }
-        foreach (var scope in source is null?before.Keys.Concat(removed).Except(next.Keys):[])
+        foreach (var scope in source is null && !partial ? before.Keys.Concat(removed).Except(next.Keys):[])
         {
             Uuid(scope);
             var file = Path.Combine(root, "local_"+scope+".json");
             if (File.Exists(file))
                 File.Move(file, Path.Combine(staging, "safecode-inactive-"+scope+".json"), overwrite:true);
         }
-        foreach (var folder in oldFolders.Concat(before.Values.Select(entry => entry.Cwd)).Distinct().Except(folders))
+        foreach (var folder in partial ? [] : oldFolders.Concat(before.Values.Select(entry => entry.Cwd)).Distinct().Except(folders))
         {
             var parent = Path.GetDirectoryName(folder);
             if (parent == null || Path.GetDirectoryName(parent) != projects ||
@@ -418,6 +430,15 @@ internal static class DesktopWebHistory
         DesktopKeyAccess.WriteProfileFile(projectManifest, JsonSerializer.SerializeToUtf8Bytes(folders));
         DesktopKeyAccess.WriteProfileFile(manifest, JsonSerializer.SerializeToUtf8Bytes(next));
     }
+
+    private static bool IsPartial(JsonElement index) =>
+        index.TryGetProperty("partial",out var partial) && partial.ValueKind==JsonValueKind.True;
+
+    private static bool CanDeferSession(HttpRequestException error,CancellationToken ct) =>
+        !ct.IsCancellationRequested && error is not HistoryAuthorizationException &&
+        (error.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Conflict or HttpStatusCode.RequestEntityTooLarge or
+            HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout ||
+         error.StatusCode is null && error.HttpRequestError!=HttpRequestError.SecureConnectionError);
 
     private static string? SessionRoot(string userData,string organization)
     {
@@ -627,7 +648,11 @@ internal static class DesktopWebHistory
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get,url);
-                if (url == Endpoint) request.Headers.Add("X-SafeCode-History-Mirror","1");
+                if (url == Endpoint)
+                {
+                    request.Headers.Add("X-SafeCode-History-Mirror","1");
+                    request.Headers.Add("X-SafeCode-History-Partial","1");
+                }
                 if (prefetch) request.Headers.Add("X-SafeCode-History-Prefetch","1");
                 using var response = await client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
                 if (optional && (response.StatusCode == HttpStatusCode.NotFound ||
@@ -637,6 +662,9 @@ internal static class DesktopWebHistory
                     await response.Content.LoadIntoBufferAsync(ResponseLimit,ct);
                     return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
                 }
+                if (response.StatusCode == HttpStatusCode.ServiceUnavailable &&
+                    (await DesktopKeyAccess.GatewayErrorDetailsAsync(response,ct)).Code=="cloudcli_web_auth_unavailable")
+                    throw new HistoryAuthorizationException();
                 if (attempt == 3 || response.StatusCode is not
                     (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
                     throw new HttpRequestException($"CloudCLI 历史同步失败（HTTP {(int)response.StatusCode}）。", null, response.StatusCode);

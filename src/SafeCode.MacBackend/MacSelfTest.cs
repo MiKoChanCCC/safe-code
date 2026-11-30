@@ -50,6 +50,8 @@ internal static class MacSelfTest
             (HttpStatusCode.ServiceUnavailable,"<html>upstream busy</html>","网关或其上游暂不可用"),
             (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_model_catalog_unavailable"}}""","暂时无法读取 CloudCLI 模型目录"),
             (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_not_configured"}}""","尚未配置 CloudCLI 后端"),
+            (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_backend_key_rejected"}}""","后端 API Key"),
+            (HttpStatusCode.ServiceUnavailable,"""{"error":{"code":"cloudcli_web_auth_unavailable"}}""","网页授权不可用"),
             (HttpStatusCode.ServiceUnavailable,"""{"error":{"message":"请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。"}}""","尚未配置 CloudCLI 后端"),
             (HttpStatusCode.Forbidden,"""{"error":{"code":"public_gateway_disabled"}}""","公网网关未启用"),
             (HttpStatusCode.Unauthorized,"{}","已过期或已撤销"),
@@ -62,6 +64,11 @@ internal static class MacSelfTest
         }
         Console.WriteLine("MAC_GATEWAY_MODEL_CATALOG_ERRORS_DISTINCT_OK");
         Console.WriteLine("MAC_PINNED_GATEWAY_DIRECT_TRANSPORT_OK");
+        var setupFailure=new SshSetupConnectionException("上传部署模块",new SocketException((int)SocketError.ConnectionReset));
+        if(!ConnectionErrors.CanRetry(setupFailure)||!ConnectionErrors.Describe(setupFailure).Contains("SSH 已通过认证",StringComparison.Ordinal)
+            || DiagnosticTrace.ErrorKind(setupFailure)!="network_error")
+            throw new Exception("SSH 认证后断开仍被显示为登录前连接失败。");
+        Console.WriteLine("MAC_SSH_AUTHENTICATED_FAILURE_DISTINCT_OK");
         Console.WriteLine("MAC_CLAUDE_PROFILE_CHAT_AND_CLASSIFIER_CONFIGURATION_OK");
         var stopScope = Guid.NewGuid();
         var stopStart = DateTimeOffset.UtcNow;
@@ -194,6 +201,7 @@ internal static class MacSelfTest
         CheckMirroredHistoryMigration();
         CheckColdLaunchRecoveredTurn();
         await CheckHistoryPrefetchAsync();
+        await CheckPartialHistoryAsync();
         await CheckKeyHistoryAsync();
         var desktop = new MacClients.DesktopEndpoint("203.0.113.24", 3389, "workspace", new('A', 64));
         var dynamic = MacClients.DesktopSettings(desktop, new(2560,1600), RdpResizeMode.Dynamic, true);
@@ -383,6 +391,82 @@ internal static class MacSelfTest
         }
     }
 
+    private static async Task CheckPartialHistoryAsync()
+    {
+        using var directory=new TempMirrorDirectory();
+        string userData=Path.Combine(directory.Path,"Claude"), data=Path.Combine(directory.Path,"SafeCode");
+        string account=Guid.NewGuid().ToString("D"), organization=Guid.NewGuid().ToString("D");
+        Directory.CreateDirectory(userData);
+        File.WriteAllText(Path.Combine(userData,"config.json"),JsonSerializer.Serialize(new {lastKnownAccountUuid=account}));
+        var fixture=new PartialHistoryFixture();
+        using var client=new HttpClient(fixture){BaseAddress=new Uri("https://history.invalid")};
+        Task Sync() => DesktopWebHistory.SyncAsync(client,userData,data,organization,"claude-fixture",CancellationToken.None);
+        string sessionRoot=Path.Combine(userData,"claude-code-sessions",account,organization);
+        string previousProject=Path.Combine(data,"CloudCLI Projects",organization,fixture.PreviousProject,"Fixture");
+        string Record(string scope) => Path.Combine(sessionRoot,"local_"+scope+".json");
+
+        await Sync();
+        var prior=await File.ReadAllBytesAsync(Record(fixture.Scopes[0]));
+        File.Delete(Path.Combine(sessionRoot,"safecode-web-projects.json"));
+        fixture.Phase=1;
+        await Sync();
+        if(!Directory.Exists(previousProject) || !File.ReadAllBytes(Record(fixture.Scopes[0])).SequenceEqual(prior)
+            || !File.Exists(Record(fixture.Scopes[1])) || File.Exists(Record(fixture.Scopes[2])))
+            throw new Exception("部分历史失败时未保留旧项目与会话或未同步可用会话。");
+        fixture.Phase=2;
+        await Sync();
+        if(!File.Exists(Record(fixture.Scopes[2])) || File.Exists(Record(fixture.Scopes[0])) || Directory.Exists(previousProject))
+            throw new Exception("历史恢复后未重试失败会话或未应用完整列表。");
+        fixture.Phase=3;
+        try
+        {
+            await Sync();
+            throw new Exception("网页授权失效时仍通过同步。");
+        }
+        catch(HttpRequestException error) when(error.Message.Contains("网页授权不可用",StringComparison.Ordinal))
+        {
+            if(fixture.AuthorizationFailures!=1)throw new Exception("已确认的网页授权失败不应反复请求。");
+        }
+        Console.WriteLine("MAC_PARTIAL_HISTORY_PRESERVES_PRIOR_RECORDS_AND_RETRIES_OK");
+    }
+
+    private sealed class PartialHistoryFixture : HttpMessageHandler
+    {
+        private readonly string project=Guid.NewGuid().ToString("D");
+        private readonly string[] sessions=Enumerable.Range(0,3).Select(_=>Guid.NewGuid().ToString("D")).ToArray();
+        internal string PreviousProject { get; }=Guid.NewGuid().ToString("D");
+        internal string[] Scopes { get; }=Enumerable.Range(0,3).Select(_=>Guid.NewGuid().ToString("D")).ToArray();
+        internal int Phase, AuthorizationFailures;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            var path=request.RequestUri!.AbsolutePath;
+            object body;
+            if(path=="/v1/desktop-history")
+            {
+                if(!request.Headers.Contains("X-SafeCode-History-Partial"))throw new Exception("缺少部分同步协议声明。");
+                if(Phase==3)
+                {
+                    AuthorizationFailures++;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                        {Content=new StringContent("""{"error":{"code":"cloudcli_web_auth_unavailable"}}""")});
+                }
+                var included=Phase==0 ? new[]{0} : new[]{1,2};
+                body=new {developer=true,partial=Phase==1,removedScopes=new[]{Scopes[0]},
+                    projects=new[]{new {id=Phase==0?PreviousProject:project,name="Fixture",sessions=included.Select(i=>new
+                    {id=sessions[i],scope=Scopes[i],title="Fixture",updated=1700000000000,count=1})}}};
+            }
+            else
+            {
+                int index=Array.IndexOf(sessions,path.Split('/')[^1]);
+                if(Phase==1 && index==2) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
+                body=new {scope=Scopes[index],messages=new[]{new {role="assistant",kind="text",content="Stored fixture"}}};
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {Content=new StringContent(JsonSerializer.Serialize(body))});
+        }
+    }
+
     private static async Task CheckKeyHistoryAsync()
     {
         using var key=RSA.Create(2048);
@@ -409,6 +493,32 @@ internal static class MacSelfTest
             var pin=Convert.ToHexStringLower(SHA256.HashData(certificate.RawData));
             var first=new PublicGatewayTicket(gateway.Urls.Single(),pin,new string('a',43));
             var second=first with {Key=new string('b',43)};
+            using(var wrongPin=new HttpClient(DesktopKeyAccess.RemoteHandler(first with {Pin=new string('0',64)}))
+                {BaseAddress=new Uri(first.Url)})
+            {
+                try
+                {
+                    using var failed=await DesktopKeyAccess.VerifyRemoteAsync(wrongPin,CancellationToken.None);
+                    throw new Exception("模型验证接受了错误的网关证书指纹。");
+                }
+                catch(HttpRequestException error) when(error.HttpRequestError==HttpRequestError.SecureConnectionError &&
+                    error.Message.Contains("TLS",StringComparison.Ordinal)) { }
+            }
+            using(var reserved=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp))
+            {
+                reserved.Bind(new IPEndPoint(IPAddress.Loopback,0));
+                var refused=first with {Url=$"https://127.0.0.1:{((IPEndPoint)reserved.LocalEndPoint!).Port}"};
+                using var client=new HttpClient(DesktopKeyAccess.RemoteHandler(refused)){BaseAddress=new Uri(refused.Url)};
+                try
+                {
+                    using var failed=await DesktopKeyAccess.VerifyRemoteAsync(client,CancellationToken.None);
+                    throw new Exception("模型验证接受了未监听的网关端口。");
+                }
+                catch(HttpRequestException error) when(error.HttpRequestError==HttpRequestError.ConnectionError &&
+                    error.Message.Contains("TCP 端口",StringComparison.Ordinal) &&
+                    (error.Message.Contains("拒绝连接",StringComparison.Ordinal)||error.Message.Contains("超时",StringComparison.Ordinal))) { }
+            }
+            Console.WriteLine("MAC_GATEWAY_TCP_AND_TLS_ERRORS_DISTINCT_OK");
             string Encode(PublicGatewayTicket ticket)=>"sc1."+Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(ticket,json))
                 .TrimEnd('=').Replace('+','-').Replace('/','_');
             string legacyProfile=Guid.NewGuid().ToString("D");

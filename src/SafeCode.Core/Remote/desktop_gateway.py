@@ -750,26 +750,31 @@ def desktop_suggestion(messages):
             and text.endswith('Reply with ONLY the suggestion, no quotes or explanation.'))
 
 
-DESKTOP_TITLE_PREFIXES = (
-    'You are coming up with a succinct title for an agent chat session ',
-    'You are coming up with a succinct title and git branch name for a coding session ',
+DESKTOP_TITLE_PREFIX = re.compile(
+    r'\A(?:You are (?:coming up with|generating)|Come up with|Generate) a (?:succinct|concise|short) title'
+    r'(?P<branch> and (?:a )?(?:git )?branch name)? for (?:an? |this |the )'
+    r'(?:agent chat|coding|Claude Code|chat) session\b', re.I,
 )
-DESKTOP_TITLE_DESCRIPTION = 'Here is the session description:\n<description>'
+DESKTOP_TITLE_DESCRIPTION = re.compile(r'(?:Here is the session description|Session description):\s*<description>', re.I)
+DESKTOP_TITLE_INSTRUCTION = re.compile(
+    r'(?:Please )?(?:generate|return) a title(?P<branch> and (?:a )?(?:git )?branch name)? for this (?:session|conversation)\b',
+    re.I,
+)
 
 
 def cloudcli_title_response(task):
     """Answer Desktop's tagged metadata request without starting a CloudCLI chat."""
-    if not task.startswith(DESKTOP_TITLE_PREFIXES) or DESKTOP_TITLE_DESCRIPTION not in task:
+    prefix = DESKTOP_TITLE_PREFIX.match(task)
+    if prefix is None or (start := DESKTOP_TITLE_DESCRIPTION.search(task, prefix.end())) is None:
         return None
-    description = task.split(DESKTOP_TITLE_DESCRIPTION, 1)[1]
-    match = re.fullmatch(r'(.*)</description>\nPlease generate a title(?: and branch name)? for this session[.,].*',
-                         description, flags=re.S)
-    if match is None:
+    description, close, suffix = task[start.end():].rpartition('</description>')
+    instruction = DESKTOP_TITLE_INSTRUCTION.match(suffix.strip())
+    if not close or instruction is None:
         raise CloudCliError('Unrecognized Desktop title request', 400)
-    description = match[1].replace('<', '').replace('>', '')
+    description = description.replace('<', '').replace('>', '')
     label = desktop_title([{'role': 'user', 'content': ' '.join(description.split()[:5])}])
     response = f'<title>{label}</title>'
-    if task.startswith(DESKTOP_TITLE_PREFIXES[1]):
+    if prefix['branch'] or instruction['branch']:
         words = re.findall(r'[a-z0-9]+', label.lower())[:3]
         suffix = hashlib.sha256(description.encode()).hexdigest()[:8]
         slug = '-'.join(words)[:40].rstrip('-') or 'session'
@@ -787,9 +792,9 @@ def auxiliary_request(data, scope):
     if data['max_tokens'] == 1 and text in ('Hi', 'Hello') and not data.get('system'):
         return True
     # Claude Desktop sends a separate, sessionless request in this exact envelope.
-    return (text.startswith('You are coming up with a succinct title and git branch name for a coding session ')
-            and 'Here is the session description:\n<description>' in text
-            and '</description>' in text)
+    title = DESKTOP_TITLE_PREFIX.match(text)
+    return bool(title and title['branch'] and DESKTOP_TITLE_DESCRIPTION.search(text, title.end())
+                and '</description>' in text)
 
 
 def webfetch_summary_request(data):
@@ -1183,14 +1188,25 @@ class CloudCliWebResponseTooLarge(CloudCliError):
     """A native web response exceeded its read budget."""
 
 
+class CloudCliWebAuthorizationError(CloudCliError):
+    """The CloudCLI web identity is unavailable or no longer accepted."""
+
+    code = 'cloudcli_web_auth_unavailable'
+
+    def __init__(self, message):
+        super().__init__(message, 503)
+
+
 def cloudcli_web_login(port, credentials):
     try:
         with closing(HTTPConnection('127.0.0.1', port, timeout=8)) as conn:
             conn.request('POST', '/api/auth/login', json.dumps(credentials).encode(),
                          {'Content-Type': 'application/json'})
             with conn.getresponse() as response:
+                if response.status in (401, 403):
+                    raise CloudCliWebAuthorizationError('CloudCLI 拒绝了网关保存的网页登录信息。')
                 if response.status != 200:
-                    raise CloudCliError('CloudCLI could not authenticate Desktop questions', 503)
+                    raise CloudCliError('CloudCLI 网页登录服务暂不可用。', 503)
                 data = json.loads(response.read(16384))
         token = data.get('token')
         if isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', token):
@@ -1216,7 +1232,7 @@ def cloudcli_local_token(path):
                 return token
     except (OSError, ValueError, RecursionError):
         pass
-    raise CloudCliError('CloudCLI desktop session token is unavailable or expired', 503)
+    raise CloudCliWebAuthorizationError('CloudCLI desktop session token is unavailable or expired')
 
 
 def cloudcli_websocket():
@@ -2638,6 +2654,10 @@ class CloudCliBackend:
                     raise ValueError('CloudCLI returned an empty model catalog')
                 self.model_options = options, listing.get('CUSTOM_MODELS_ONLY') is True
                 self.model_options_expires = time.monotonic()+600
+            except CloudCliWebAuthorizationError:
+                if refresh:
+                    raise
+                self.model_options_expires = time.monotonic()+60
             except (CloudCliError, OSError, HTTPException, ValueError, TypeError, KeyError, RecursionError):
                 if refresh:
                     raise CloudCliError('CloudCLI web model catalog is unavailable', 503) from None
@@ -2645,19 +2665,7 @@ class CloudCliBackend:
             return self.model_options
 
     def fetch_model_options(self):
-        for attempt in range(2):
-            token = self.question_token()
-            with closing(HTTPConnection('127.0.0.1', self.config['port'], timeout=5)) as conn:
-                conn.request('GET', '/api/providers/claude/models', headers={'Authorization': 'Bearer '+token})
-                with conn.getresponse() as response:
-                    if response.status == 200:
-                        return json.loads(response.read(524288))
-                    if response.status != 401 or attempt != 0:
-                        break
-            with self.approval_lock:
-                if self.approval_token == token:
-                    self.approval_token = None
-        raise ValueError('CloudCLI model catalog is unavailable')
+        return self.web_request('GET', '/api/providers/claude/models', timeout=5)
 
     def model_choices(self):
         provider, custom_only = self.verified_model_options()
@@ -3029,7 +3037,7 @@ class CloudCliBackend:
             with db:
                 db.execute('INSERT OR IGNORE INTO desktop_projects VALUES (?, ?)', (path, matches[0]))
 
-    def desktop_history_index(self, *, mirror=False):
+    def desktop_history_index(self, *, mirror=False, allow_partial=False):
         projects = self.managed_projects(strict=mirror)
         with closing(sqlite3.connect(self.path)) as db:
             own = {row[0] for row in db.execute(
@@ -3060,49 +3068,67 @@ class CloudCliBackend:
                 known.setdefault(scope,set()).add(session)
         live = set()
         index = []
+        project_failure = None
         for project in projects:
             project_id = project['project_id']
             if not re.fullmatch(r'[a-f0-9-]{36}', project_id):
                 if mirror:
                     raise CloudCliError('网页项目清单不完整，稍后重试。', 502)
                 continue
+            try:
+                rows = list(self.desktop_history_sessions(project_id, mirror))
+            except CloudCliWebAuthorizationError:
+                raise
+            except CloudCliError as error:
+                if not (mirror and allow_partial) or error.status not in (404, 409, 413, 429, 502, 503, 504):
+                    raise
+                project_failure = error
+                continue
+            live.update(row['id'] for row in rows)
             sessions = []
-            offset = 0
-            while True:
-                page = self.web_request('GET', f'/api/projects/{project_id}/sessions?limit=100&offset={offset}',
-                                        response_limit=2 * 1024 * 1024)
-                rows = page.get('sessions') if isinstance(page, dict) else None
-                if not isinstance(rows, list) or not isinstance(page.get('sessionMeta'), dict):
-                    raise CloudCliError('CloudCLI 返回了无效的历史列表。')
-                if mirror and type(page['sessionMeta'].get('hasMore')) is not bool:
-                    raise CloudCliError('网页分页清单不完整，稍后重试。', 502)
-                for row in rows:
-                    session = row.get('id') if isinstance(row, dict) else None
-                    if mirror and (not isinstance(row, dict) or not isinstance(session, str)
-                                   or not isinstance(row.get('provider'), str)):
-                        raise CloudCliError('网页会话清单不完整，稍后重试。', 502)
-                    if (isinstance(session, str) and re.fullmatch(r'[a-f0-9-]{36}', session)
-                            and row.get('provider') == 'claude' and not row.get('isArchived')):
-                        live.add(session)
-                        if session in own and not mirror:
-                            continue
-                        scope = str(uuid.uuid5(IMPORTED_SESSION_NAMESPACE, f'{project_id}/{session}'))
-                        sessions.append({'id': session, 'scope': scope, 'title': row.get('summary'),
-                                         'localScopes': sorted(native.get(session, ())),
-                                         'updated': row.get('lastActivity'), 'count': row.get('messageCount')})
-                if not page['sessionMeta'].get('hasMore'):
-                    break
-                offset += len(rows)
-                if not rows or offset > 20000:
-                    raise CloudCliError('CloudCLI 项目历史超出同步容量。', 413)
+            for row in rows:
+                session = row['id']
+                if session in own and not mirror:
+                    continue
+                scope = str(uuid.uuid5(IMPORTED_SESSION_NAMESPACE, f'{project_id}/{session}'))
+                sessions.append({'id': session, 'scope': scope, 'title': row.get('summary'),
+                                 'localScopes': sorted(native.get(session, ())),
+                                 'updated': row.get('lastActivity'), 'count': row.get('messageCount')})
             entry = {'id': project_id, 'name': project['name'], 'sessions': sessions}
             if project_id in directories:
                 entry['directory'] = directories[project_id]
             index.append(entry)
         if mirror:
+            if project_failure is not None:
+                if not index:
+                    raise project_failure
+                return {'projects': index, 'removedScopes': [], 'partial': True}
             removed = [scope for scope, sessions in known.items() if sessions.isdisjoint(live)]
             return {'projects': index, 'removedScopes': removed}
         return index
+
+    def desktop_history_sessions(self, project_id, strict):
+        offset = 0
+        while True:
+            page = self.web_request('GET', f'/api/projects/{project_id}/sessions?limit=100&offset={offset}',
+                                    response_limit=2 * 1024 * 1024)
+            rows = page.get('sessions') if isinstance(page, dict) else None
+            if not isinstance(rows, list) or not isinstance(page.get('sessionMeta'), dict):
+                raise CloudCliError('CloudCLI 返回了无效的历史列表。')
+            if strict and type(page['sessionMeta'].get('hasMore')) is not bool:
+                raise CloudCliError('网页分页清单不完整，稍后重试。', 502)
+            for row in rows:
+                session = row.get('id') if isinstance(row, dict) else None
+                if strict and (not isinstance(session, str) or not isinstance(row.get('provider'), str)):
+                    raise CloudCliError('网页会话清单不完整，稍后重试。', 502)
+                if (isinstance(session, str) and re.fullmatch(r'[a-f0-9-]{36}', session)
+                        and row.get('provider') == 'claude' and not row.get('isArchived')):
+                    yield row
+            if not page['sessionMeta'].get('hasMore'):
+                return
+            offset += len(rows)
+            if not rows or offset > 20000:
+                raise CloudCliError('CloudCLI 项目历史超出同步容量。', 413)
 
     def desktop_history_export(self, project_id, session):
         path = next((item['path'] for item in self.managed_projects() if item['project_id'] == project_id), None)
@@ -3469,30 +3495,41 @@ class CloudCliBackend:
                     response_limit=512 * 1024):
         try:
             token = self.question_token()
-            headers = {'Authorization': 'Bearer '+token}
-            if data is not None:
-                headers['Content-Type'] = content_type
-            with closing(HTTPConnection('127.0.0.1', self.config['port'], timeout=timeout)) as conn:
-                conn.request(method, path, data, headers)
-                with conn.getresponse() as response:
-                    if response.status not in (200, 201):
-                        status = response.status if response.status in (400, 404, 409, 413, 429) else 503
-                        if status == 404 and method == 'GET' and path.startswith('/api/providers/sessions/'):
-                            try:
-                                error = json.loads(response.read(4096)).get('error')
-                            except (ValueError, AttributeError):
-                                error = None
-                            if isinstance(error,dict) and error.get('code') == 'SESSION_NOT_FOUND':
-                                raise CloudCliSessionMissing('CloudCLI session no longer exists',404)
-                        raise CloudCliError(f'CloudCLI web API returned HTTP {response.status}', status)
-                    raw = response.read(response_limit + 1)
-                    if len(raw) > response_limit:
-                        raise CloudCliWebResponseTooLarge('CloudCLI web response exceeds the gateway limit')
-                    return json.loads(raw)
+            try:
+                return self.web_exchange(method, path, data, content_type, timeout, response_limit, token)
+            except CloudCliWebAuthorizationError:
+                if method != 'GET':
+                    raise
+                token = self.question_token(rejected=token)
+                return self.web_exchange(method, path, data, content_type, timeout, response_limit, token)
         except TimeoutError:
             raise CloudCliError('CloudCLI web API timed out', 504) from None
         except (OSError, HTTPException, ValueError, RecursionError):
             raise CloudCliError('CloudCLI did not return a valid web API response', 502) from None
+
+    def web_exchange(self, method, path, data, content_type, timeout, response_limit, token):
+        headers = {'Authorization': 'Bearer '+token}
+        if data is not None:
+            headers['Content-Type'] = content_type
+        with closing(HTTPConnection('127.0.0.1', self.config['port'], timeout=timeout)) as conn:
+            conn.request(method, path, data, headers)
+            with conn.getresponse() as response:
+                if response.status in (401, 403):
+                    raise CloudCliWebAuthorizationError('CloudCLI 拒绝了网关的网页会话授权。')
+                if response.status not in (200, 201):
+                    status = response.status if response.status in (400, 404, 409, 413, 429) else 503
+                    if status == 404 and method == 'GET' and path.startswith('/api/providers/sessions/'):
+                        try:
+                            error = json.loads(response.read(4096)).get('error')
+                        except (ValueError, AttributeError):
+                            error = None
+                        if isinstance(error,dict) and error.get('code') == 'SESSION_NOT_FOUND':
+                            raise CloudCliSessionMissing('CloudCLI session no longer exists',404)
+                    raise CloudCliError(f'CloudCLI web API returned HTTP {response.status}', status)
+                raw = response.read(response_limit + 1)
+                if len(raw) > response_limit:
+                    raise CloudCliWebResponseTooLarge('CloudCLI web response exceeds the gateway limit')
+                return json.loads(raw)
 
     def history_pages(self, session, timeout, *, page_timeout=5):
         if not CLOUDCLI_SESSION_ID.fullmatch(session):
@@ -3747,11 +3784,16 @@ class CloudCliBackend:
                 with suppress(CloudCliError):
                     self.web_request('DELETE', f'/api/providers/sessions/{session}?force=true&deletedFromDisk=true', timeout=3)
 
-    def question_token(self):
+    def question_token(self, *, rejected=None):
         authorization = self.config.get('desktopQuestions') or {}
         if 'tokenFile' in authorization:
-            return cloudcli_local_token(authorization['tokenFile'])
+            token = cloudcli_local_token(authorization['tokenFile'])
+            if token == rejected:
+                raise CloudCliWebAuthorizationError('CloudCLI 拒绝了网关的网页会话令牌。')
+            return token
         with self.approval_lock:
+            if rejected is not None and self.approval_token == rejected:
+                self.approval_token = None
             if self.approval_token is None or time.monotonic() >= self.approval_expires:
                 self.approval_token = cloudcli_web_login(self.config['port'], authorization)
                 self.approval_expires = time.monotonic() + 86400
@@ -4796,9 +4838,11 @@ class CloudCliBackend:
         if (not chat_mode and len(original) == 1 and not scope
                 and not data.get('tools') and not data.get('system') and task == '.'):
             raise CloudCliError('CloudCLI requires text for the user task', 400)
-        title = cloudcli_title_response(task) if not chat_mode and len(messages) == 1 else None
-        if title is not None:
-            return self.local_reply(data['model'], title)
+        if not chat_mode and len(messages) == 1 and not data.get('tools'):
+            title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
+            title = cloudcli_title_response(title_task)
+            if title is not None:
+                return self.local_reply(data['model'], title)
         if not chat_mode and desktop_suggestion(messages):
             return self.local_reply(data['model'], '')
         if not chat_mode and webfetch_summary_request({**data, 'messages': messages}):

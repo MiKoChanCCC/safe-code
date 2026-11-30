@@ -882,17 +882,23 @@ if sys.stdin.buffer.read(1) == b'\r':
                 capture_output=True, env={**os.environ,'HOME':str(home)})
             self.assertEqual(completed.returncode, 0, completed.stderr)
 
-        entry = SimpleNamespace(pw_name='fixture',pw_dir=str(home))
+        entry = SimpleNamespace(pw_name='fixture',pw_dir=str(home),pw_uid=1000)
+        confirmed = {'action':'cleanup','accepted':True,'confirmation':'delete_gateway_and_cloudcli'}
         with (patch.object(Path, 'stat', stat),
               patch.object(agent, 'STATE', folder),
               patch.object(agent, 'API_DIRECTORY', app), patch.object(agent, 'API_UNIT', api),
               patch.object(agent, 'CLOUD_UNIT', cloud_unit), patch.object(agent, 'cleanup_paths'),
+              patch.object(agent, 'account', return_value={'username':'fixture'}),
+              patch.object(agent.pwd, 'getpwnam', return_value=entry),
+              patch.object(agent, 'secure_root_directory'),
               patch.object(agent, 'managed_service'), patch.object(agent, 'run', side_effect=run),
               patch.object(agent, 'active', side_effect=lambda unit:unit in running),
               patch.object(agent, 'user_files', side_effect=user_files),
               patch.object(agent, 'safe_code_api_admin', return_value={'busy':True}) as admin):
             with self.assertRaisesRegex(ValueError, '再次确认'):
-                agent.cleanup_safe_code_api(entry, [], {'accepted':True})
+                agent.safe_code_api({'action':'cleanup','accepted':True})
+            with self.assertRaisesRegex(RuntimeError, '不支持此远程网关操作'):
+                agent.safe_code_api({**confirmed,'gateway_target':'elsewhere'})
             with self.assertRaisesRegex(RuntimeError, '自定义启动钩子'):
                 agent.remove_managed_gateway_and_cloudcli(entry, [])
             self.assertTrue(database.is_file())
@@ -902,7 +908,7 @@ if sys.stdin.buffer.read(1) == b'\r':
             self.assertTrue(database.is_file())
             admin.return_value={'busy':False}
             for _ in range(2):
-                self.assertTrue(agent.remove_managed_gateway_and_cloudcli(entry, [])['cloudcliUninstalled'])
+                self.assertTrue(agent.safe_code_api(confirmed)['cloudcliUninstalled'])
         self.assertFalse(state.exists())
         self.assertFalse(database.parent.exists())
         self.assertFalse(config.exists())

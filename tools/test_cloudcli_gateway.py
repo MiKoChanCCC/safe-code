@@ -91,6 +91,9 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        if (self.path.startswith('/api/projects') and getattr(self.server, 'reject_web_token', None)
+                and self.headers.get('Authorization') == 'Bearer '+self.server.reject_web_token):
+            return self.send_json({'error':'Invalid or expired token'},401)
         if self.path.startswith('/api/projects/') and '/sessions?' in self.path:
             self.send_json({'sessions': self.server.history_index_rows, 'sessionMeta': {'hasMore': False}})
             return
@@ -141,7 +144,7 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
             return
         data = json.loads(raw)
         if self.path == '/api/agent' and not data:
-            allowed = self.headers.get('x-api-key') == API_KEY
+            allowed = self.headers.get('x-api-key') == getattr(server,'valid_agent_key',API_KEY)
             self.send_json({'error': 'Either githubUrl or projectPath is required' if allowed else 'Invalid API key'},
                            400 if allowed else 401)
             return
@@ -1181,6 +1184,42 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.cloud.projects.append({'displayName': 'Incomplete'})
         with self.assertRaises(gateway.CloudCliError):
             backend.desktop_history_index(mirror=True)
+
+    def test_web_history_refreshes_a_rejected_cached_token(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.projects = []
+        backend = self.manager.cloudcli
+        backend.approval_token = 'expired.fixture.jwt'
+        backend.approval_expires = time.monotonic()+60
+        self.cloud.reject_web_token = backend.approval_token
+        self.assertEqual(backend.desktop_history_index(mirror=True), {'projects':[], 'removedScopes':[]})
+        self.assertEqual(len(self.cloud.logins),1)
+        self.assertNotEqual(backend.approval_token,self.cloud.reject_web_token)
+
+    def test_web_history_with_one_failed_project_preserves_the_old_index_entries(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.history_index_rows = []
+        backend = self.manager.cloudcli
+        good_project, failed_project, old_session = (str(uuid.uuid4()) for _ in range(3))
+        old_scope = str(uuid.uuid5(gateway.IMPORTED_SESSION_NAMESPACE, f'{failed_project}/{old_session}'))
+        self.cloud.projects = [{'projectId': item, 'displayName': 'Fixture', 'fullPath': str(self.project)}
+                               for item in (good_project,failed_project)]
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO desktop_web_history VALUES (?,?,?,?)',
+                       (old_scope,failed_project,old_session,str(self.project)))
+        request = backend.web_request
+        def flaky(method, path, *args, **kwargs):
+            if failed_project in path:
+                raise gateway.CloudCliError('Fixture project unavailable',502)
+            return request(method,path,*args,**kwargs)
+        with patch.object(backend,'web_request',side_effect=flaky):
+            with self.assertRaises(gateway.CloudCliError):
+                backend.desktop_history_index(mirror=True)
+            result = backend.desktop_history_index(mirror=True,allow_partial=True)
+            self.assertTrue(result['partial'])
+            self.assertEqual([row['id'] for row in result['projects']],[good_project])
+            self.assertEqual(result['removedScopes'],[])
+        self.assertIn(old_scope,backend.desktop_history_index(mirror=True,allow_partial=True)['removedScopes'])
 
     def test_imported_web_session_appends_to_original_and_never_falls_back(self):
         self.enable_cloudcli_web_fixture()
@@ -2278,13 +2317,15 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
         paired = self.paired_public_headers(public, key)
 
-        def request(path, model=None, token=key, beta=None):
+        def request(path, model=None, token=key, beta=None, *, key_check=False):
             connection = http.client.HTTPSConnection('127.0.0.1', public.server_port, timeout=4,
                                                      context=ssl._create_unverified_context())
             with closing(connection):
                 headers = paired.copy() if token == key else {'Authorization':'Bearer '+token, 'X-SafeCode-Client':'safecode-desktop'}
                 if beta:
                     headers['anthropic-beta'] = beta
+                if key_check:
+                    headers['X-SafeCode-Key-Check'] = '1'
                 connection.request('GET' if model is None else 'POST', path,
                                    json.dumps(conversation('Fixture request', model=model)) if model else None, headers)
                 reply = connection.getresponse()
@@ -2306,6 +2347,14 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertFalse(fable['supports_1m'])
         web_fable, = request('/v1/cloudcli/models?catalog=web')[1]['data']
         self.assertEqual((web_fable['id'], web_fable['display_name']), ('fable', 'Fable'))
+        self.assertEqual(request('/v1/cloudcli/models?catalog=web',key_check=True)[0],200)
+        self.cloud.valid_agent_key = 'another-configured-cloudcli-key'
+        status, result = request('/v1/cloudcli/models?catalog=web',key_check=True)
+        self.assertEqual(status,503)
+        self.assertEqual(result['error']['code'],'cloudcli_backend_key_rejected')
+        self.assertEqual(request('/v1/cloudcli/models?catalog=web')[0],200)
+        self.assertFalse(self.cloud.requests)
+        self.cloud.valid_agent_key = API_KEY
         for model in ('default', 'vendor/model', 'fable[1m]'):
             status, error = request('/v1/cloudcli/messages', model)
             self.assertEqual((status, error['error']['type']), (403, 'permission_error'))
@@ -2666,6 +2715,28 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM requests').fetchone()[0], 0)
         self.assertNoNativeFallback()
+
+    def test_title_wording_change_and_split_blocks_stay_out_of_chat_history(self):
+        title = ('You are generating a short title for an agent chat session based on its description.\r\n'
+                 'Here is the session description: \r\n<description>Check the project</description>\r\n'
+                 'Please generate a title for this session')
+        base = conversation('Describe this fixture')
+        status, answer = self.request(base)
+        self.assertEqual(status,200)
+        count = len(self.cloud.requests)
+        prompt = [{'type':'text','text':title[:26]}, {'type':'text','text':title[26:]}]
+        status, response = self.request(conversation(prompt,max_tokens=200))
+        self.assertEqual(status,200)
+        self.assertEqual(response['content'][0]['text'],'<title>Check the project</title>')
+        self.assertEqual(sum(response['usage'].values()),0)
+        self.assertEqual(len(self.cloud.requests),count)
+        followup = [*base['messages'],{'role':'assistant','content':answer['content']}, {'role':'user','content':'Continue the fixture.'}]
+        self.assertEqual(self.request(conversation('',messages=followup))[0],200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'],CLOUD_SESSION)
+
+        conversational = 'Please help me choose a title for this session. Here is <description>my text</description>.'
+        self.assertEqual(self.request(conversation(conversational),session=str(uuid.uuid4()))[0],200)
+        self.assertTrue(self.cloud.requests[-1][2]['message'].startswith(conversational))
 
     def test_scoped_punctuation_follow_up_is_a_user_turn(self):
         status, reply = self.request(conversation('Show a fixture.'))

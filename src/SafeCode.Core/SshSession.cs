@@ -50,6 +50,7 @@ public sealed partial class SshSession : IDisposable
         if (!Regex.IsMatch(settings.Username, @"^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")) throw new ArgumentException("用户名格式无效。");
         connection = settings;
         HostTrustRequiredException? trustRequired = null;
+        string? setupStage = null;
         try
         {
             var routes = await SshRoute.RankAsync(settings, cancellationToken);
@@ -102,6 +103,7 @@ public sealed partial class SshSession : IDisposable
             using var setupDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             setupDeadline.CancelAfter(SshSetupTimeout);
             var setupToken = setupDeadline.Token;
+            setupStage = "读取操作系统信息";
             Log?.Invoke("SSH 认证成功，检查操作系统…");
             string osRelease;
             try{osRelease=await ExecuteTextAsync("cat /etc/os-release", setupToken);}
@@ -109,6 +111,7 @@ public sealed partial class SshSession : IDisposable
             Log?.Invoke("操作系统信息已读取。");
             if (!ParseOsRelease(osRelease).TryGetValue("ID", out var id) || id != "ubuntu")
                 throw new UnsupportedOsException("无法安装环境：本软件仅支持 Ubuntu。当前服务器未通过系统检查，未写入任何部署文件。");
+            setupStage = "检查服务器权限";
             string uid = (await ExecuteTextAsync("id -u", setupToken)).Trim();
             if (uid != "0")
             {
@@ -116,19 +119,30 @@ public sealed partial class SshSession : IDisposable
                 catch(InvalidOperationException){throw new InvalidOperationException("此账户没有免密 sudo 安装权限，请使用 root 或配置免密 sudo 后重新连接。");}
                 prefix = "sudo -n ";
             }
+            setupStage = "准备并上传部署模块";
             remoteDirectory = (await ExecuteTextAsync("mktemp -d /tmp/safe-code.XXXXXXXX", setupToken)).Trim();
             Log?.Invoke("准备远端部署模块…");
             using var sftp = MakeSftp(); await sftp.ConnectAsync(setupToken);
             await UploadManagementModulesAsync(sftp, remoteDirectory, setupToken);
             WriteKnownHost();
             Log?.Invoke("部署模块已就绪，检查服务器环境…");
+            setupStage = "读取服务器环境";
             Server = await RequestAsync<ServerInfo>("inspect", null, setupToken);
             Log?.Invoke("检测服务器实际出口 IP…");
             try{observedEgressIp=(await RequestAsync<EgressProbe>("egress_probe",null,setupToken)).Ip;Server.ObservedEgressIp=observedEgressIp;}catch{Log?.Invoke("出口 IP 暂未确认，可在进阶设置中选择。");}
             cancellationToken.ThrowIfCancellationRequested();
             return Server;
         }
-        catch { DisposeMountResource(client); client = null;if(trustRequired!=null)throw trustRequired;throw; }
+        catch (Exception error)
+        {
+            DisposeMountResource(client);
+            client = null;
+            if (trustRequired != null) throw trustRequired;
+            if (setupStage != null && !cancellationToken.IsCancellationRequested &&
+                (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException))
+                throw new SshSetupConnectionException(setupStage,error);
+            throw;
+        }
     }
     public static Dictionary<string,string> ParseOsRelease(string input) => input.Split('\n').Where(x => x.Contains('=')).Select(x => x.Split('=', 2)).ToDictionary(x => x[0].Trim(), x => x[1].Trim().Trim('"'));
 

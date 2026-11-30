@@ -27,7 +27,8 @@ from urllib.parse import urlsplit
 
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
-from desktop_gateway import DESKTOP_STOP_PATH, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE
+from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
+                             IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
@@ -39,7 +40,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 67
+GATEWAY_REVISION = 68
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -247,8 +248,14 @@ class PublicHandler(Handler):
             allowed = self.server.registry.model_policy(self.digest)
             manager = self.manager
             if self.path.partition('?')[2] == 'catalog=web':
+                if self.headers.get('X-SafeCode-Key-Check') == '1':
+                    verify_cloudcli_agent(manager.cloudcli.config)
                 return self.reply(200, manager.cloudcli.catalog(allowed, web_desktop=True))
             return self.reply(200, manager.catalog() if allowed is None else manager.cloudcli.catalog(allowed))
+        except CloudCliKeyRejected as error:
+            return self.device_error(error.status, str(error), 'cloudcli_backend_key_rejected')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, str(error), error.code)
         except GatewayError as error:
             return self.device_error(error.status, str(error))
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
@@ -280,7 +287,8 @@ class PublicHandler(Handler):
                                if isinstance(row, dict) and isinstance(row.get('sessionId'), str)})
             if self.path == DESKTOP_HISTORY:
                 if self.headers.get('X-SafeCode-History-Mirror') == '1':
-                    result = {'developer': True, **cloud.desktop_history_index(mirror=True)}
+                    allow_partial = self.headers.get('X-SafeCode-History-Partial') == '1'
+                    result = {'developer': True, **cloud.desktop_history_index(mirror=True, allow_partial=allow_partial)}
                     if prefetch:
                         result['deferredSessions'] = running_ids()
                 else:
@@ -300,6 +308,8 @@ class PublicHandler(Handler):
             return self.reply(200, result)
         except DeviceError:
             return self.device_error(403, '同步历史需要已配对的本机设备。')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, 'CloudCLI 网页授权不可用，请联系网关管理员检查 CloudCLI 网页登录设置。', error.code)
         except CloudCliError as error:
             return self.device_error(error.status, str(error))
         except (OSError, sqlite3.Error):
@@ -333,6 +343,8 @@ class PublicHandler(Handler):
             return self.reply(200, result)
         except DeviceError:
             return self.device_error(403, '回填后续回复需要已配对的本机设备。')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, 'CloudCLI 网页授权不可用，请联系网关管理员检查 CloudCLI 网页登录设置。', error.code)
         except CloudCliError as error:
             return self.device_error(error.status, str(error))
         except (OSError, sqlite3.Error):

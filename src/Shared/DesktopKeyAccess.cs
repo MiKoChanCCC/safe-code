@@ -224,11 +224,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return result==122 && count>0;
     }
     // Certificate pinning authenticates the gateway directly; proxy CONNECT tunnels only add a failure point.
-    internal static HttpClientHandler RemoteHandler(Ticket t)
+    internal static SocketsHttpHandler RemoteHandler(Ticket t)
     {
         var pin=Convert.FromHexString(t.Pin);
-        return new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false,UseProxy=false,
-            ServerCertificateCustomValidationCallback=(_,cert,_,_)=>MatchesPin(pin,cert)};
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect=false, UseCookies=false, UseProxy=false, ConnectTimeout=TimeSpan.FromSeconds(10),
+            SslOptions={ RemoteCertificateValidationCallback=(_, cert, _, _) => MatchesPin(pin,cert as X509Certificate2) }
+        };
     }
     internal void WakeHistory() => Volatile.Read(ref relay)?.WakeHistory();
 
@@ -1421,21 +1424,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
 
     internal static async Task<HttpRequestException> ModelCatalogErrorAsync(HttpResponseMessage response,CancellationToken ct)
     {
-        string? code=null,message=null;
-        if(response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.Forbidden)
-        {
-            try
-            {
-                using var body=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-                if(body.RootElement.ValueKind==JsonValueKind.Object &&
-                   body.RootElement.TryGetProperty("error",out var error) && error.ValueKind==JsonValueKind.Object)
-                {
-                    if(error.TryGetProperty("code",out var value) && value.ValueKind==JsonValueKind.String)code=value.GetString();
-                    if(error.TryGetProperty("message",out value) && value.ValueKind==JsonValueKind.String)message=value.GetString();
-                }
-            }
-            catch(JsonException) { }
-        }
+        var (code,message)=response.StatusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.Forbidden
+            ? await GatewayErrorDetailsAsync(response,ct) : (null,null);
         string detail=response.StatusCode switch
         {
             HttpStatusCode.Unauthorized=>"Key 无效、已过期或已撤销。",
@@ -1446,6 +1436,10 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             HttpStatusCode.ServiceUnavailable when code=="cloudcli_not_configured" ||
                 message=="请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。"
                 =>"该网关尚未配置 CloudCLI 后端，请通过 Safe Code 的公网网关完成配置。",
+            HttpStatusCode.ServiceUnavailable when code=="cloudcli_backend_key_rejected"
+                =>"CloudCLI 拒绝了网关保存的后端 API Key。请联系网关管理员在故障修复中重新配置 CloudCLI 授权。",
+            HttpStatusCode.ServiceUnavailable when code=="cloudcli_web_auth_unavailable"
+                =>"网关的 CloudCLI 网页授权不可用。请联系网关管理员检查 CloudCLI 网页登录设置。",
             HttpStatusCode.ServiceUnavailable when code=="cloudcli_model_catalog_unavailable" || message=="CloudCLI model discovery unavailable"
                 =>"网关暂时无法读取 CloudCLI 模型目录（HTTP 503）。请检查该 VPS 的 CloudCLI 服务和授权，然后重试。",
             HttpStatusCode.ServiceUnavailable=>"网关或其上游暂不可用（HTTP 503）。请稍后重试，或请管理员检查网关和 CloudCLI 状态。",
@@ -1453,6 +1447,24 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             _=>$"网关验证模型目录失败（HTTP {(int)response.StatusCode}），请检查网关状态。"
         };
         return new HttpRequestException(detail,null,response.StatusCode);
+    }
+
+    internal static async Task<(string? Code,string? Message)> GatewayErrorDetailsAsync(HttpResponseMessage response,CancellationToken ct)
+    {
+        try
+        {
+            await response.Content.LoadIntoBufferAsync(16*1024,ct);
+            using var body=JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+            if(body.RootElement.ValueKind==JsonValueKind.Object &&
+               body.RootElement.TryGetProperty("error",out var error) && error.ValueKind==JsonValueKind.Object)
+            {
+                string? Value(string key) => error.TryGetProperty(key,out var field) && field.ValueKind==JsonValueKind.String
+                    ? field.GetString() : null;
+                return (Value("code"),Value("message"));
+            }
+        }
+        catch(Exception error) when(!ct.IsCancellationRequested && error is (JsonException or HttpRequestException or HttpIOException)) { }
+        return (null,null);
     }
 
     private static readonly Regex ModelId=new(@"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(?:\[1m\])?\z");
@@ -1495,15 +1507,36 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         _=>error
     };
 
-    private static async Task<HttpResponseMessage> VerifyRemoteAsync(HttpClient client, CancellationToken ct)
+    internal static async Task<HttpResponseMessage> VerifyRemoteAsync(HttpClient client, CancellationToken ct)
     {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(18));
+        string endpoint=client.BaseAddress?.Authority??"指定地址";
         try
         {
-            return await client.GetAsync("/v1/cloudcli/models?catalog=web", ct);
+            using var request=new HttpRequestMessage(HttpMethod.Get,"/v1/cloudcli/models?catalog=web");
+            request.Headers.Add("X-SafeCode-Key-Check","1");
+            return await client.SendAsync(request,deadline.Token);
         }
-        catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError)
+        catch (HttpRequestException error) when (error.HttpRequestError is HttpRequestError.SecureConnectionError or
+            HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse)
         {
-            throw new InvalidOperationException("无法与网关建立 TLS 连接。请核对公网 HTTPS 地址、转发端口和证书，必要时重新签发 Key。", error);
+            string message=error.HttpRequestError switch
+            {
+                HttpRequestError.SecureConnectionError=>"无法与网关建立 TLS 连接。请核对公网 HTTPS 地址、转发端口和证书，必要时重新签发 Key。",
+                HttpRequestError.NameResolutionError=>$"无法解析网关地址 {endpoint}。请核对 Key 的签发域名和当前网络的 DNS。",
+                HttpRequestError.ConnectionError when error.GetBaseException() is SocketException {SocketErrorCode:SocketError.ConnectionRefused}
+                    =>$"网关的 TCP 端口 {endpoint} 拒绝连接。请检查网关是否已启动并监听该端口，以及防火墙和转发配置。",
+                HttpRequestError.ConnectionError when error.GetBaseException() is SocketException {SocketErrorCode:SocketError.TimedOut}
+                    =>$"连接网关的 TCP 端口 {endpoint} 超时。请检查公网入站端口和转发配置。",
+                HttpRequestError.ConnectionError=>$"无法连接网关的 TCP 端口 {endpoint}。请检查该地址的公网连通性、入站端口和转发配置。",
+                _=>$"网关 {endpoint} 未返回完整的 HTTPS 响应。请检查反向代理和网关进程后重试。"
+            };
+            throw new HttpRequestException(error.HttpRequestError,message,error,error.StatusCode);
+        }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"等待网关 {endpoint} 响应超时。请检查公网端口和 HTTPS 转发后重试。",error);
         }
     }
     internal async Task<object> DisableAsync(CancellationToken ct)

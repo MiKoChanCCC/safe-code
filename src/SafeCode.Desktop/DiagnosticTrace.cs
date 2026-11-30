@@ -146,6 +146,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
         };
     }
     internal static string ErrorKind(Exception? error)=>error?.GetType()==typeof(InvalidOperationException)&&error.InnerException!=null?ErrorKind(error.InnerException):error switch{
+        SshSetupConnectionException setup=>setup.InnerException is OperationCanceledException?"ssh_timeout":ErrorKind(setup.InnerException),
         null=>"none",RemoteOperationException remote=>remote.Code,JsonException=>"json_invalid",SshAuthenticationException=>"ssh_auth_failed",SshOperationTimeoutException=>"ssh_timeout",SshConnectionException=>"ssh_connection_failed",SocketException=>"network_error",OperationCanceledException=>"cancelled",DirectoryNotFoundException=>"directory_not_found",
         FileNotFoundException=>"file_not_found",UnauthorizedAccessException=>"access_denied",TimeoutException=>"timeout",
         System.Security.Cryptography.CryptographicException=>"crypto_error",System.Net.Http.HttpRequestException http=>HttpErrorKind(http),
