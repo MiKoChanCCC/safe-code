@@ -3756,25 +3756,41 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertTrue(actions[-1]['content'].startswith('Replace the first question\n\nThe user\'s computer is'))
         self.assertIn('/Users/example/Work', actions[-1]['content'])
 
-    def test_public_gateway_dispatch_is_unrestricted_and_preserves_plan(self):
+    def test_public_gateway_defaults_unbound_sessions_to_auto_and_preserves_plan(self):
         self.enable_cloudcli_web_fixture()
-        config = {**self.manager.config,
-                  'cloudcli': {**self.manager.cloudcli.config, 'desktopToolApprovals': True}}
-        folder = self.home/'unrestricted-public-manager'
+        folder = self.home/'public-auto-manager'
         folder.mkdir()
-        manager = public_gateway.PublicManager(folder, config)
+        manager = public_gateway.PublicManager(folder, self.manager.config)
         sent = []
         events = [{'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Fixture reply.'},
                   {'kind': 'complete', 'sessionId': CLOUD_SESSION, 'exitCode': 0}]
-        cases = (('Prepare a normal task.', 'bypassPermissions'),
-                 ('<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet'
-                  '</system-reminder>Prepare a plan.', 'plan'))
-        tools = [{'name': 'AskUserQuestion', 'input_schema': {'type': 'object'}}]
+        plain = conversation('Prepare a normal task.')
+        auto = {**plain, 'safeguards': [
+            {'type': 'dangerous_tool_use', 'classifier_context': {'v': 1, 'permission_mode': 'auto'}},
+        ]}
+        plan = conversation('<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet'
+                            '</system-reminder>Prepare a plan.')
+        cases = ((plain, uuid.uuid4().hex, 'auto'), (auto, None, 'auto'), (plan, uuid.uuid4().hex, 'plan'))
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *args, **kwargs: ChatSocketFixture(sent.append, events), OSError)):
-            for prompt, expected in cases:
-                manager.run(conversation(prompt, tools=tools), session_header=uuid.uuid4().hex)
+            for payload, session, expected in cases:
+                manager.run(payload, session_header=session)
                 self.assertEqual(sent[-1]['options']['permissionMode'], expected)
+        self.assertFalse(self.cloud.requests)
+
+    def test_public_auto_requires_web_authorization_and_never_uses_agent_api(self):
+        folder = self.home/'public-auto-without-web-account'
+        folder.mkdir()
+        manager = public_gateway.PublicManager(folder, self.manager.config)
+        payload = conversation('Perform a fixture task.')
+        auto = {**payload, 'safeguards': [
+            {'type': 'dangerous_tool_use', 'classifier_context': {'v': 1, 'permission_mode': 'auto'}},
+        ]}
+        for request, session in ((payload, uuid.uuid4().hex), (auto, None)):
+            with self.assertRaisesRegex(gateway.CloudCliError, 'Auto 权限检查') as failure:
+                manager.run(request, session_header=session)
+            self.assertEqual(failure.exception.status, 503)
+        self.assertFalse(self.cloud.requests)
 
     def test_desktop_one_time_permission_confirms_the_original_remote_operation(self):
         self.config['desktopToolApprovals'] = True

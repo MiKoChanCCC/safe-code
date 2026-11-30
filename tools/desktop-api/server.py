@@ -39,7 +39,7 @@ from prompt_review import PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 64
+GATEWAY_REVISION = 65
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -54,7 +54,7 @@ TICKET_AUTH_KEY = bytes.fromhex('bf8145e375d11db0fdd2fb0d9734fdda504c5a480fc2eae
 class PublicManager(Manager):
     # Recovery uses only history supplied to this authenticated, per-key gateway.
     restore_desktop_history = True
-    unrestricted_tools = True
+    default_cloudcli_auto = True
 
     def __init__(self, folder, config, *, require_cloudcli=True, review_prompt=None):
         super().__init__(folder, config, require_cloudcli=require_cloudcli, review_prompt=review_prompt)

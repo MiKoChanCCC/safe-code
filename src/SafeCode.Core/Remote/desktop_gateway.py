@@ -701,6 +701,23 @@ def conversation_scope(data, header=None):
     return body_id or header_id or ''
 
 
+def desktop_permission_mode(data):
+    """Read the requested mode without forwarding the client's permission rules."""
+    safeguards = data.get('safeguards')
+    if not isinstance(safeguards, list):
+        return None
+    contexts = [item.get('classifier_context') for item in safeguards
+                if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use']
+    if len(contexts) != 1 or not isinstance(contexts[0], dict):
+        return None
+    context = contexts[0]
+    version = context.get('v')
+    mode = context.get('permission_mode')
+    if type(version) is int and version == 1 and mode in ('auto', 'plan'):
+        return mode
+    return None
+
+
 def desktop_model_probe(data, messages, content):
     maximum = data.get('max_tokens')
     if (type(maximum) is not int or maximum != 1 or len(messages) != 1 or data.get('tools')
@@ -3626,7 +3643,7 @@ class CloudCliBackend:
                        suppress_origin=True, http_no_proxy=['127.0.0.1'])
 
     def call_chat(self, payload, progress, attachments, plan_mode, edit=None, *, title_text, review=False,
-                  unrestricted=False, existing_project=False, desktop_project=False):
+                  auto_mode=False, existing_project=False, desktop_project=False):
         connect, websocket_error = cloudcli_websocket()
         session = payload.get('sessionId')
         try:
@@ -3655,12 +3672,15 @@ class CloudCliBackend:
                     session = created.get('data', {}).get('sessionId')
                     if not isinstance(session, str) or not CLOUDCLI_SESSION_ID.fullmatch(session):
                         raise CloudCliError('CloudCLI did not return an attachment session identifier')
-                permission = ('default' if existing_project or not unrestricted and (progress.native_tools or progress.tool_approvals)
-                              else 'bypassPermissions')
-                if existing_project:
+                permission = 'bypassPermissions'
+                if plan_mode:
+                    permission = 'plan'
+                elif auto_mode or existing_project:
                     permission = 'auto'
+                elif progress.native_tools or progress.tool_approvals:
+                    permission = 'default'
                 options = {'model': payload['model'], 'attachments': descriptors, 'unattended': True,
-                           'permissionMode': 'plan' if plan_mode else permission}
+                           'permissionMode': permission}
                 if review:
                     options.update(permissionMode='dontAsk',
                                    toolsSettings={'allowedTools': [], 'disallowedTools': ['*'], 'skipPermissions': False})
@@ -4717,7 +4737,8 @@ class CloudCliBackend:
                 attachments.append(cloudcli_attachment(part, len(attachments)+1))
             else:
                 raise CloudCliError('CloudCLI cannot use this Desktop content block', 400)
-        plan_mode = any(PLAN_MODE_REMINDER.search(text) for text in texts)
+        desktop_mode = desktop_permission_mode(data)
+        plan_mode = desktop_mode == 'plan' or any(PLAN_MODE_REMINDER.search(text) for text in texts)
         developer, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False, False)
         visible_task = '\n'.join(SYSTEM_REMINDER.sub('', text) for text in texts).strip()
         task = '\n'.join(texts) if raw else visible_task
@@ -4738,9 +4759,10 @@ class CloudCliBackend:
             # CloudCLI hides rows starting with the native attribution reminder.
             dispatch_task = DESKTOP_MESSAGE_PREAMBLE.sub('', dispatch_task, count=1)
         chat_mode = bool(attachments) or plan_mode
-        unrestricted = manager.unrestricted_tools and not plan_mode and bool(self.config.get('desktopQuestions'))
-        approval_transport = self.config.get('desktopToolApprovals', False)
-        tool_approvals = approval_transport and not unrestricted
+        web_account = self.config.get('desktopQuestions')
+        auto_mode = not plan_mode and (desktop_mode == 'auto' or
+                                      manager.default_cloudcli_auto and bool(scope))
+        tool_approvals = self.config.get('desktopToolApprovals', False)
         if chat_mode and not self.config.get('desktopQuestions'):
             raise CloudCliError('此网关需要连接 CloudCLI 网页账户才能使用截图、附件或计划模式。请联系网关管理员，或改发普通文本。', 400)
         if not dispatch_task and not attachments:
@@ -4983,16 +5005,18 @@ class CloudCliBackend:
                     else:
                         project, workspace = bound, ''
                         existing_project = True
-                # The Agent API runs unattended in bypassPermissions and can skip
-                # the permission event that carries a pending AskUserQuestion.
+                # Native Auto and interactive approvals require the chat WebSocket.
+                # The Agent API cannot enforce the requested permission mode.
                 workspace_path = (PureWindowsPath if self.device and self.device['platform'] == 'windows'
                                   else PurePosixPath)(workspace) if workspace else None
                 automatic = self.desktop_project_identity(workspace_path)
                 desktop_project = bool(automatic and (portable or Path(project).parent.name == automatic))
-                chat_mode = (chat_mode or bool(native_tools) or edit is not None or approval_transport
-                             or existing_project or desktop_project
+                chat_mode = (chat_mode or bool(native_tools) or edit is not None or tool_approvals
+                             or auto_mode or existing_project or desktop_project
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
                 if chat_mode:
+                    if auto_mode and not web_account:
+                        raise CloudCliError('此网关需要连接 CloudCLI 网页账户才能执行 Auto 权限检查。请联系网关管理员。', 503)
                     cloudcli_websocket()
                     self.question_token()
                 payload['projectPath'] = project
@@ -5053,7 +5077,7 @@ class CloudCliBackend:
             with manager.lock:
                 manager.started += 1
             progress = CloudCliProgress(stream, self.config.get('webOrigin'), native_tools, model,
-                                        approval_transport if existing_project else tool_approvals,
+                                        tool_approvals,
                                         None if existing_project else self.device)
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
@@ -5070,12 +5094,11 @@ class CloudCliBackend:
                 progress.resume_turn = active_turn
                 active_turn.progress = progress
             def dispatch():
-                if existing_project:
+                if chat_mode:
                     return self.call_chat(payload, progress, attachments, plan_mode, edit, title_text=label or task,
-                                          existing_project=True)
-                return (self.call_chat(payload, progress, attachments, plan_mode, edit, title_text=label or task,
-                                       unrestricted=unrestricted, desktop_project=desktop_project)
-                        if chat_mode or attachments else self.call(payload, progress))
+                                          auto_mode=auto_mode or manager.default_cloudcli_auto, existing_project=existing_project,
+                                          desktop_project=desktop_project)
+                return self.call(payload, progress)
             def native_events():
                 nonlocal edit
                 if restore_from is not None:
@@ -5436,7 +5459,7 @@ class Conversation:
 class Manager:
     account_footer = None
     restore_desktop_history = False
-    unrestricted_tools = False
+    default_cloudcli_auto = False
 
     def __init__(self, directory, config, *, require_cloudcli=False, review_prompt=None):
         self.directory, self.config = Path(directory), config
