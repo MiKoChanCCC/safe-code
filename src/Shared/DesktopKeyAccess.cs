@@ -676,13 +676,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
 
     private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null);
     private string KeyListPath=>Path.Combine(dataDirectory,"desktop-key-list.state");
-    private List<KeyEntry> ReadEntries()
+    private List<KeyEntry> ReadEntries(bool includeCurrent=true)
     {
         var entries=File.Exists(KeyListPath)
             ? JsonSerializer.Deserialize<List<KeyEntry>>(unprotect(File.ReadAllBytes(KeyListPath)),Json)
                 ?? throw new IOException("无法读取已保存的 Key。")
             : new List<KeyEntry>();
-        if(Configured)
+        if(includeCurrent&&Configured)
         {
             var current=Load();
             if(entries.All(item=>item.Remote!=current.Remote))
@@ -1176,7 +1176,24 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         WriteProfileFile(path,JsonSerializer.SerializeToUtf8Bytes(profile));
     }
 
-    internal async Task<object> RestoreAsync(CancellationToken ct,bool interactive=false)
+    internal async Task<DeviceSetup?> ReadAuthorizedDeviceAsync(CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            if(relay!=null||!Configured)return null;
+            var saved=Load();
+            if(saved.UnbindPending||saved.Device==null||
+               !ReadEntries(includeCurrent:false).Any(entry=>entry.Remote==saved.Remote&&entry.Authorized))
+                return null;
+            // Reuse only the profile that is still selected on this computer.
+            if(ProfileText(ReadProfileMeta(Library(saved)),"appliedId")!=saved.Profile)return null;
+            return new DeviceSetup(saved.Remote,false,true,saved.Device);
+        }
+        finally{gate.Release();}
+    }
+
+    internal async Task<object> RestoreAsync(CancellationToken ct,bool interactive=false,string? deviceProblem=null)
     {
         await gate.WaitAsync(ct);
         try
@@ -1191,7 +1208,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     if(saved.UnbindPending)return Status();
                     return Status(saved.Device==null
                         ?"旧接入未绑定本机设备。为防止把 VPS 目录误认为你的电脑，请重新启用并完成本机授权。"
-                        :"请重新启用本机远程控制，验证设备连接后恢复接入。");
+                        :deviceProblem??"请重新启用本机远程控制，验证设备连接后恢复接入。");
                 }
                 catch(Exception error)
                 {

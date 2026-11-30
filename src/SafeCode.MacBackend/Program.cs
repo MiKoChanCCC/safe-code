@@ -115,6 +115,41 @@ internal sealed class MacBackend : IDisposable
         }
         var control=hostControl??=new MacHostControl(directory);
         if(setup.HostSession is { } target)return await AuthorizeKeyHostControlAsync(setup,target,control,ct);
+        var result=await ConnectKeyDeviceAsync(setup,control,ct);
+        pendingKeyDevice=null;
+        return result;
+    }
+
+    private async Task<object> RestoreKeyAccessAsync(bool interactive,CancellationToken ct)
+    {
+        var access=KeyAccess();
+        if(access.Running||!access.Configured||!await mutation.WaitAsync(0,ct))
+            return await access.RestoreAsync(ct,interactive);
+        Interlocked.Increment(ref activeMutations);
+        try
+        {
+            if(pendingKeyDevice==null&&hostControl is {Enabled:false} control&&
+               await access.ReadAuthorizedDeviceAsync(ct) is {Existing:{} device} saved&&
+               MacDeviceTunnel.IsDeviceBinding(device))
+            {
+                using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(40));
+                return await ConnectKeyDeviceAsync(saved,control,timeout.Token);
+            }
+            return await access.RestoreAsync(ct,interactive);
+        }
+        catch(Exception error) when(!ct.IsCancellationRequested && error is
+            (HttpRequestException or IOException or InvalidOperationException or OperationCanceledException or
+             CryptographicException or JsonException or UnauthorizedAccessException))
+        {
+            const string problem="已保存设备的 SSH 回连未恢复，请检查网络、设备授权和 macOS 远程登录后重试。";
+            return await access.RestoreAsync(ct,interactive,problem);
+        }
+        finally{step="";Interlocked.Decrement(ref activeMutations);mutation.Release();}
+    }
+
+    private async Task<object> ConnectKeyDeviceAsync(DesktopKeyAccess.DeviceSetup setup,MacHostControl control,CancellationToken ct)
+    {
         if(control.Enabled)throw new InvalidOperationException("本机已有控制通道，请先停用后再部署 Key 接入。");
         await StopKeyDeviceAsync();
         step="host_enable";
@@ -124,6 +159,9 @@ internal sealed class MacBackend : IDisposable
         try
         {
             device??=await MacDeviceTunnel.PrepareAsync(setup.Remote,ct);
+            // A rejected or expired binding must not reauthorize the local SSH key.
+            await DesktopKeyAccess.DeviceControlAsync(setup.Remote,
+                new{action="renew",device.DeviceId,device.DeviceProof},ct);
             var ssh=await control.EnableDeviceAsync(device.PublicKey,ct);
             startedLocal=true;
             tunnel=await MacDeviceTunnel.ConnectAsync(setup.Remote,device,ssh.Port,directory,ct);
@@ -132,7 +170,7 @@ internal sealed class MacBackend : IDisposable
             var path=new DesktopKeyAccess.DevicePath(()=>activeTunnel.ConnectionProblem(control.Enabled),
                 (force,token)=>activeTunnel.CheckReturnAsync(force,control.Enabled,token));
             var result=await KeyAccess().EnableAsync("",ct,setup.Replace,setup.UseSaved,setup,device,devicePath:path);
-            keyDeviceTunnel=tunnel;tunnel=null;pendingKeyDevice=null;
+            keyDeviceTunnel=tunnel;tunnel=null;
             return result;
         }
         catch
@@ -238,7 +276,7 @@ internal sealed class MacBackend : IDisposable
             case "desktopKey.status" when !LocalSecrets.IsUnlocked:
                 return new{configured=File.Exists(Path.Combine(directory,"desktop-key.state")),running=false};
             case "desktopKey.status":
-                return await KeyAccess().RestoreAsync(ct,interactive:Flag("interactive"));
+                return await RestoreKeyAccessAsync(Flag("interactive"),ct);
             case "desktopKey.list": return await KeyAccess().ListKeysAsync(ct);
             case "desktopKey.save":
                 await KeyAccess().SaveKeyAsync(Read("key"),Read("name"),ct);

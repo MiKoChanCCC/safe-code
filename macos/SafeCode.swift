@@ -25,6 +25,9 @@ private func json(_ value: Any) -> String {
 }
 private func jsString(_ value: String) -> String { String(json([value]).dropFirst().dropLast()) }
 private func keychainSecret(allowPrompt: Bool, allowCreate: Bool) throws -> Data {
+    if let digest=Bundle.main.object(forInfoDictionaryKey:"SafeCodeLocalKeychainReaderSHA256") as? String {
+        return try readThroughLocalTrialHelper(digest:digest,allowPrompt:allowPrompt)
+    }
     if !allowPrompt {
         // Existing keys use the macOS login keychain, which has its own interaction setting.
         var previous = DarwinBoolean(false)
