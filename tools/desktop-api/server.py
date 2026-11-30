@@ -39,7 +39,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 66
+GATEWAY_REVISION = 67
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -747,6 +747,7 @@ class PublicServer(ThreadingHTTPServer):
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                 m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
                                            'pairedDevice':device}, review_prompt=self.review_prompt)
+                m.answer_translator = self.review_prompt.answer_translator
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
                     m.cloudcli.parallel = True

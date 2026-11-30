@@ -1484,7 +1484,7 @@ SSH_TRANSPORT_ERROR = re.compile(
 class CloudCliProgress:
     """Send assistant text and native thinking, with brief summaries for remote activity."""
 
-    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None):
+    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None, *, translate_answer=None):
         self.stream = stream
         self.web_origin = web_origin
         self.native_tools = native_tools
@@ -1512,6 +1512,8 @@ class CloudCliProgress:
         self.reply_bytes = 0
         self.pending = ''
         self.sent = 0
+        self.translate_answer = translate_answer
+        self.answer_parts = []
         self.has_assistant_text = False
         self.notice_chars = {False: 0, True: 0}
         self.thinking_chars = 0
@@ -1540,6 +1542,24 @@ class CloudCliProgress:
         return self.resume_turn is not None and self.resume_turn.reader is not None
 
     def write(self, text, kind='text'):
+        self.flush_answer()
+        self.write_part(text, kind)
+
+    def write_answer(self, text):
+        if self.translate_answer is None:
+            self.write_part(text)
+        elif text and not self.output_closed:
+            self.answer_parts.append(text)
+
+    def flush_answer(self):
+        if not self.answer_parts:
+            return
+        text = ''.join(self.answer_parts)
+        self.answer_parts.clear()
+        if not self.output_closed:
+            self.write_part(self.translate_answer(text))
+
+    def write_part(self, text, kind='text'):
         if not text or self.output_closed:
             return
         self.reply_bytes += len(text.encode('utf-8'))
@@ -1822,15 +1842,16 @@ class CloudCliProgress:
                 '本地命令输出' if event.get('isLocalCommandStdout') else '上下文压缩')
             self.notice(title, value)
         elif self.pending.startswith(value):
-            self.write(value[self.sent:])
+            self.write_answer(value[self.sent:])
             self.pending = self.pending[len(value):]
             self.sent = max(0, self.sent-len(value))
             self.has_assistant_text |= bool(value.strip())
         else:
-            self.write(value[self.sent:] if value.startswith(self.pending) else value)
+            self.write_answer(value[self.sent:] if value.startswith(self.pending) else value)
             self.pending = ''
             self.sent = 0
             self.has_assistant_text |= bool(value.strip())
+        self.flush_answer()
 
     def feed(self, event):
         kind = event.get('kind')
@@ -1849,7 +1870,7 @@ class CloudCliProgress:
             prefixes = ('API Error:', 'Not logged in')
             if not self.sent and any(p.startswith(self.pending) or self.pending.startswith(p) for p in prefixes):
                 return
-            self.write(self.pending[self.sent:])
+            self.write_answer(self.pending[self.sent:])
             self.sent = len(self.pending)
         elif kind == 'text':
             if event.get('role') == 'assistant':
@@ -1923,6 +1944,7 @@ class CloudCliProgress:
         return self.take_content()
 
     def take_content(self):
+        self.flush_answer()
         content, self.parts = self.parts, []
         self.reply_bytes = 0
         return content
@@ -5078,7 +5100,8 @@ class CloudCliBackend:
                 manager.started += 1
             progress = CloudCliProgress(stream, self.config.get('webOrigin'), native_tools, model,
                                         tool_approvals,
-                                        None if existing_project else self.device)
+                                        None if existing_project else self.device,
+                                        translate_answer=manager.answer_translator() if manager.answer_translator else None)
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
             progress.client_detached = active_turn.client_detached
@@ -5464,6 +5487,7 @@ class Manager:
     def __init__(self, directory, config, *, require_cloudcli=False, review_prompt=None):
         self.directory, self.config = Path(directory), config
         self.review_prompt = review_prompt
+        self.answer_translator = None
         settings = config['cloudcli'] if 'cloudcli' in config else load_cloudcli_config()
         if settings is not None:
             settings = cloudcli_config(settings)

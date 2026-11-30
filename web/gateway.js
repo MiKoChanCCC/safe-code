@@ -132,8 +132,8 @@ function renderOverview() {
   reviewButton.disabled = !review;
   reviewButton.title = review ? '' : '更新 VPS 网关后可配置前置审查';
   reviewState.hidden = !review;
-  reviewState.textContent = review?.enabled ? '已开启' : '关闭';
-  reviewState.dataset.enabled = String(review?.enabled === true);
+  reviewState.textContent = review?.enabled ? '已开启' : review?.answer_translation ? '回答翻译已开启' : '关闭';
+  reviewState.dataset.enabled = String(review?.enabled === true || review?.answer_translation === true);
   const keyQueue = snapshot.key_queue;
   byId('gateway-key-queue').disabled = !keyQueue;
   byId('gateway-key-queue').title = keyQueue ? '' : '更新 VPS 网关后可配置 API 排队';
@@ -819,27 +819,34 @@ const reviewDialog = byId('prompt-review-dialog');
 const reviewKey = byId('prompt-review-key');
 const reviewEnabled = byId('prompt-review-enabled');
 const reviewLanguage = byId('prompt-review-language');
+const reviewAnswer = byId('prompt-review-answer');
 function renderReviewFields() {
   const savedKey = snapshot.prompt_review.has_deepseek_key;
   reviewKey.disabled = operationPending;
-  reviewKey.required = reviewEnabled.checked && !savedKey;
+  reviewKey.required = (reviewEnabled.checked || reviewAnswer.checked) && !savedKey;
   reviewKey.placeholder = savedKey ? '已保存 · 粘贴可替换' : '粘贴 DeepSeek API Key';
   const languageSupported = typeof snapshot.prompt_review.language_replacement === 'boolean';
   reviewLanguage.disabled = !languageSupported || !reviewEnabled.checked;
   if (reviewLanguage.disabled) reviewLanguage.checked = false;
   byId('prompt-review-language-note').textContent = !languageSupported ? '更新 VPS 网关后可使用。'
     : reviewEnabled.checked ? '由上方模型把通过审查的提示词翻译成英文。' : '开启安全审查后可用。';
+  const answerSupported = typeof snapshot.prompt_review.answer_translation === 'boolean';
+  reviewAnswer.disabled = operationPending || !answerSupported;
+  byId('prompt-review-answer-note').textContent = answerSupported
+    ? '开启后，回复中的英文正文会发送给上方模型翻译成中文。' : '更新 VPS 网关后可使用。';
 }
 byId('gateway-prompt-review').onclick = () => {
   const settings = snapshot.prompt_review;
   reviewKey.value = '';
   reviewEnabled.checked = settings.enabled;
   reviewLanguage.checked = settings.language_replacement === true;
+  reviewAnswer.checked = settings.answer_translation === true;
   notice('prompt-review-status', '');
   renderReviewFields();
   reviewDialog.showModal();
 };
 reviewEnabled.onchange = renderReviewFields;
+reviewAnswer.onchange = renderReviewFields;
 reviewDialog.addEventListener('close', () => { reviewKey.value = ''; });
 byId('prompt-review-form').onsubmit = async event => {
   event.preventDefault();
@@ -847,9 +854,10 @@ byId('prompt-review-form').onsubmit = async event => {
   const button = byId('save-prompt-review');
   const options = {enabled: reviewEnabled.checked, provider: 'deepseek', model: snapshot.prompt_review.model};
   if (typeof snapshot.prompt_review.language_replacement === 'boolean') options.language_replacement = reviewLanguage.checked;
+  if (typeof snapshot.prompt_review.answer_translation === 'boolean') options.answer_translation = reviewAnswer.checked;
   if (options.provider === 'deepseek' && reviewKey.value.trim()) options.deepseek_key = reviewKey.value.trim();
   operationPending = true;
-  button.disabled = reviewKey.disabled = reviewEnabled.disabled = reviewLanguage.disabled = true;
+  button.disabled = reviewKey.disabled = reviewEnabled.disabled = reviewLanguage.disabled = reviewAnswer.disabled = true;
   notice('prompt-review-status', '正在保存…');
   try {
     await refreshTask;

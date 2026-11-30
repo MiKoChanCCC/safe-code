@@ -226,6 +226,23 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_answer_translation_collects_native_text_without_changing_permission_notices(self):
+        from unittest.mock import Mock
+
+        translator = Mock(return_value='已准备继续。')
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        progress.feed({'kind': 'stream_delta', 'content': 'Ready '})
+        progress.feed({'kind': 'stream_delta', 'content': 'to continue.'})
+        stream.text.assert_not_called()
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Ready to continue.'})
+        progress.show_tool_approval(Mock(tool_name='Bash', original={'command': 'printf hello'}))
+        content, = progress.finish()
+        translator.assert_called_once_with('Ready to continue.')
+        self.assertEqual(content['text'].count('已准备继续。'), 1)
+        self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
+        self.assertIn('printf hello', content['text'])
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()
@@ -2433,15 +2450,19 @@ class CloudCLIGatewayTests(unittest.TestCase):
         settings = {'action': 'set_prompt_review', 'enabled': True, 'provider': 'deepseek', 'model': 'sonnet'}
         with self.assertRaisesRegex(ValueError, '请先填写'):
             public.manage(settings)
+        with self.assertRaisesRegex(ValueError, '回答翻译'):
+            public.manage({**settings, 'enabled': False, 'answer_translation': True})
         secret = 'separate-review-fixture-key'
         updated = public.manage({**settings, 'deepseek_key': secret})
         self.assertEqual(updated, {'enabled': True, 'provider': 'deepseek', 'model': 'deepseek-v4-flash',
-                                   'has_deepseek_key': True, 'builtin_available': False, 'language_replacement': False})
+                                   'has_deepseek_key': True, 'builtin_available': False, 'language_replacement': False,
+                                   'answer_translation': False})
         self.assertNotIn(secret, json.dumps(public.manage({'action': 'list'})))
         config_path = state/'prompt-review.json'
         self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
         legacy = json.loads(config_path.read_text())
         legacy.pop('language_replacement')
+        legacy.pop('answer_translation')
         public_gateway.atomic_write(config_path, json.dumps(legacy))
         self.assertEqual(public_gateway.PromptReviewer(state, None).status(), updated)
         with patch('prompt_review.HTTPSConnection') as connect:
@@ -2532,6 +2553,49 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertTrue(saved['has_deepseek_key'])
             self.assertFalse(saved['language_replacement'])
             self.assertEqual(request(conversation(normal))[0], 200)
+            connect.assert_not_called()
+
+            self.assertTrue(public.manage({**settings, 'enabled': False, 'answer_translation': True})['answer_translation'])
+            self.assertTrue(public_gateway.PromptReviewer(state, None).status()['answer_translation'])
+            source = 'Run `git status` to continue.\n\n```sh\necho hello\n```\n已经是中文。'
+            self.cloud.reply = (200, cloud_turn(source))
+            translated = '运行 [[SC_LITERAL_0]] 后继续。[[SC_LITERAL_1]][[SC_LITERAL_2]][[SC_LITERAL_3]][[SC_LITERAL_4]][[SC_LITERAL_5]]'
+            expected = '运行 `git status` 后继续。\n\n```sh\necho hello\n```\n已经是中文。'
+
+            def translation_response(text):
+                return json.dumps({'choices': [{'message': {'content': json.dumps({'chinese': text})}}]}).encode()
+
+            upstream.read.return_value = translation_response(translated)
+            status, answer = request(conversation('请用普通模式回答。'))
+            self.assertEqual(status, 200)
+            self.assertIn(expected, ''.join(part.get('text', '') for part in answer['content']))
+            sent = json.loads(review.call_args.args[2])
+            self.assertEqual(sent['model'], review_module.DEEPSEEK_MODEL)
+            self.assertEqual(review.call_args.args[3]['Authorization'], 'Bearer '+secret)
+            self.assertNotIn('git status', sent['messages'][1]['content'])
+            self.assertNotIn('echo hello', sent['messages'][1]['content'])
+            self.assertNotIn('请用普通模式回答', sent['messages'][1]['content'])
+            status, events = stream_request(conversation('请用流式模式回答。', stream=True))
+            self.assertEqual(status, 200)
+            text = ''.join(json.loads(line[6:]).get('delta', {}).get('text', '')
+                           for line in events.splitlines() if line.startswith('data: '))
+            self.assertIn(expected, text)
+            self.assertEqual(text.count(expected), 1)
+            self.assertIn('event: message_stop', events)
+
+            upstream.read.return_value = translation_response('缺少保留内容，应显示原文。')
+            status, answer = request(conversation('请测试无效翻译。'))
+            self.assertEqual(status, 200)
+            self.assertIn(source, ''.join(part.get('text', '') for part in answer['content']))
+            connect.side_effect = TimeoutError
+            status, answer = request(conversation('请测试翻译超时。'))
+            self.assertEqual(status, 200)
+            self.assertIn(source, ''.join(part.get('text', '') for part in answer['content']))
+            connect.reset_mock()
+            self.cloud.reply = (200, cloud_turn('中文内容。'))
+            status, answer = request(conversation('请用中文回复。'))
+            self.assertEqual(status, 200)
+            self.assertIn('中文内容。', ''.join(part.get('text', '') for part in answer['content']))
             connect.assert_not_called()
         self.assertNoNativeFallback()
 

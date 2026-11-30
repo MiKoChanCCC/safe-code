@@ -178,7 +178,7 @@
         <p>审查模型 · DeepSeek Flash</p>
         <label>DeepSeek API Key
           <input id="prompt-review-key" type="password" maxlength="512" autocomplete="new-password" placeholder="粘贴 DeepSeek API Key" spellcheck="false">
-          <small id="prompt-review-key-note">开启后，本轮提示词文字会发送给 DeepSeek。</small>
+          <small id="prompt-review-key-note">开启安全审查时，本轮提示词文字会发送给 DeepSeek。</small>
         </label>
         <label class="prompt-review-switch">
           <span>安全审查</span><input id="prompt-review-enabled" type="checkbox" role="switch">
@@ -186,6 +186,10 @@
         <label class="prompt-review-switch">
           <span><span id="prompt-review-language-label">语言替换</span><small id="prompt-review-language-note">由上方模型把通过审查的提示词翻译成英文。</small></span>
           <input id="prompt-review-language" type="checkbox" role="switch" aria-labelledby="prompt-review-language-label" aria-describedby="prompt-review-language-note" disabled>
+        </label>
+        <label class="prompt-review-switch">
+          <span><span id="prompt-review-answer-label">回答翻译</span><small id="prompt-review-answer-note">开启后，回复中的英文正文会发送给上方模型翻译成中文。</small></span>
+          <input id="prompt-review-answer" type="checkbox" role="switch" aria-labelledby="prompt-review-answer-label" aria-describedby="prompt-review-answer-note" disabled>
         </label>
         <p id="prompt-review-status" class="notice" role="status" hidden></p>
       </div>

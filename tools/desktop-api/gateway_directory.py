@@ -31,7 +31,7 @@ REMOTE_FIELDS = {
     'update': {'id', 'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at'},
     'revoke': {'id'}, 'delete': {'id'}, 'set_concurrency': {'concurrency'},
     'set_key_queue': {'enabled'},
-    'set_prompt_review': {'enabled', 'provider', 'model', 'deepseek_key', 'language_replacement'},
+    'set_prompt_review': {'enabled', 'provider', 'model', 'deepseek_key', 'language_replacement', 'answer_translation'},
 }
 
 

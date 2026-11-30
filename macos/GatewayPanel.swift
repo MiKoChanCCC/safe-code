@@ -809,18 +809,25 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         enabled.action = #selector(updateReviewLanguage(_:))
         updateReviewLanguage(enabled)
         let languageSupported = settings["language_replacement"] is Bool
+        let answer = NSSwitch()
+        answer.state = settings["answer_translation"] as? Bool == true ? .on : .off
+        let answerSupported = settings["answer_translation"] is Bool
         var fields: [(String, NSView)] = [("审查模型", model), ("DeepSeek API Key", key), ("安全审查", enabled)]
         if languageSupported { fields.append(("语言替换", language)) }
-        let info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
+        if answerSupported { fields.append(("回答翻译", answer)) }
+        var info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
+        if answerSupported { info += "开启回答翻译后，回复中的英文正文会发送给上方模型翻译成中文。" }
         form("前置审查", fields, message: info) {
             let secret = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if enabled.state == .on && secret.isEmpty && !hasKey {
-                self.showNotice("请先填写 DeepSeek API Key，再开始审查。")
+            if (enabled.state == .on || answer.state == .on) && secret.isEmpty && !hasKey {
+                self.showNotice(enabled.state == .on ? "请先填写 DeepSeek API Key，再开始审查。"
+                                                      : "请先填写 DeepSeek API Key，再开启回答翻译。")
                 return
             }
             var args: [String: Any] = ["enabled": enabled.state == .on, "provider": "deepseek",
                                        "model": (settings["model"] as? String ?? "sonnet")]
             if languageSupported { args["language_replacement"] = language.state == .on }
+            if answerSupported { args["answer_translation"] = answer.state == .on }
             if !secret.isEmpty { args["deepseek_key"] = secret }
             self.mutate("set_prompt_review", args)
         }
