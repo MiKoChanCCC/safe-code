@@ -443,11 +443,13 @@ async function loadSelectedAnalytics() {
 function renderRequests() {
   const filter = byId('request-filter').value;
   const data = keyHistory?.recent ?? snapshot?.recent;
-  const entries = (data ?? []).filter(entry => !filter || entry.outcome === filter);
+  const measured = (data ?? []).filter(entry => entry.tokens > 0);
+  const entries = measured.filter(entry => !filter || entry.outcome === filter);
   const lookup = new Map((snapshot?.keys ?? []).map(key => [key.id, key]));
+  const caption = '最近 ' + measured.length + ' 条有 Token 的请求';
   byId('request-caption').textContent = keyHistory
-    ? keyName(keyHistory.key) + ' · 最近 30 条'
-    : '最近 30 条 · 新采集的请求';
+    ? keyName(keyHistory.key) + ' · ' + caption
+    : caption;
   byId('clear-key-filter').hidden = !keyHistory;
   byId('request-rows').replaceChildren(...entries.map(entry => {
     const row = element('tr');
@@ -466,7 +468,7 @@ function renderRequests() {
   const empty = byId('request-empty');
   empty.hidden = entries.length > 0;
   empty.textContent = !snapshot ? '正在读取请求…' : !data ? '更新服务器上的 Safe Code API 后可查看请求明细。' :
-    data.length ? '没有符合筛选条件的请求。' : '暂无新采集的请求记录。';
+    measured.length ? '没有符合筛选条件的请求。' : '暂无有 Token 的请求记录。';
 }
 
 function selectView(view) {
@@ -543,13 +545,16 @@ const editor = byId('key-editor');
 let editorEpoch = 0;
 let catalogLoaded = false;
 let catalogPending = false;
+let unlistedModelSelections = [];
 
 function selectedModels() {
-  return [...modelOptions.querySelectorAll('input:checked')].map(input => input.value);
+  const checked = [...modelOptions.querySelectorAll('input:checked')].map(input => input.value);
+  return [...unlistedModelSelections, ...checked];
 }
 function showModelOptions(catalog, selected) {
   const options = new Map(catalog.map(model => [model.id, model.name]));
-  for (const id of selected) if (!options.has(id)) options.set(id, id);
+  // Existing Key permissions survive catalog changes even when no longer selectable.
+  unlistedModelSelections = selected.filter(id => !options.has(id));
   modelOptions.replaceChildren(...Array.from(options, ([id, name]) => {
     const label = element('label');
     const input = element('input');

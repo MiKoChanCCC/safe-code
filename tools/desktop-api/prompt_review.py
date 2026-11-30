@@ -8,12 +8,21 @@ import re
 from desktop_gateway import MAX_REQUEST, CloudCliError
 
 
-WARNINGS = {
-    'gateway_host': '前置审查已拦截：此请求涉及运行网关的服务器。请把任务限定在已配对设备上。',
-    'outside_project': '前置审查已拦截：此请求涉及当前工作区之外的项目或其他用户的数据。请在有权限的工作区发起任务。',
-    'gateway_secrets': '前置审查已拦截：此请求涉及网关凭据、管理接口或访问控制。',
-    'needs_target': '前置审查需要明确操作对象。请说明要操作的已配对设备或当前工作区内的目标，再发送请求。',
+BLOCKED_NOTICE = '为保证账户安全，该提示词被 SafeCode「前置审查」拦截：{reason}。如有疑问，请联系管理员。'
+BLOCKED_REASONS = {
+    'gateway_host': '请求涉及运行网关的服务器',
+    'outside_project': '请求涉及当前工作区之外的项目或其他用户的数据',
+    'gateway_secrets': '请求涉及网关凭据、管理接口或访问控制',
+    'needs_target': '需要明确操作对象，请说明要操作的已配对设备或当前工作区内的目标',
 }
+WARNINGS = {name: BLOCKED_NOTICE.format(reason=reason) for name, reason in BLOCKED_REASONS.items()}
+
+
+class PromptBlocked(CloudCliError):
+    """A review rejection delivered to the client as a normal assistant reply."""
+
+    def __init__(self, message):
+        super().__init__(message, 403)
 REVIEW_UNAVAILABLE = '前置审查暂时不可用，请稍后重试或联系网关管理员。'
 DEEPSEEK_MODEL = 'deepseek-v4-flash'
 DEFAULT_SETTINGS = {'enabled': False, 'provider': 'deepseek', 'model': DEEPSEEK_MODEL, 'deepseek_key': None,
@@ -111,7 +120,7 @@ class PromptReviewer:
         except (CloudCliError, OSError, HTTPException, ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError):
             raise CloudCliError(REVIEW_UNAVAILABLE, 503) from None
         if verdict != 'allow':
-            raise CloudCliError(WARNINGS[verdict], 403)
+            raise PromptBlocked(WARNINGS[verdict])
         return english if english is not None else prompt
 
     @staticmethod

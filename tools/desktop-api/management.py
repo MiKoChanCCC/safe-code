@@ -17,6 +17,7 @@ from pricing import TOKEN_FIELDS, estimate, usage_price
 
 KEY_ID = re.compile(r'[a-f0-9]{64}')
 LOG_RETENTION_SECONDS = 30 * 86400
+RECENT_REQUEST_LIMIT = 100
 ANALYTICS_RANGES = {'1h': (300, 12), '24h': (3600, 24), '7d': (86400, 7)}
 LATENCY_LIMITS = (250, 500, 1000, 2500, 5000, 10000)
 
@@ -290,12 +291,13 @@ class KeyRegistry:
                 'WHERE key_id=? ORDER BY requests DESC,model', (key_id,))]
 
     def recent_requests(self, key_id=None):
-        columns = 'SELECT key_id, model, at, outcome, status, wait_ms, duration_ms, tokens FROM request_log'
+        query = 'SELECT key_id, model, at, outcome, status, wait_ms, duration_ms, tokens FROM request_log WHERE tokens > 0'
+        parameters = (RECENT_REQUEST_LIMIT,)
+        if key_id is not None:
+            query += ' AND key_id=?'
+            parameters = (key_id, RECENT_REQUEST_LIMIT)
         with self.connect() as db:
-            if key_id is None:
-                rows = db.execute(columns + ' ORDER BY at DESC, id DESC LIMIT 30')
-            else:
-                rows = db.execute(columns + ' WHERE key_id=? ORDER BY at DESC, id DESC LIMIT 30', (key_id,))
+            rows = db.execute(query + ' ORDER BY at DESC, id DESC LIMIT ?', parameters)
             return [dict(row) for row in rows]
 
     def overview(self):

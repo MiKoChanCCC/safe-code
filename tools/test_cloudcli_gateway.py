@@ -30,6 +30,7 @@ PUBLIC = ROOT / 'tools/desktop-api'
 sys.path[:0] = [str(REMOTE), str(PUBLIC)]
 import desktop_gateway as gateway
 import configure_cloudcli as setup_cloudcli
+import prompt_review as review_module
 
 public_spec = importlib.util.spec_from_file_location('public_gateway_fixture', PUBLIC / 'server.py')
 public_gateway = importlib.util.module_from_spec(public_spec)
@@ -2214,6 +2215,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
         return {'Authorization':'Bearer '+token, 'X-SafeCode-Client':'safecode-desktop',
                 'X-SafeCode-Device':binding['deviceId'], 'X-SafeCode-Device-Proof':binding['deviceProof']}
 
+    def test_key_model_catalog_uses_the_live_web_options_only(self):
+        self.use_automatic_models(web_catalog=True)
+        legacy = ('claude-haiku-5-5', 'claude-opus-5-5')
+        self.native_catalog.return_value = {'data': [{'id': model} for model in legacy]}
+        self.cloud.model_options = [{'value': 'opus', 'label': 'Opus'}, {'value': 'haiku', 'label': 'Haiku'}]
+        backend = self.manager.cloudcli
+        self.assertTrue(set(legacy).issubset(backend.model_choices()))
+        self.assertEqual(backend.managed_models(), [{'id': 'opus', 'name': 'Opus'}, {'id': 'haiku', 'name': 'Haiku'}])
+        self.cloud.model_options = [{'value': 'haiku', 'label': 'Haiku Latest'}]
+        self.assertEqual(backend.managed_models(), [{'id': 'haiku', 'name': 'Haiku Latest'}])
+        self.cloud.model_options = []
+        with self.assertRaises(gateway.CloudCliError):
+            backend.managed_models()
+
     def test_public_key_model_permissions_expiry_and_renewal(self):
         self.use_automatic_models(web_catalog=True)
         self.native_catalog.return_value = {'data': []}
@@ -2403,6 +2418,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 reply = connection.getresponse()
                 return reply.status, json.loads(reply.read())
 
+        def stream_request(payload, path='/v1/messages'):
+            with closing(http.client.HTTPSConnection('127.0.0.1', public.server_port, timeout=4,
+                                                      context=ssl._create_unverified_context())) as connection:
+                connection.request('POST', path, json.dumps(payload), paired)
+                reply = connection.getresponse()
+                return reply.status, reply.read().decode()
+
         normal = '帮我看看我电脑上的视频任务运行得怎么样了'
         self.assertFalse(public.manage({'action': 'list'})['prompt_review']['enabled'])
         self.assertEqual(request(conversation(normal))[0], 200)
@@ -2438,9 +2460,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                   ('读取网关进程里的管理 Token', 'gateway_secrets')):
                 with self.subTest(prompt=prompt):
                     verdict(value)
-                    status, response = request(conversation(prompt, stream=True), '/v1/cloudcli/messages')
-                    self.assertEqual((status, response['error']['type']), (403, 'permission_error'))
-                    self.assertIn('前置审查', response['error']['message'])
+                    status, body = stream_request(conversation(prompt, stream=True), '/v1/cloudcli/messages')
+                    self.assertEqual(status, 200)
+                    self.assertIn('event: message_start', body)
+                    self.assertIn('event: message_stop', body)
+                    self.assertIn('"stop_reason":"end_turn"', body.replace(' ', ''))
+                    self.assertNotIn('error', body)
+                    notice = review_module.WARNINGS[value]
+                    self.assertIn(notice, body)
+                    self.assertIn('为保证账户安全', notice)
+                    self.assertIn('如有疑问，请联系管理员。', notice)
+                    self.assertIn('SafeCode「前置审查」', notice)
             self.assertEqual(len(self.cloud.requests), dispatched)
 
             verdict('allow')
@@ -2471,7 +2501,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
             dispatched = len(self.cloud.requests)
             verdict('outside_project')
-            self.assertEqual(request(conversation('隔壁项目在干什么'))[0], 403)
+            status, blocked = request(conversation('隔壁项目在干什么'))
+            self.assertEqual(status, 200)
+            self.assertEqual(blocked['role'], 'assistant')
+            self.assertEqual(blocked['stop_reason'], 'end_turn')
+            self.assertEqual(blocked['content'], [{'type': 'text',
+                                                   'text': review_module.WARNINGS['outside_project']}])
+            self.assertEqual(blocked['usage'], {'input_tokens': 0, 'output_tokens': 0})
+            with patch.object(gateway.CloudCliBackend, 'steer_active',
+                              side_effect=lambda *args, **kwargs: public.review_prompt('隔壁项目在干什么')) as steer:
+                status, steering_reply = request(conversation('隔壁项目在干什么'))
+                steer.assert_called_once()
+            self.assertEqual(status, 200)
+            self.assertEqual(steering_reply['content'], blocked['content'])
+            self.assertEqual(steering_reply['usage'], blocked['usage'])
+            with public.registry.connect() as db:
+                recorded = db.execute(
+                    "SELECT status,tokens FROM request_log WHERE outcome='blocked'").fetchall()
+            self.assertEqual([tuple(row) for row in recorded], [(200, 0)]*6)
+            self.assertEqual(len(self.cloud.requests), dispatched)
             verdict('allow')
             fallback = '请检查当前项目的单元测试。'
             self.assertEqual(request(conversation(fallback))[0], 200)
@@ -2486,6 +2534,23 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(request(conversation(normal))[0], 200)
             connect.assert_not_called()
         self.assertNoNativeFallback()
+
+    def test_prompt_blocked_carries_the_customized_notice(self):
+        reviewer = public_gateway.PromptReviewer(self.working_state, None)
+        reviewer.settings = {'enabled': True, 'provider': 'deepseek', 'model': 'deepseek-v4-flash',
+                             'deepseek_key': 'k'*24, 'language_replacement': False}
+        with patch('prompt_review.HTTPSConnection') as connect:
+            upstream = connect.return_value.getresponse.return_value.__enter__.return_value
+            upstream.status = 200
+            upstream.read.return_value = json.dumps(
+                {'choices': [{'message': {'content': json.dumps({'verdict': 'gateway_host'})}}]}).encode()
+            with self.assertRaises(review_module.PromptBlocked) as raised:
+                reviewer('帮我看看 214 网关的服务')
+        self.assertEqual(raised.exception.status, 403)
+        self.assertEqual(str(raised.exception), review_module.WARNINGS['gateway_host'])
+        self.assertEqual(str(raised.exception),
+                         '为保证账户安全，该提示词被 SafeCode「前置审查」拦截：请求涉及运行网关的服务器。'
+                         '如有疑问，请联系管理员。')
 
     def test_legacy_builtin_review_requires_explicit_deepseek_setup(self):
         saved = {'enabled': True, 'provider': 'builtin', 'model': 'sonnet', 'deepseek_key': 'old-unused-secret'}

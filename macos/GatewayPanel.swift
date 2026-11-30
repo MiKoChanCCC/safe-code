@@ -498,8 +498,10 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             let outcomes = ["", "success", "failed", "limited", "canceled"]
             let outcome = outcomes[requestFilter.indexOfSelectedItem]
             let recent = (keyHistory?["recent"] ?? snapshot["recent"]) as? [[String: Any]] ?? []
-            visibleRows = outcome.isEmpty ? recent : recent.filter { $0["outcome"] as? String == outcome }
-            requestCaption.stringValue = keyHistory.map { "仅查看 · " + keyName($0) } ?? "最近 30 条 · 新采集的请求"
+            let measured = recent.filter { (($0["tokens"] as? NSNumber)?.int64Value ?? 0) > 0 }
+            visibleRows = outcome.isEmpty ? measured : measured.filter { $0["outcome"] as? String == outcome }
+            let caption = "最近 \(measured.count) 条有 Token 的请求"
+            requestCaption.stringValue = keyHistory.map { keyName($0) + " · " + caption } ?? caption
         }
         let itemHeight: CGFloat = section == 0 ? 57 : 40
         table.rowHeight = itemHeight
@@ -982,6 +984,10 @@ private final class GatewayKeyModelPicker: NSObject {
     private let scroll = NSScrollView()
     private let document = GatewayPageView()
     private let options = NSStackView()
+    private let content = NSStackView()
+    private lazy var listHeight = scroll.heightAnchor.constraint(equalToConstant: 1)
+    private let popoverWidth: CGFloat = 350
+    private let inset: CGFloat = 14
     private let status = NSTextField(wrappingLabelWithString: "")
     private let help = NSTextField(wrappingLabelWithString: "「Default」「Best」等自动选项由 CloudCLI 决定实际使用的模型。")
     private let retry = NSButton(title: "重试", target: nil, action: nil)
@@ -1018,24 +1024,25 @@ private final class GatewayKeyModelPicker: NSObject {
         for label in [status, help] {
             label.font = .systemFont(ofSize: SafeCodeType.small)
             label.textColor = GatewayStyle.muted
+            label.preferredMaxLayoutWidth = popoverWidth - 2 * inset
         }
         let controller = NSViewController()
-        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 350, height: 300))
+        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: popoverWidth, height: 1))
         controller.view.wantsLayer = true
         controller.view.layer?.backgroundColor = GatewayStyle.surface.cgColor
-        let content = NSStackView(views: [mode, status, retry, scroll, help])
+        for view in [mode, status, retry, scroll, help] { content.addArrangedSubview(view) }
         content.orientation = .vertical
+        content.detachesHiddenViews = true
         content.alignment = .leading
         content.spacing = 8
         content.translatesAutoresizingMaskIntoConstraints = false
         controller.view.addSubview(content)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -14),
-            content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 14),
-            content.bottomAnchor.constraint(lessThanOrEqualTo: controller.view.bottomAnchor, constant: -14),
+            content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: inset),
+            content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -inset),
+            content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: inset),
             scroll.widthAnchor.constraint(equalTo: content.widthAnchor),
-            scroll.heightAnchor.constraint(equalToConstant: 154),
+            listHeight,
             help.widthAnchor.constraint(equalTo: content.widthAnchor),
             status.widthAnchor.constraint(equalTo: content.widthAnchor)
         ])
@@ -1051,28 +1058,27 @@ private final class GatewayKeyModelPicker: NSObject {
 
     @objc private func changeMode() {
         let limited = allowedModels != nil
-        scroll.isHidden = !limited
-        help.isHidden = false
         help.stringValue = limited ? "自动模型选项由 CloudCLI 解析为实际模型。" : "允许使用当前网关提供的所有模型。"
         if !limited {
+            scroll.isHidden = true
             status.isHidden = true
             retry.isHidden = true
+            fitPopover()
         } else if catalog.isEmpty {
             loadCatalog()
         } else {
             renderChoices()
         }
-        popover.contentSize = NSSize(width: 350, height: limited ? 300 : 83)
         updateSummary()
     }
 
     @objc private func loadCatalog() {
-        guard !loading else { return }
-        loading = true
         status.stringValue = "正在读取 CloudCLI 模型…"
         status.isHidden = false
         retry.isHidden = true
         renderChoices()
+        guard !loading else { return }
+        loading = true
         load { [weak self] result in
             guard let self else { return }
             self.loading = false
@@ -1093,9 +1099,8 @@ private final class GatewayKeyModelPicker: NSObject {
 
     private func renderChoices() {
         for option in options.arrangedSubviews { option.removeFromSuperview() }
-        let known = Set(catalog.compactMap { $0["id"] })
-        let entries = catalog + selected.subtracting(known).sorted().map { ["id": $0, "name": $0] }
-        for entry in entries {
+        // Keep existing permissions for IDs no longer offered in the CloudCLI catalog.
+        for entry in catalog {
             guard let id = entry["id"] else { continue }
             let name = entry["name"] ?? id
             let option = NSButton(checkboxWithTitle: name == id ? id : "\(name) · \(id)", target: self, action: #selector(toggle(_:)))
@@ -1110,9 +1115,21 @@ private final class GatewayKeyModelPicker: NSObject {
         options.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         let size = options.fittingSize
         options.frame = NSRect(origin: .zero, size: size)
-        document.frame.size = NSSize(width: size.width, height: max(154, size.height))
+        document.frame.size = NSSize(width: size.width, height: size.height)
+        scroll.isHidden = options.arrangedSubviews.isEmpty
+        let requiredHeight = ceil(size.height) + 2
+        listHeight.constant = min(200, requiredHeight)
+        scroll.hasVerticalScroller = requiredHeight > listHeight.constant
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
+        fitPopover()
+    }
+
+    private func fitPopover() {
+        let visible = content.arrangedSubviews.filter { !$0.isHidden }
+        let height = visible.reduce(CGFloat.zero) { $0 + ($1 === scroll ? listHeight.constant : $1.fittingSize.height) }
+        let spacing = content.spacing * CGFloat(max(0, visible.count - 1))
+        popover.contentSize = NSSize(width: popoverWidth, height: ceil(height + spacing + 2 * inset))
     }
 
     @objc private func toggle(_ option: NSButton) {

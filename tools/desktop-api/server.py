@@ -34,12 +34,12 @@ from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegi
 from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, DirectoryError, GatewayDirectory,
                                installed_directory, is_remote_issue)
 from pricing import usage_price
-from prompt_review import PromptReviewer
+from prompt_review import PromptBlocked, PromptReviewer
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 65
+GATEWAY_REVISION = 66
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -540,6 +540,13 @@ class PublicHandler(Handler):
         if allowed is not None and model not in allowed:
             raise CloudCliError('This model is not allowed for this API Key', 403)
 
+    def blocked_message(self, requested, message):
+        return {'id': 'msg_'+uuid.uuid4().hex, 'type': 'message', 'role': 'assistant',
+                'model': requested if isinstance(requested, str) and requested else 'unknown',
+                'content': [{'type': 'text', 'text': message}],
+                'stop_reason': 'end_turn', 'stop_sequence': None,
+                'usage': {'input_tokens': 0, 'output_tokens': 0}}
+
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
             raise GatewayError('Invalid Messages request',400)
@@ -587,6 +594,9 @@ class PublicHandler(Handler):
                                 and bool(device.get('workspace_machine')))
                     return manager.run({**data, '_safeCodeLabels':labels, '_safeCodePortableHistory':portable},
                                        **options, check_model=self.check_model)
+                except PromptBlocked:
+                    record.update(outcome='blocked', status=200)
+                    raise
                 except GatewayError as error:
                     record.update(outcome='failed', status=error.status)
                     raise
@@ -606,6 +616,9 @@ class PublicHandler(Handler):
                     record['model'] = getattr(manager.accounting, 'model', model)
                     self.server.registry.record(self.digest, record['model'],
                                                 record['outcome'] != 'success', usage, request=record)
+        except PromptBlocked as error:
+            record.update(outcome='blocked', status=200)
+            return self.blocked_message(requested, str(error))
         except GatewayError as error:
             if started is None:
                 record.update(status=error.status, outcome='limited' if error.status in (402, 429) else 'canceled')
@@ -932,7 +945,10 @@ class PublicServer(ThreadingHTTPServer):
                     return {'projects': self.catalog_backend.managed_projects()}
                 except CloudCliError as error:
                     raise ValueError(str(error)) from None
-            return {'models': self.catalog_backend.managed_models()}
+            try:
+                return {'models': self.catalog_backend.managed_models()}
+            except CloudCliError as error:
+                raise ValueError(str(error)) from None
         if operation == 'remember_subscription':
             with self.usage_lock:
                 return self.remember_subscription(request.get('sample'))

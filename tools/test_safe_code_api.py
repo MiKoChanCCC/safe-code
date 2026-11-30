@@ -535,6 +535,21 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual([call.args[1] for call in restarted.call_args_list], [new_port, 45143])
         self.assertEqual(json.loads(config_path.read_text()), original)
 
+    def test_recent_requests_limits_token_bearing_rows_after_filtering(self):
+        registry = self.registry
+        first, second = self.digests[:2]
+        request = {'model': 'sonnet', 'outcome': 'failed', 'status': 500, 'wait_ms': 0, 'duration_ms': 3}
+        for tokens in range(1, 106):
+            registry.record(first, 'sonnet', True, {'input_tokens': tokens}, request=request)
+        registry.record(second, 'sonnet', False, {'cache_read_input_tokens': 106},
+                        request={**request, 'outcome': 'success', 'status': 200})
+        for _ in range(110):
+            registry.record_unadmitted(first, {**request, 'outcome': 'limited', 'status': 429})
+        self.assertEqual([row['tokens'] for row in registry.recent_requests()], list(range(106, 6, -1)))
+        self.assertEqual([row['tokens'] for row in registry.recent_requests(first)], list(range(105, 5, -1)))
+        self.assertEqual([row['tokens'] for row in registry.recent_requests(second)], [106])
+        self.assertEqual(registry.overview()['stats']['limited'], 110)
+
     def test_direct_origin_uses_current_port_and_preserves_custom_forwarding(self):
         settings = {'port': 45144, 'publicIp': None, 'bind': '0.0.0.0'}
         hints = {'sshHost': '8.8.4.4', 'assignedIps': ['10.1.2.3'], 'egressIp': '1.1.1.1'}
@@ -1251,8 +1266,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 details=manage('usage',id=created['id'])
                 model_usage=details['models'][0]
                 self.assertEqual((model_usage['requests'],model_usage['input'],model_usage['output']),(1,7,2))
-                limited, success=details['recent']
-                self.assertEqual((limited['outcome'],limited['status'],limited['duration_ms']),('limited',429,None))
+                success, = details['recent']
                 self.assertEqual((success['outcome'],success['status'],success['tokens']),('success',200,9))
                 self.assertGreaterEqual(success['wait_ms'],0)
                 self.assertGreaterEqual(success['duration_ms'],0)
@@ -1291,7 +1305,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(manage('delete', id=created['id']), {'id': created['id']})
                 self.assertEqual(manage('delete', id=created['id']), {'id': created['id']})
                 public.registry.record(created['id'], success['model'], False, {'output_tokens': 1}, request=success)
-                public.registry.record_unadmitted(created['id'], limited)
+                public.registry.record_unadmitted(created['id'], {**success, 'outcome': 'limited', 'status': 429})
                 self.assertEqual(manage('usage', id=created['id']), {'models': [], 'recent': []})
                 key_ids = {entry['id'] for entry in manage('list')['keys']}
                 self.assertNotIn(created['id'], key_ids)
@@ -1315,8 +1329,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(post('/v1/messages',counter_key)[0],429)
                 with patch.object(fake, 'run', side_effect=server.GatewayError('Simulated model request error',400)):
                     self.assertEqual(post('/v1/messages',legacy_key)[0],400)
-                model_failure = manage('usage',id=legacy_id)['recent'][0]
-                self.assertEqual((model_failure['outcome'],model_failure['status']),('failed',400))
+                self.assertEqual(manage('usage',id=legacy_id)['recent'], [])
                 capped = manage('issue', budget_cents=0)
                 capped_key = decode_new_ticket(capped['ticket'])['key']
                 pair(capped_key)

@@ -2787,13 +2787,13 @@ class CloudCliBackend:
                 'last_id': data[-1]['id'] if data else None}
 
     def managed_models(self):
-        models = {}
-        for choice, option in self.model_choices().items():
-            route = option.get('route', choice)
-            if route not in models or route == choice:
-                label = option.get('label')
-                models[route] = {'id': route, 'name': label[:160] if isinstance(label, str) and label.isprintable() else route}
-        return list(models.values())
+        provider, _ = self.verified_model_options(refresh=True)
+        models = []
+        for model, option in provider.items():
+            label = option.get('label')
+            name = label[:160] if isinstance(label, str) and label.strip() and label.isprintable() else model
+            models.append({'id': model, 'name': name})
+        return models
 
     def resolve_model(self, requested, context_1m=False, effort=None):
         if requested.startswith(DESKTOP_CONTEXT_MODEL_PREFIX):
