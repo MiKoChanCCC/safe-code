@@ -117,6 +117,49 @@ try{
  using(var doc=JsonDocument.Parse(Feed(sha,"https://evil.invalid/payload.exe")))Assert(!ClientServices.ParseRelease(doc.RootElement,"0.4.0").CanInstall,"external installer accepted");
  using(var doc=JsonDocument.Parse(Feed("")))Assert(!ClientServices.ParseRelease(doc.RootElement,"0.4.0").CanInstall,"unverified installer offered");
  using(var client=new ClientServices(Path.Combine(directory,"download"),new FakeHandler(Feed(sha)),new FakeHandler(bytes:bytes),updateAssetSuffix:"Setup-x64.exe")){await client.CheckUpdateAsync(true,default);var file=await client.DownloadUpdateAsync((_,_)=>{},default);await ClientServices.VerifyInstallerAsync(file,default);File.AppendAllText(file.Path,"tampered");bool refused=false;try{await ClientServices.VerifyInstallerAsync(file,default);}catch(IOException){refused=true;}Assert(refused,"modified installer accepted");}
+ foreach (var mode in new[] { "resume", "ignore-range", "wrong-range", "reject-range" })
+ {
+  string store=Path.Combine(directory,"interrupted-"+mode);
+  var source=new InterruptedAsset(bytes, mode);
+  using(var first=new ClientServices(store,new FakeHandler(Feed(sha)),source,updateAssetSuffix:"Setup-x64.exe")) {
+   await first.CheckUpdateAsync(true,default);
+   bool incomplete=false;
+   try { await first.DownloadUpdateAsync((_,_)=>{},default); } catch(IOException) { incomplete=true; }
+   Assert(incomplete,"incomplete asset was accepted");
+  }
+  using var next=new ClientServices(store,new FakeHandler(Feed(sha)),source,updateAssetSuffix:"Setup-x64.exe");
+  await next.CheckUpdateAsync(true,default);
+  if(mode=="wrong-range") {
+   bool rejected=false;
+   try { await next.DownloadUpdateAsync((_,_)=>{},default); } catch(IOException) { rejected=true; }
+   Assert(rejected&&!Directory.EnumerateFiles(store,"*.exe",SearchOption.AllDirectories).Any(),"wrong range was accepted");
+  }
+  var file=await next.DownloadUpdateAsync((_,_)=>{},default);
+  Assert(source.Offsets[1]==bytes.Length/2,"retry downloaded the beginning again");
+  await ClientServices.VerifyInstallerAsync(file,default);
+  int requests=source.Offsets.Count;
+  var cached=await next.DownloadUpdateAsync((_,_)=>{},default);
+  Assert(source.Offsets.Count==requests&&cached.Path==file.Path,"verified cached installer downloaded again");
+  File.WriteAllBytes(file.Path,new byte[bytes.Length]);
+  var repaired=await next.DownloadUpdateAsync((_,_)=>{},default);
+  Assert(source.Offsets.Count==requests+1,"damaged cache was reused");
+  await ClientServices.VerifyInstallerAsync(repaired,default);
+ }
+ string sharedStore=Path.Combine(directory,"concurrent-download");
+ var simultaneous=new InterruptedAsset(bytes,"complete");
+ using(var left=new ClientServices(sharedStore,new FakeHandler(Feed(sha)),simultaneous,updateAssetSuffix:"Setup-x64.exe"))
+ using(var right=new ClientServices(sharedStore,new FakeHandler(Feed(sha)),simultaneous,updateAssetSuffix:"Setup-x64.exe"))
+ {
+  await Task.WhenAll(left.CheckUpdateAsync(true,default),right.CheckUpdateAsync(true,default));
+  using var limit=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+  var first=left.DownloadUpdateAsync((_,_)=>{},limit.Token);
+  await simultaneous.FirstRequest.Task.WaitAsync(limit.Token);
+  var second=right.DownloadUpdateAsync((_,_)=>{},limit.Token);
+  simultaneous.ReleaseRequest.TrySetResult();
+  var copies=await Task.WhenAll(first,second);
+  Assert(simultaneous.Offsets.Count==1&&copies[0].Path==copies[1].Path,"concurrent download did not share verified output");
+ }
+ Console.WriteLine("UPDATE_RESUME_RANGE_FALLBACK_DIGEST_CACHE_OK");
  using(var client=new ClientServices(Path.Combine(directory,"bad-hash"),new FakeHandler(Feed(new string('0',64))),new FakeHandler(bytes:bytes),updateAssetSuffix:"Setup-x64.exe")){await client.CheckUpdateAsync(true,default);bool refused=false;try{await client.DownloadUpdateAsync((_,_)=>{},default);}catch(IOException){refused=true;}Assert(refused,"bad digest accepted");Assert(!Directory.EnumerateFiles(Path.Combine(directory,"bad-hash"),"*.exe",SearchOption.AllDirectories).Any(),"invalid executable retained");}
  using(var client=new ClientServices(Path.Combine(directory,"redirect"),new FakeHandler(Feed(sha)),new FakeHandler(redirect:true),updateAssetSuffix:"Setup-x64.exe")){await client.CheckUpdateAsync(true,default);bool refused=false;try{await client.DownloadUpdateAsync((_,_)=>{},default);}catch(IOException){refused=true;}Assert(refused,"unsafe redirect accepted");}
  using(var client=new ClientServices(Path.Combine(directory,"missing-asset"),new FakeHandler(MissingAssetFeed("Beta-9.9.9.9")),updateAssetSuffix:"Setup-x64.exe",currentVersion:"Beta-0.4.4.17"))
@@ -409,6 +452,31 @@ try{
  Console.WriteLine("DIAGNOSTIC_PRIVACY_CONSENT_BOUNDS_RESTART_AND_CANCELLATION_CHECKS_PASSED");
  Console.WriteLine("CONSENT_OPTOUT_RESTART_CANCELLATION_FEEDBACK_RELEASE_DIGEST_TAMPER_AND_REDIRECT_CHECKS_PASSED");
 }finally{Directory.Delete(directory,true);File.Delete(config);}
+sealed class InterruptedAsset(byte[] bytes,string mode):HttpMessageHandler
+{
+ public readonly List<long> Offsets=[];
+ public TaskCompletionSource FirstRequest=new(TaskCreationOptions.RunContinuationsAsynchronously);
+ public TaskCompletionSource ReleaseRequest=new(TaskCreationOptions.RunContinuationsAsynchronously);
+ private async Task<HttpResponseMessage> Complete(CancellationToken ct) {
+  FirstRequest.TrySetResult();await ReleaseRequest.Task.WaitAsync(ct);
+  return new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(bytes)};
+ }
+ protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+ {
+  long offset=request.Headers.Range?.Ranges.Single().From??0;
+  Offsets.Add(offset);
+  if(mode=="complete")return Complete(ct);
+  int half=bytes.Length/2;
+  if(Offsets.Count==1)return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(bytes[..half])});
+  if(offset>0&&mode=="reject-range")return Task.FromResult(new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable));
+  if(offset==0||mode=="ignore-range")return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(bytes)});
+  int from=(int)offset;
+  if(mode=="wrong-range"&&Offsets.Count==2)from--;
+  var response=new HttpResponseMessage(HttpStatusCode.PartialContent){Content=new ByteArrayContent(bytes[from..])};
+  response.Content.Headers.ContentRange=new System.Net.Http.Headers.ContentRangeHeaderValue(from,bytes.Length-1,bytes.Length);
+  return Task.FromResult(response);
+ }
+}
 sealed class FakeHandler(string? feed=null,byte[]? bytes=null,bool redirect=false):HttpMessageHandler
 {
  public List<string> Bodies{get;}=[];
