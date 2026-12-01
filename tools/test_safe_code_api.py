@@ -940,10 +940,16 @@ if sys.stdin.buffer.read(1) == b'\r':
     def test_cloudcli_login_only_returns_verified_credentials_through_the_foreground_agent(self):
         account = {'username': 'fixture-web', 'password': 'fixture password'}
         requests = []
+        status = {"needsSetup": True}
 
         class LoginHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                self.send_response(200 if self.path == '/api/auth/status' else 404)
+                self.end_headers()
+                self.wfile.write(json.dumps(status).encode())
 
             def do_POST(self):
                 supplied = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -977,7 +983,15 @@ if sys.stdin.buffer.read(1) == b'\r':
                     save_config({**account, 'password': 'old fixture password'})
                     self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unverified'})
                     save_config({'tokenFile': '/run/cloudcli/fixture-token'})
-                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable]), {'state': 'needs_setup'})
+                    status['needsSetup'] = False
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                    path.unlink()
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                    with patch.object(agent, 'API_DIRECTORY', self.root/'gateway-not-installed'):
+                        self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                        status['needsSetup'] = 'invalid'
+                        self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
                     save_config(account, mode=0o644)
                     self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
                     save_config(account)

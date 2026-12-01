@@ -1091,8 +1091,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     repairDialog.addEventListener('cancel',event=>{if(repairing)event.preventDefault();});
     function showCloudCliLogin(login,{repaired=false,needsSetup=false,showIf}={}){
       let message='这台服务器没有可查询的 CloudCLI 登录信息。若账号是在网页上手动注册的，请使用当时设置的账号和密码。';
-      if(needsSetup){
+      if(needsSetup||login?.state==='needs_setup'){
         message='CloudCLI 尚未创建网页账号。请打开 CloudCLI，按网页提示完成首次注册。';
+      }else if(login?.state==='account_exists'){
+        message='这台服务器的 CloudCLI 已有网页账号，请使用该服务器原有的账号和密码登录。SafeCode 没有保存可查询的网页密码。';
       }else if(login?.state==='unverified'){
         message='保存的登录信息暂未通过 CloudCLI 验证。请检查网页服务。如果改过密码，请使用当前密码登录。';
       }else if(login?.state==='verified'&&login.username&&login.password){

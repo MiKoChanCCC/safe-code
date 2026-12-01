@@ -74,9 +74,14 @@ with sync_playwright() as playwright:
         assert abs(left['width'] - right['width']) <= 1 and left['x'] + left['width'] < right['x']
         assert page.evaluate('window.lookupCount') == 0
 
-        for login, expected in ((account, '用户名 fixture-web'),
-                                ({'state': 'unverified'}, '暂未通过 CloudCLI 验证'),
-                                ({'state': 'unavailable'}, '没有可查询的 CloudCLI 登录信息')):
+        responses = [
+            (account, '用户名 fixture-web'),
+            ({'state': 'unverified'}, '暂未通过 CloudCLI 验证'),
+            ({'state': 'needs_setup'}, '首次注册'),
+            ({'state': 'account_exists'}, '该服务器原有的账号'),
+            ({'state': 'unavailable'}, '没有可查询的 CloudCLI 登录信息'),
+        ]
+        for login, expected in responses:
             query.click()
             expect(query).to_be_disabled()
             expect(query).to_have_text('查询中…')
@@ -124,7 +129,7 @@ with sync_playwright() as playwright:
         page.evaluate('window.replyLogin', account)
         expect(dialog).to_be_hidden()
         expect(body).to_be_empty()
-        assert page.evaluate('window.lookupCount') == 4
+        assert page.evaluate('window.lookupCount') == len(responses) + 1
         assert not errors, errors
         page.close()
 

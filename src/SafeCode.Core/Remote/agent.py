@@ -1697,20 +1697,48 @@ def repair_safe_code_api(entry, command, options, work_python):
 # Use the installed Safe Code module under the work account so the same private-file and
 # credential checks apply. Print only the outcome and the verified web login over SSH.
 CLOUDCLI_LOGIN_QUERY = r"""
+from http.client import HTTPConnection, HTTPException
 import json
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from desktop_gateway import GatewayError, cloudcli_web_login, load_cloudcli_config
+
+
+def registration_status(port):
+    connection = HTTPConnection('127.0.0.1', port, timeout=2)
+    try:
+        connection.request('GET', '/api/auth/status')
+        with connection.getresponse() as response:
+            if response.status == 200:
+                status = json.loads(response.read(16384))
+                if isinstance(status, dict) and type(status.get('needsSetup')) is bool:
+                    return {'state': 'needs_setup' if status['needsSetup'] else 'account_exists'}
+    except (OSError, HTTPException, ValueError):
+        pass
+    finally:
+        connection.close()
+    return {'state': 'unavailable'}
 
 
 def read_login(expected_port):
-    config = load_cloudcli_config()
-    if not config or expected_port is not None and config['port'] != expected_port:
+    try:
+        from desktop_gateway import GatewayError, cloudcli_web_login, load_cloudcli_config
+    except ModuleNotFoundError as error:
+        if error.name != 'desktop_gateway':
+            raise
+        # CloudCLI can be installed before the SafeCode API gateway.
+        return registration_status(expected_port or 3001)
+    try:
+        config = load_cloudcli_config()
+    except GatewayError:
+        return {'state': 'unavailable'}
+    if not config:
+        return registration_status(expected_port or 3001)
+    if expected_port is not None and config['port'] != expected_port:
         return {'state': 'unavailable'}
     login = config['desktopQuestions']
     if not login or 'password' not in login:
-        return {'state': 'unavailable'}
+        return registration_status(config['port'])
     try:
         cloudcli_web_login(config['port'], login)
     except GatewayError:
@@ -1718,10 +1746,7 @@ def read_login(expected_port):
     return {'state': 'verified', **login}
 
 
-try:
-    print(json.dumps(read_login(int(sys.argv[2]) if len(sys.argv) > 2 else None)))
-except GatewayError:
-    print(json.dumps({'state': 'unavailable'}))
+print(json.dumps(read_login(int(sys.argv[2]) if len(sys.argv) > 2 else None)))
 """
 
 
