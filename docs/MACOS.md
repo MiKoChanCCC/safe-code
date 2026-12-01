@@ -31,6 +31,8 @@ SSH 终端调用 macOS 的 Terminal 和 SSH 客户端。登录信息与工作账
 
 停用旧 Key 时若提示证书或连接错误，请核对原签发网关，恢复连接后重试，直至收到解绑确认。
 
+如果升级 Claude Desktop 后旧会话从列表消失，可在「API Key 接入」窗口查看「恢复旧会话」。当前账户的旧默认组织目录中有可恢复记录时才会显示这个按钮。勾选需要的会话并恢复，再重新打开 Claude Desktop。操作保留旧目录中的原文件，也会跳过当前列表中已存在的记录。
+
 ## 更新和反馈
 
 可在应用菜单打开「更新与反馈」，手动检查版本、提交反馈，或选择是否开启使用统计和匿名功能诊断。更新仅匹配 Apple 芯片安装包。下载并校验后退出旧版，再打开镜像替换应用。[在线更新](https://github.com/Muchuaner/safe-code/blob/main/docs/UPDATES.md) · [匿名功能诊断](https://github.com/Muchuaner/safe-code/blob/main/docs/DIAGNOSTICS.md)

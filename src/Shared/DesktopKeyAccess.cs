@@ -619,7 +619,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         catch{client.Dispose();await app.DisposeAsync();throw;}
     }
-    internal static void WriteProfileFile(string path,byte[] data)
+    internal static void WriteProfileFile(string path,byte[] data,bool overwrite=true)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -628,7 +628,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
             if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
             using(var stream=new FileStream(temp,options)){stream.Write(data);stream.Flush(true);}
-            File.Move(temp,path,true);
+            File.Move(temp,path,overwrite);
         }
         finally{DeleteOptionalFile(temp);}
     }
@@ -796,6 +796,28 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         if(profile["claudeAiImport"] is not JsonObject)profile["claudeAiImport"]=new JsonObject();
         profile["claudeAiImport"]!.AsObject()["automatic3pImport"]=false;
         return true;
+    }
+
+    internal async Task<object> LegacyHistoryAsync(string? context, string[] ids, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var marker = Path.Combine(dataDirectory, "desktop-history-organization");
+            var saved = Configured ? Load() : null;
+            string? namespaceId = File.Exists(marker) ? File.ReadAllText(marker) :
+                saved != null ? BindHistoryOrganization(saved.Remote, saved) : null;
+            if (!Guid.TryParse(namespaceId, out var organization) || organization == Guid.Empty)
+            {
+                if (context != null) throw new InvalidOperationException("当前接入已更改，请重新打开旧会话列表。");
+                return new DesktopLegacyHistory.Listing(null, []);
+            }
+            string userData = Path.GetDirectoryName(Library(saved))!;
+            return context == null
+                ? DesktopLegacyHistory.List(userData, organization.ToString("D"))
+                : DesktopLegacyHistory.Restore(userData, organization.ToString("D"), context, ids);
+        }
+        finally { gate.Release(); }
     }
 
     internal async Task<object> ListKeysAsync(CancellationToken ct)

@@ -199,6 +199,7 @@ internal static class MacSelfTest
         }
         Console.WriteLine("MAC_HISTORY_RETRIES_TRANSIENT_READS_OK");
         CheckMirroredHistoryMigration();
+        await CheckSelectedLegacyHistory();
         CheckColdLaunchRecoveredTurn();
         await CheckDeviceRecoveryAsync();
         await CheckHistoryPrefetchAsync();
@@ -235,6 +236,54 @@ internal static class MacSelfTest
             Console.WriteLine("MAC_HOST_CONTROL_RESUME_SCOPE_AND_OPT_OUT_OK");
         }
         finally{Directory.Delete(folder,true);}
+    }
+
+    private static async Task CheckSelectedLegacyHistory()
+    {
+        string directory = Directory.CreateTempSubdirectory("safecode-legacy-history-").FullName;
+        try
+        {
+            string account = Guid.NewGuid().ToString(), organization = Guid.NewGuid().ToString();
+            string root = Path.Combine(directory, "claude-code-sessions", account);
+            string legacy = Path.Combine(root, "00000000-0000-0000-0000-000000000001");
+            string current = Path.Combine(root, organization);
+            Directory.CreateDirectory(Path.Combine(legacy, "imported-staging"));
+            File.WriteAllText(Path.Combine(directory, "config.json"), JsonSerializer.Serialize(new { lastKnownAccountUuid = account }));
+            var ids = Enumerable.Range(0, 7).Select(_ => Guid.NewGuid().ToString()).ToArray();
+            string FileFor(string dir, string id) => Path.Combine(dir, $"local_{id}.json");
+            string transcript = Path.Combine(legacy, "imported-staging", "old.jsonl");
+            File.WriteAllText(transcript, "fixture transcript");
+            foreach (string id in ids)
+                File.WriteAllText(FileFor(legacy,id), JsonSerializer.Serialize(new {
+                    title = id, cliSessionId = id, stagedTranscriptPath = id == ids[0] ? transcript : null }));
+            var original = File.ReadAllBytes(FileFor(legacy,ids[0]));
+            File.WriteAllText(Path.Combine(directory, "desktop-history-organization"), organization);
+            using var access = new DesktopKeyAccess(directory, LocalSecrets.Protect, LocalSecrets.Unprotect, Path.Combine(directory, "configLibrary"));
+            async Task<DesktopLegacyHistory.Listing> List() => (DesktopLegacyHistory.Listing)await access.LegacyHistoryAsync(null, [], CancellationToken.None);
+            async Task<DesktopLegacyHistory.Result> Restore(string context, string[] selection) =>
+                (DesktopLegacyHistory.Result)await access.LegacyHistoryAsync(context, selection, CancellationToken.None);
+            var list = await List();
+            if (list.Context == null || list.Sessions.Count != 7) throw new Exception("旧会话列表与原目录不一致。");
+            var restored = await Restore(list.Context, ids[..2]);
+            var recovered = JsonNode.Parse(File.ReadAllText(FileFor(current,ids[0])))!;
+            var staged = recovered["stagedTranscriptPath"]!.GetValue<string>();
+            if (restored.Restored != 2 || restored.Skipped != 0 || (string?)recovered["permissionMode"] != "auto" || Path.GetDirectoryName(staged) != Path.Combine(current,"imported-staging") ||
+                File.ReadAllText(staged) != File.ReadAllText(transcript) || !original.SequenceEqual(File.ReadAllBytes(FileFor(legacy,ids[0]))) ||
+                File.Exists(FileFor(current,ids[2])) || (await List()).Sessions.Count != 5)
+                throw new Exception("选定会话、暂存记录或原文件恢复结果错误。");
+            File.WriteAllText(FileFor(current,ids[1]), "existing");
+            if ((await Restore(list.Context, ids[..2])).Skipped != 2 ||
+                File.ReadAllText(FileFor(current,ids[1])) != "existing") throw new Exception("重复恢复覆盖已有会话。");
+            File.WriteAllText(Path.Combine(directory, "config.json"), JsonSerializer.Serialize(new { lastKnownAccountUuid = Guid.NewGuid() }));
+            try { await Restore(list.Context, [ids[2]]); }
+            catch (InvalidOperationException)
+            {
+                Console.WriteLine("LEGACY_HISTORY_SEVEN_LISTED_TWO_RESTORED_ACCOUNT_CHANGE_REJECTED");
+                return;
+            }
+            throw new Exception("账户切换后仍恢复了旧选择。");
+        }
+        finally { Directory.Delete(directory, true); }
     }
 
     private static void CheckMirroredHistoryMigration()

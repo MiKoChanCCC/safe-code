@@ -451,7 +451,7 @@ internal static class DesktopWebHistory
             HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout ||
          error.StatusCode is null && error.HttpRequestError!=HttpRequestError.SecureConnectionError);
 
-    private static string? SessionRoot(string userData,string organization)
+    internal static string? SessionRoot(string userData,string organization)
     {
         var path = Path.Combine(userData,"config.json");
         if (!File.Exists(path)) return null;

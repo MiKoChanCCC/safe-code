@@ -523,3 +523,9 @@ dialog :is(.config-footer,.mount-footer){align-items:center}
 
 .step.done .input-remove-button{border-color:var(--border);color:var(--green)}
 .deploy-footer #reboot-required{color:#805e21}
+
+#legacy-history-list { display: grid; gap: 4px; max-height: min(45vh, 290px); overflow-y: auto; }
+#legacy-history-list label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 2px 9px; padding: 6px 4px; }
+#legacy-history-list label input { grid-row: span 2; width: 16px; height: 16px; margin: 0; }
+#legacy-history-list label span { overflow-wrap: anywhere; }
+#legacy-history-list label small { color: #617468; }

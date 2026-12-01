@@ -102,6 +102,7 @@
     <p id="desktop-key-progress" role="status" aria-live="polite"></p>
     <div class="config-footer key-access-actions">
       <button type="button" class="primary" id="key-library-entry">已保存的 Key</button>
+      <button type="button" class="key-secondary" id="legacy-history-entry" hidden>恢复旧会话</button>
       <button type="button" class="key-secondary" id="desktop-key-replace" hidden>更换 Key</button>
       <button type="button" class="key-secondary" id="desktop-key-refresh" hidden>刷新模型</button>
       <button type="button" class="key-secondary" id="desktop-key-disable" hidden>停用接入</button>
@@ -109,6 +110,14 @@
       <button type="button" class="primary" id="desktop-key-resume" hidden>重新启用</button>
       <button type="button" class="primary" id="desktop-key-open" disabled hidden>打开 Claude Desktop</button>
     </div>
+  </form>
+</dialog>
+<dialog id="legacy-history-dialog" class="config-dialog" aria-labelledby="legacy-history-title">
+  <header class="titlebar"><span class="app-name" id="legacy-history-title">恢复旧会话</span><button type="button" class="close" id="legacy-history-close" aria-label="关闭">×</button></header>
+  <form id="legacy-history-form" class="config-body">
+    <p class="config-description">选择要在当前 Claude Desktop 中显示的旧会话。原文件会保留在这台电脑上。</p>
+    <div id="legacy-history-list" role="group" aria-label="可恢复的会话"></div>
+    <div class="config-footer"><span id="legacy-history-status" role="status"></span><button type="submit" id="legacy-history-restore" class="primary" disabled>恢复选中会话</button></div>
   </form>
 </dialog>
 <dialog id="ip-policy-dialog" class="config-dialog" aria-labelledby="ip-policy-title"><header class="titlebar"><span class="app-name" id="ip-policy-title">出入口 IP 设置</span><button class="close" id="close-ip-policy" aria-label="关闭出入口设置"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header><form id="ip-policy-form" class="config-body"><h2>入口与出口，各司其职。</h2><p class="config-description">从服务器检测到的地址中选择，不支持手动输入。</p><div class="ip-choice-field"><label id="ingress-ip-label" for="ingress-ip-trigger">入口 IP</label><div class="ip-picker" data-ip-picker="ingress-ip-input"><select id="ingress-ip-input" hidden tabindex="-1" aria-hidden="true"></select></div></div><div class="ip-choice-field"><label id="egress-ip-label" for="egress-ip-trigger">出口 IP</label><div class="ip-picker" data-ip-picker="egress-ip-input"><select id="egress-ip-input" hidden tabindex="-1" aria-hidden="true"></select></div></div><label class="policy-toggle"><input type="checkbox" id="lock-ingress"><span>锁定入口接入<small>管理连接仅通过指定的入口 IP。</small></span></label><label class="policy-toggle"><input type="checkbox" id="lock-egress"><span>固定住宅出口</span></label><div class="config-footer"><span id="ip-policy-hint">保存前验证入口与真实出口，失败自动回退。</span><button class="primary" type="submit">保存设置</button></div></form></dialog>

@@ -571,6 +571,9 @@ public sealed class MainWindow : Window
             case "desktopKey.status":
                 return await KeyAccess.RestoreAsync(lifetime.Token,
                     interactive:args.TryGetProperty("interactive",out var interactive)&&interactive.ValueKind==JsonValueKind.True);
+            case "desktopKey.legacySessions": return await KeyAccess.LegacyHistoryAsync(null, [], lifetime.Token);
+            case "desktopKey.restoreLegacySessions":
+                return await KeyAccess.LegacyHistoryAsync(Read("context"), args.GetProperty("ids").Deserialize<string[]>() ?? [], lifetime.Token);
             case "desktopKey.list": return await KeyAccess.ListKeysAsync(lifetime.Token);
             case "desktopKey.websiteTrial":
                 return await KeyAccess.ImportWebsiteTrialAsync(Read("code"),lifetime.Token);

@@ -100,7 +100,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         'remote-folder-dialog':[460,435],'operation-log-dialog':[540,425],
         'claude-desktop-dialog':[450,470],'gateway-repair-dialog':[450,420],'cloud-remote-dialog':[470,445],
         'advanced-dialog':[355,235],'resolution-dialog':[355,305],'desktop-credentials-dialog':[382,340],
-        'create-folder-dialog':[380,250],'desktop-key-dialog':[360,190],'key-list-dialog':[480,265],
+        'create-folder-dialog':[380,250],'desktop-key-dialog':[360,190],'key-list-dialog':[480,265],'legacy-history-dialog':[490,390],
         'app-message-dialog':[400,300]
       };
       const observer=new MutationObserver(()=>{
@@ -1480,6 +1480,71 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(error){keyMessage.textContent=error.message;}
       finally{lockLibrary(false);}
     };
+    const legacyEntry = $('#legacy-history-entry'), legacyDialog = $('#legacy-history-dialog');
+    const legacyList = $('#legacy-history-list'), legacySubmit = $('#legacy-history-restore');
+    const legacyStatus = $('#legacy-history-status');
+    let legacyListing, legacyRequest = 0, restoringLegacy = false;
+
+    async function readLegacyHistory() {
+      const request = ++legacyRequest;
+      legacyEntry.hidden = true;
+      legacyListing = null;
+      try {
+        const listing = await native('desktopKey.legacySessions');
+        if (request !== legacyRequest || !keyDialog.open) return;
+        legacyListing = listing;
+        legacyEntry.hidden = !listing?.sessions?.length;
+      } catch (error) {
+        if (request === legacyRequest && legacyDialog.open) legacyStatus.textContent = error.message;
+      }
+    }
+
+    function renderLegacyList() {
+      const labels = (legacyListing?.sessions || []).map(row => {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        input.type = 'checkbox'; input.value = row.id;
+        const title = document.createElement('span');
+        title.textContent = row.title;
+        const date = document.createElement('small');
+        date.textContent = new Date(row.modified).toLocaleString();
+        label.append(input, title, date);
+        return label;
+      });
+      legacyList.replaceChildren(...labels);
+      legacySubmit.disabled = true;
+    }
+    legacyEntry.onclick = () => {
+      renderLegacyList();
+      legacyStatus.textContent = '';
+      legacyDialog.showModal();
+    };
+    legacyList.onchange = () => { legacySubmit.disabled = !legacyList.querySelector(':checked'); };
+    $('#legacy-history-close').onclick = () => { if (!restoringLegacy) legacyDialog.close(); };
+    legacyDialog.addEventListener('cancel', event => { if (restoringLegacy) event.preventDefault(); });
+    keyDialog.addEventListener('close', () => {
+      ++legacyRequest; legacyListing = null; legacyEntry.hidden = true;
+    });
+    $('#legacy-history-form').onsubmit = async event => {
+      event.preventDefault();
+      const ids = [...legacyList.querySelectorAll(':checked')].map(input => input.value);
+      if (!ids.length || restoringLegacy || !legacyListing?.context) return;
+      restoringLegacy = true;
+      legacySubmit.disabled = true;
+      legacyList.inert = true;
+      try {
+        const result = await native('desktopKey.restoreLegacySessions', {context:legacyListing.context, ids});
+        legacyStatus.textContent = '已恢复 ' + result.restored + ' 个。' +
+          (result.skipped ? '另有 ' + result.skipped + ' 个已存在或暂时无法读取。' : '') +
+          (result.restored ? '重新打开 Claude Desktop 后可查看。' : '');
+      } catch (error) { legacyStatus.textContent = error.message; }
+      finally {
+        await readLegacyHistory();
+        renderLegacyList();
+        legacyList.inert = false;
+        restoringLegacy = false;
+      }
+    };
     $('#api-manage-key').onclick=()=>{
       keyDialog.showModal();void keyAction('status',{interactive:true});
     };
@@ -1554,7 +1619,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(op==='disable'&&!keyState.unbindPending&&!apiScreen.hidden){keyDialog.close();closeApiAccess();}
       }catch(error){
         keyProgress.textContent=error.message;
-      }finally{keyBusy=false;renderKey();}
+      }finally{keyBusy=false;renderKey();if(keyDialog.open)void readLegacyHistory();}
     }
     for(const id of ['desktop-key-login','desktop-key-settings','desktop-key-workspace']){
       const button=$('#'+id);button.hidden=false;

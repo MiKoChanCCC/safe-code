@@ -277,6 +277,9 @@ internal sealed class MacBackend : IDisposable
                 return new{configured=File.Exists(Path.Combine(directory,"desktop-key.state")),running=false};
             case "desktopKey.status":
                 return await RestoreKeyAccessAsync(Flag("interactive"),ct);
+            case "desktopKey.legacySessions": return await KeyAccess().LegacyHistoryAsync(null, [], ct);
+            case "desktopKey.restoreLegacySessions":
+                return await KeyAccess().LegacyHistoryAsync(Read("context"), args.GetProperty("ids").Deserialize<string[]>() ?? [], ct);
             case "desktopKey.list": return await KeyAccess().ListKeysAsync(ct);
             case "desktopKey.websiteTrial":
                 return await KeyAccess().ImportWebsiteTrialAsync(Read("code"),ct);

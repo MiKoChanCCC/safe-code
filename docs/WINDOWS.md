@@ -35,6 +35,8 @@
 
 双击桌面图标或从官网打开试用，都可以显示当前 Windows 会话中的 Safe Code 窗口。配置 Claude Desktop 需要写入受保护的策略时，Windows 会弹出用户账户控制提示，请用当前账户确认。取消后可从接入流程重试。若电脑由组织管理且仍拒绝写入，请联系管理员检查策略权限。
 
+如果升级 Claude Desktop 后旧会话从列表消失，可在「API Key 接入」窗口查看「恢复旧会话」。当前账户的旧默认组织目录中有可恢复记录时才会显示这个按钮。勾选需要的会话并恢复，再重新打开 Claude Desktop。操作保留旧目录中的原文件，也会跳过当前列表中已存在的记录。
+
 ## 更新和反馈
 
 打开「更新与反馈」可检查版本、提交反馈，以及选择是否启用基础使用统计和匿名功能诊断。这两项默认关闭。[在线更新](https://github.com/Muchuaner/safe-code/blob/main/docs/UPDATES.md) · [匿名功能诊断](https://github.com/Muchuaner/safe-code/blob/main/docs/DIAGNOSTICS.md)
