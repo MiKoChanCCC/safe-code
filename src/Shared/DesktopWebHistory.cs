@@ -20,7 +20,7 @@ internal static class DesktopWebHistory
     private sealed record Entry(string Stamp, string Cwd);
     private sealed record Pending(string Project, string Scope, string Session, string Title, long Updated, Entry Entry);
     private sealed class HistoryAuthorizationException() : HttpRequestException(
-        "CloudCLI 网页授权不可用。请联系网关管理员检查 CloudCLI 网页登录设置。",null,HttpStatusCode.ServiceUnavailable);
+        "CloudCLI 网页授权不可用。请签发 Key 的网关管理员在 Safe Code「网关设置」核对 CloudCLI 网页账号授权。",null,HttpStatusCode.ServiceUnavailable);
 
     internal static async Task SyncFollowupsAsync(HttpClient gateway, string userData, string? organization,
                                                   CancellationToken ct)
@@ -386,6 +386,7 @@ internal static class DesktopWebHistory
             tracked.TryAdd(scope, entry with { Stamp = "" });
         DesktopKeyAccess.WriteProfileFile(manifest, JsonSerializer.SerializeToUtf8Bytes(tracked));
         var retry = new System.Collections.Concurrent.ConcurrentBag<string>();
+        HttpRequestException? exportFailure = null;
         await Parallel.ForEachAsync(pending, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
             async (row, token) =>
             {
@@ -400,8 +401,15 @@ internal static class DesktopWebHistory
                     WriteSession(root, staging, row, messages, fallbackModel);
                     if (messages.GetArrayLength() == 0) retry.Add(row.Scope);
                 }
-                catch (HttpRequestException error) when (CanDeferSession(error,token)) { retry.Add(row.Scope); }
+                catch (HttpRequestException error) when (CanDeferSession(error,token))
+                {
+                    retry.Add(row.Scope);
+                    if (error.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+                        Interlocked.CompareExchange(ref exportFailure,error,null);
+                }
             });
+        bool allDeferred = exportFailure != null && retry.Count == pending.Count;
+        if (allDeferred) partial = true;
         // A missing, unfinished or temporarily unreadable transcript is eligible for the next sync.
         foreach (var scope in retry) next[scope] = next[scope] with { Stamp = "" };
         if (source is not null || partial)
@@ -429,6 +437,9 @@ internal static class DesktopWebHistory
         }
         DesktopKeyAccess.WriteProfileFile(projectManifest, JsonSerializer.SerializeToUtf8Bytes(folders));
         DesktopKeyAccess.WriteProfileFile(manifest, JsonSerializer.SerializeToUtf8Bytes(next));
+        if (allDeferred)
+            throw new HttpRequestException("本次需要更新的会话均未读到，已保留原历史。"+exportFailure!.Message,
+                                          exportFailure,exportFailure.StatusCode);
     }
 
     private static bool IsPartial(JsonElement index) =>
@@ -662,12 +673,24 @@ internal static class DesktopWebHistory
                     await response.Content.LoadIntoBufferAsync(ResponseLimit,ct);
                     return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
                 }
-                if (response.StatusCode == HttpStatusCode.ServiceUnavailable &&
-                    (await DesktopKeyAccess.GatewayErrorDetailsAsync(response,ct)).Code=="cloudcli_web_auth_unavailable")
-                    throw new HistoryAuthorizationException();
-                if (attempt == 3 || response.StatusCode is not
+                var status = response.StatusCode;
+                var code = status is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
+                    ? (await DesktopKeyAccess.GatewayErrorDetailsAsync(response,ct)).Code : null;
+                if (code == "cloudcli_web_auth_unavailable") throw new HistoryAuthorizationException();
+                if (attempt == 3 || status is not
                     (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
-                    throw new HttpRequestException($"CloudCLI 历史同步失败（HTTP {(int)response.StatusCode}）。", null, response.StatusCode);
+                {
+                    var detail = code switch
+                    {
+                        "device_offline" => "请先在本机 SafeCode 恢复设备连接，再同步历史。",
+                        "cloudcli_not_configured" => "请签发 Key 的网关管理员配置 CloudCLI 服务。",
+                        "cloudcli_history_read_failed" => "请网关管理员检查 CloudCLI 的历史索引和会话读取日志。",
+                        _ when status is HttpStatusCode.ServiceUnavailable or HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout
+                            => "请签发 Key 的网关管理员检查 CloudCLI 服务、网页授权和历史读取日志。",
+                        _ => ""
+                    };
+                    throw new HttpRequestException($"CloudCLI 历史同步失败（HTTP {(int)status}）。"+detail, null, status);
+                }
             }
             catch (HttpRequestException error) when (attempt < 3 && !ct.IsCancellationRequested &&
                 error.StatusCode == null && error.HttpRequestError != HttpRequestError.SecureConnectionError) { }

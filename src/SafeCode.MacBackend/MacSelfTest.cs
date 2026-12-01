@@ -200,6 +200,7 @@ internal static class MacSelfTest
         Console.WriteLine("MAC_HISTORY_RETRIES_TRANSIENT_READS_OK");
         CheckMirroredHistoryMigration();
         CheckColdLaunchRecoveredTurn();
+        await CheckDeviceRecoveryAsync();
         await CheckHistoryPrefetchAsync();
         await CheckPartialHistoryAsync();
         await CheckKeyHistoryAsync();
@@ -318,6 +319,54 @@ internal static class MacSelfTest
         public void Dispose() => Directory.Delete(Path,true);
     }
 
+    private sealed class DeviceRecoveryFixture(string code, bool stillOffline) : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            if (request.Headers.GetValues("X-SafeCode-Desktop-Turn").Single() != "fixture-turn" ||
+                await request.Content!.ReadAsStringAsync(ct) != "same request bytes")
+                throw new Exception("重连后的请求内容或回合标识有变化。");
+            if (Calls == 2 && !stillOffline) return new HttpResponseMessage(HttpStatusCode.OK);
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new { error = new { code } }))
+            };
+        }
+    }
+
+    private static async Task CheckDeviceRecoveryAsync()
+    {
+        foreach (var (code,renewFails,stillOffline,expectedRequests) in new[]
+        {
+            ("device_offline",false,false,2), ("device_offline",true,false,1),
+            ("device_offline",false,true,2), ("device_state_unavailable",false,false,1)
+        })
+        {
+            using var handler = new DeviceRecoveryFixture(code,stillOffline);
+            using var client = new HttpClient(handler);
+            int checks = 0;
+            var device = new DesktopKeyAccess.DevicePath(() => null,(force,ct) =>
+            {
+                if (!force) throw new Exception("设备离线后的重连未强制验证。");
+                checks++;
+                return renewFails ? Task.FromException(new IOException("fixture offline")) : Task.CompletedTask;
+            });
+            using var body = new MemoryStream("same request bytes"u8.ToArray());
+            using var request = new HttpRequestMessage(HttpMethod.Post,"https://fixture.invalid/v1/messages");
+            request.Content = new StreamContent(body);
+            request.Headers.Add("X-SafeCode-Desktop-Turn","fixture-turn");
+            using var response = await DesktopKeyAccess.SendWithDeviceRecoveryAsync(client,request,
+                new DesktopKeyAccess.RelayConnection(device,null),body,CancellationToken.None);
+            bool success = expectedRequests == 2 && !stillOffline;
+            if (handler.Calls != expectedRequests || checks != (code=="device_offline"?1:0) ||
+                response.IsSuccessStatusCode != success)
+                throw new Exception("设备回连后错误地重发了请求或丢失了网关结果。");
+        }
+        Console.WriteLine("DEVICE_OFFLINE_EXACT_RETRY_OK");
+    }
+
     private sealed class HistoryRetryFixture : HttpMessageHandler
     {
         private int attempts;
@@ -408,6 +457,16 @@ internal static class MacSelfTest
         await Sync();
         var prior=await File.ReadAllBytesAsync(Record(fixture.Scopes[0]));
         File.Delete(Path.Combine(sessionRoot,"safecode-web-projects.json"));
+        fixture.Phase=4;
+        try
+        {
+            await Sync();
+            throw new Exception("所有会话读取失败时仍报告同步成功。");
+        }
+        catch(HttpRequestException error) when(error.StatusCode==HttpStatusCode.ServiceUnavailable &&
+            error.Message.Contains("历史索引",StringComparison.Ordinal)) { }
+        if(!File.ReadAllBytes(Record(fixture.Scopes[0])).SequenceEqual(prior))
+            throw new Exception("所有会话暂不可读时清除了原有历史。");
         fixture.Phase=1;
         await Sync();
         if(!Directory.Exists(previousProject) || !File.ReadAllBytes(Record(fixture.Scopes[0])).SequenceEqual(prior)
@@ -459,6 +518,8 @@ internal static class MacSelfTest
             else
             {
                 int index=Array.IndexOf(sessions,path.Split('/')[^1]);
+                if(Phase==4) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                    {Content=new StringContent("""{"error":{"code":"cloudcli_history_read_failed"}}""")});
                 if(Phase==1 && index==2) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
                 body=new {scope=Scopes[index],messages=new[]{new {role="assistant",kind="text",content="Stored fixture"}}};
             }
@@ -484,6 +545,16 @@ internal static class MacSelfTest
                 : Results.Json(new {data=new[]{new {id=model}}}));
         gateway.MapGet("/v1/models",()=>new {data=new[]{new {id="claude-fixture"}}});
         gateway.MapPost("/v1/cloudcli/messages", () => Results.StatusCode(503));
+        bool confirmRevoke=false;
+        int revokeAttempts=0;
+        gateway.MapPost("/v1/device-control",async (HttpRequest request) =>
+        {
+            using var body=await JsonDocument.ParseAsync(request.Body);
+            if (body.RootElement.GetProperty("action").GetString()!="revoke") return Results.NotFound();
+            if (body.RootElement.GetProperty("deviceProof").GetString()!="fixture-binding-proof") return Results.Forbid();
+            revokeAttempts++;
+            return Results.Json(new {revoked=confirmRevoke});
+        });
         await gateway.StartAsync();
         string directory=Directory.CreateTempSubdirectory("safecode-key-history-").FullName;
         try
@@ -630,7 +701,43 @@ internal static class MacSelfTest
             if (sharedTranscript==null || sharedTranscript==oldTranscript ||
                 File.ReadAllText(sharedTranscript)!="fixture transcript" || !File.ReadAllBytes(oldRecord).SequenceEqual(original))
                 throw new Exception("迁移桌面历史后，原档或已暂存记录丢失。");
-            await access.DisableAsync(deadline.Token);
+            string keyList = Path.Combine(directory,"desktop-key-list.state");
+            var validList = File.ReadAllBytes(keyList);
+            var damagedList = validList.ToArray();
+            damagedList[^1] ^= 1;
+            File.WriteAllBytes(keyList,damagedList);
+            string statePath=Path.Combine(directory,"desktop-key.state");
+            var state=JsonNode.Parse(LocalSecrets.Unprotect(File.ReadAllBytes(statePath)))!.AsObject();
+            state["device"]=JsonSerializer.SerializeToNode(new DesktopKeyAccess.DeviceBinding(
+                "fixture-device","fixture-binding-proof","fixture-alias",12345,"fixture-public"),json);
+            File.WriteAllBytes(statePath,LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(state)));
+            // Older installs may not yet have the separate history namespace marker.
+            File.Delete(Path.Combine(directory,"desktop-history-organization"));
+            try
+            {
+                await access.DisableAsync(deadline.Token);
+                if (!access.Configured || revokeAttempts!=1 || !File.ReadAllBytes(keyList).SequenceEqual(damagedList))
+                    throw new Exception("网关没有确认解绑时丢失了本机绑定。");
+                var malformedList=LocalSecrets.Protect("{"u8.ToArray());
+                File.WriteAllBytes(keyList,malformedList);
+                var pending=JsonNode.Parse(LocalSecrets.Unprotect(File.ReadAllBytes(statePath)))!.AsObject();
+                var remote=pending["remote"]!.AsObject();
+                var originalPin=remote["pin"]!.GetValue<string>();
+                remote["pin"]=new string('0',64);
+                File.WriteAllBytes(statePath,LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(pending)));
+                var failed=JsonSerializer.SerializeToElement(await access.DisableAsync(deadline.Token),json);
+                if(!failed.GetProperty("unbindPending").GetBoolean() || !failed.GetProperty("error").GetString()!.Contains("TLS") ||
+                   revokeAttempts!=1 || !File.ReadAllBytes(keyList).SequenceEqual(malformedList))
+                    throw new Exception("证书不匹配时未准确保留并说明待解绑状态。");
+                remote["pin"]=originalPin;
+                File.WriteAllBytes(statePath,LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(pending)));
+                confirmRevoke=true;
+                await access.DisableAsync(deadline.Token);
+                if (revokeAttempts!=2 || access.Configured || !File.ReadAllBytes(keyList).SequenceEqual(malformedList))
+                    throw new Exception("损坏的旧 Key 列表阻塞了解绑，或其密文遭到了改写。");
+            }
+            finally { File.WriteAllBytes(keyList,validList); }
+            Console.WriteLine("DAMAGED_KEY_LIST_UNLINK_OK");
             await access.EnableAsync(Encode(second),deadline.Token);
             var secondHistory=CurrentHistory();
             if(secondHistory!=firstHistory || !File.Exists(sharedRecord))

@@ -1,3 +1,7 @@
+using System.Buffers.Binary;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using Renci.SshNet.Messages.Transport;
@@ -19,8 +23,11 @@ public sealed partial class SshSession
             var pin = trustedKey;
             if (connection == null || pin == null)
                 throw new InvalidOperationException("请先连接并验证服务器身份。");
-            tunnel = cloudCliForward ??= new CloudCliForward(() =>
-                NewPinnedConnection(connection ?? throw new ObjectDisposedException(nameof(SshSession)), pin));
+            var settings = connection;
+            string origin = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"{settings.Host.ToLowerInvariant()}:{settings.Port}|{Fingerprint}|{settings.Username}")));
+            tunnel = cloudCliForward ??= new CloudCliForward(Path.Combine(dataDirectory, "cloudcli-browser-ports"), origin, () =>
+                NewPinnedConnection(settings, pin));
         }
         return tunnel.OpenAsync(ct);
     }
@@ -37,7 +44,7 @@ public sealed partial class SshSession
         tunnel?.Dispose();
     }
 
-    private sealed class CloudCliForward(Func<SshClient> newConnection) : IDisposable
+    private sealed class CloudCliForward(string portDirectory, string origin, Func<SshClient> newConnection) : IDisposable
     {
         private readonly object state = new();
         private readonly SemaphoreSlim changes = new(1, 1);
@@ -78,9 +85,7 @@ public sealed partial class SshSession
             {
                 await next.ConnectAsync(deadline.Token).ConfigureAwait(false);
                 // Keep the same browser origin when the dedicated connection needs recovery.
-                listener = new ForwardedPortLocal("127.0.0.1", browserPort, "127.0.0.1", 3001);
-                next.AddForwardedPort(listener);
-                await Task.Run(listener.Start, deadline.Token).ConfigureAwait(false);
+                listener = await Task.Run(() => OpenListener(next, deadline.Token), deadline.Token).ConfigureAwait(false);
                 lock (state)
                 {
                     deadline.Token.ThrowIfCancellationRequested();
@@ -95,6 +100,66 @@ public sealed partial class SshSession
                 DisposeMountResource(next);
                 throw;
             }
+        }
+
+        private ForwardedPortLocal OpenListener(SshClient client, CancellationToken ct)
+        {
+            Directory.CreateDirectory(portDirectory);
+            string savedPath = Path.Combine(portDirectory, origin);
+            uint savedPort = browserPort;
+            if (savedPort == 0 && File.Exists(savedPath) &&
+                (!uint.TryParse(File.ReadAllText(savedPath), out savedPort) || savedPort is <41000 or >=45000))
+                throw new IOException("CloudCLI 网页的本地端口记录无效。");
+            uint offset = BinaryPrimitives.ReadUInt32BigEndian(Convert.FromHexString(origin)) % 4000;
+            for (uint i = 0; i < 4000; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                uint port = savedPort != 0 ? savedPort : 41000 + (offset + i) % 4000;
+                string number = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (!Claim(Path.Combine(portDirectory, number), origin))
+                {
+                    if (savedPort != 0) throw new IOException("CloudCLI 网页的本地端口已分配给其他服务器。");
+                    continue;
+                }
+                var candidate = new ForwardedPortLocal("127.0.0.1", port, "127.0.0.1", 3001);
+                try
+                {
+                    client.AddForwardedPort(candidate);
+                    candidate.Start();
+                    if (!Claim(savedPath, number))
+                        throw new IOException("另一个 SafeCode 窗口正在打开该服务器的 CloudCLI 网页。");
+                    return candidate;
+                }
+                catch (SocketException error) when (savedPort == 0 &&
+                    error.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+                {
+                    client.RemoveForwardedPort(candidate);
+                    candidate.Dispose();
+                }
+                catch
+                {
+                    candidate.Dispose();
+                    throw;
+                }
+            }
+            throw new IOException("本机没有可用于 CloudCLI 网页的空闲端口。");
+        }
+
+        // Each origin owns its browser storage even while its tunnel is closed.
+        private static bool Claim(string path, string value)
+        {
+            if (!File.Exists(path))
+            {
+                string temporary = path + "." + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.WriteAllText(temporary, value);
+                    try { File.Move(temporary, path); }
+                    catch (IOException) when (File.Exists(path)) { }
+                }
+                finally { File.Delete(temporary); }
+            }
+            return File.ReadAllText(path) == value;
         }
 
         private async Task RecoverAsync()

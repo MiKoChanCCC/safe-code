@@ -565,7 +565,7 @@ def inspect():
     statuses={
       'account':account_ok and bool(a.get('hostname')) and a['hostname']==os.uname().nodename,
       'localization':localized,
-      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and active('xrdp') and desktop_listener,
+      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and desktop_listener and active('xrdp') and active('xrdp-sesman'),
       'chrome':bool(version('/usr/bin/google-chrome-stable')),
       'input':pinyin and (h/INPUT_AUTOSTART).exists(),
       'claude':'Claude Code' in version(h/'.local/bin/claude'),
@@ -717,8 +717,8 @@ def setup_desktop(options):
     write(config,text)
     setup_xsession();run(['usermod','-aG','ssl-cert','xrdp'])
     user_write('.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml','<?xml version="1.0"?><channel name="xfwm4" version="1.0"><property name="general" type="empty"><property name="use_compositing" type="bool" value="false"/></property></channel>')
-    run(['systemctl','enable','xrdp']);run(['systemctl','restart','xrdp'])
-    if not active('xrdp'):raise RuntimeError('xrdp 启动失败，请检查系统日志。')
+    run(['systemctl','enable','xrdp']);run(['systemctl','start','xrdp-sesman']);run(['systemctl','restart','xrdp'])
+    require_desktop_services()
     log('XFCE 与 xrdp 已就绪。RDP 仅监听回环地址，通过 SSH 连接。')
 
 RDP_PORT=3389
@@ -849,9 +849,14 @@ def read_public_desktop_credentials(options):
     credentials=read_config() or {}
     return {**public_desktop_endpoint(public,credentials),'password':credentials.get('password') or None}
 
-def read_public_desktop(options):
+def require_desktop_services():
     if not active('xrdp'):
         raise RuntimeError('请先安装虚拟桌面并启动 xrdp。')
+    if not active('xrdp-sesman'):
+        raise RuntimeError('远程桌面会话服务 xrdp-sesman 未运行，无法登录桌面。请在服务器上检查该服务。')
+
+def read_public_desktop(options):
+    require_desktop_services()
     config=XRDP_CONFIG.read_text()
     ports=xrdp_port_settings(config)
     if ports=={RDP_LOOPBACK}:
@@ -881,8 +886,7 @@ def prepare_public_desktop(options):
 
 def setup_public_desktop(options):
     credentials=account()
-    if not active('xrdp'):
-        raise RuntimeError('请先安装虚拟桌面并启动 xrdp。')
+    require_desktop_services()
     sesman=Path('/etc/xrdp/sesman.ini').read_text()
     if not re.search(r'(?mi)^AllowRootLogin[ \t]*=[ \t]*false[ \t]*$',sesman):
         raise RuntimeError('请先在 xrdp 中禁止 root 登录。')
@@ -1893,6 +1897,7 @@ def install_safe_code_api(entry, command, options, work_python):
                     (path/name).chmod(0o644)
                 configure = [*work_python,'-B',str(path/'configure_cloudcli.py')]
                 config_path = work_home/'.config/safe-code/cloudcli-gateway.json'
+                needs_websocket = bool(login)
                 if CLOUD_UNIT.is_file() or not config_path.is_file():
                     if CLOUD_UNIT.is_file():
                         environment = run(['systemctl','show','-p','Environment','--value',CLOUD_UNIT.name],timeout=8)
@@ -1916,10 +1921,17 @@ def install_safe_code_api(entry, command, options, work_python):
                             raise RuntimeError('未能访问 CloudCLI 本机授权接口，请检查服务与监听端口。')
                     credentials['allowRegister'] = CLOUD_UNIT.is_file()
                     pending = config_path.with_name('cloudcli-gateway-onboarding.json')
-                    if (not key and (login or json.loads(probe.stdout)['needsSetup'] or pending.is_file())
-                        and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode):
-                        apt(['python3-websocket'])
-                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE)],
+                    needs_websocket = needs_websocket or (not key and (json.loads(probe.stdout)['needsSetup'] or pending.is_file()))
+                if needs_websocket and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode:
+                    apt(['python3-websocket'])
+                    run([*work_python,'-I','-c','import websocket'],timeout=5)
+                backup_args = []
+                if upgrading:
+                    rollback_dir = path/'rollback'
+                    rollback_dir.mkdir(mode=0o700)
+                    os.chown(rollback_dir,entry.pw_uid,entry.pw_gid)
+                    backup_args = [str(rollback_dir/'previous.json')]
+                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE),*backup_args],
                     stdin=json.dumps(credentials),timeout=40).stdout)
                 if checked.get('error'):
                     raise ValueError(checked['error'])
@@ -1928,9 +1940,12 @@ def install_safe_code_api(entry, command, options, work_python):
                             if checked.get('cloudcliLoginRequired') else {})}
                 bind = checked['bind']
                 created = checked.get('created')
+                updated = checked.get('updated')
                 generated = checked.get('cloudcliAccount')
                 def rollback_config():
-                    if created:
+                    if updated:
+                        run([*configure,'--rollback-public-gateway',updated,*backup_args],timeout=8)
+                    elif created:
                         run([*configure,'--rollback-public-gateway',created],timeout=8)
                 def installed(state):
                     if generated:
@@ -1943,9 +1958,12 @@ def install_safe_code_api(entry, command, options, work_python):
                             pass
                     return state
                 if upgrading:
-                    if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                    try:
+                        if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                            raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                    except (OSError,RuntimeError,subprocess.TimeoutExpired):
                         rollback_config()
-                        raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                        raise
                     return installed(upgrade_safe_code_api(command, Path(folder), rollback_config, entry))
                 try:
                     run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
@@ -2088,16 +2106,42 @@ def mount_client(options):
     if not re.fullmatch('[a-f0-9]{20}',client):raise OperationError('invalid_argument','挂载客户端标识无效。')
     return client
 
+def recorded_mounts(client,previous):
+    aliases=previous.get('aliases',[]);urls=previous.get('urls',[]);paths=previous.get('paths',[])
+    if not aliases and not paths:return []
+    targets=previous.get('targets')
+    if targets is None:
+        # Older complete records preserve order. Partial records need the saved project paths.
+        targets=paths if len(paths)==len(aliases) else mount_project_paths(client,aliases,{})[0]
+    if len(targets)!=len(aliases) or len(aliases)!=len(urls) or len(set(targets))!=len(targets) or not set(paths).issubset(targets):
+        raise OperationError('mount_target_invalid','挂载记录不完整，无法确认目录对应的文件通道。请检查现有挂载。')
+    return list(zip(aliases,targets,urls))
+
 def remove_mounts(options):
     client=mount_client(options);record=STATE/('mount-'+client+'.json')
     if not record.exists():return {'clientId':client,'paths':[]}
     previous=json.loads(record.read_text())
-    for target in reversed(previous.get('paths',[])):
-        if os.path.ismount(target):
-            log('同步并卸载目录：'+target)
-            completed=subprocess.run(['umount',target],capture_output=True,text=True,timeout=90)
-            if completed.returncode:raise RuntimeError('目录仍在使用，未关闭文件通道：'+target+'；'+completed.stderr[-400:])
-    for alias,destination in zip(previous.get('aliases',[]),previous.get('paths',[])):
+    rows=recorded_mounts(client,previous)
+    attempted=[]
+    try:
+        for _,target,url in reversed(rows):
+            if target in previous.get('paths',[]) and os.path.ismount(target):
+                log('同步并卸载目录：'+target)
+                attempted.append((target,url))
+                completed=subprocess.run(['umount',target],capture_output=True,text=True,timeout=90)
+                if completed.returncode:raise RuntimeError('无法卸载目录 '+target+'。若目录正在使用，请关闭占用它的文件或终端后重试。'+completed.stderr[-400:])
+    except (OSError,RuntimeError,subprocess.TimeoutExpired) as error:
+        failed=[]
+        for target,url in reversed(attempted):
+            try:
+                if not os.path.ismount(target):
+                    owner=pwd.getpwnam(account()['username'])
+                    mount_davfs(target,url,STATE/('mount-'+client)/'davfs2.conf',owner.pw_uid,owner.pw_gid)
+            except Exception:
+                failed.append(target)
+        if failed:raise RuntimeError(str(error)+'；部分目录尚待恢复：'+'、'.join(failed)) from error
+        raise
+    for alias,destination,_ in rows:
         try:user_files('remove_alias',str(Path(alias).relative_to(home())),destination=destination)
         except Exception:log('用户已修改目录入口，保留该入口，不执行管理员删除。')
     secrets_file=SECRETS_PATH
@@ -2142,18 +2186,20 @@ def restore_mounts(client,previous,secret_lines):
     aliases=previous.get('aliases',[]);urls=previous.get('urls',[])
     if len(aliases)!=len(urls):return False
     record=STATE/('mount-'+client+'.json')
-    write(record,json.dumps({'paths':[],'urls':urls,'aliases':aliases}),0o600)
+    rows=recorded_mounts(client,previous)
+    targets=[target for _,target,_ in rows]
+    def save(paths):write(record,json.dumps({**previous,'paths':paths,'targets':targets}),0o600)
+    save([])
     write_mount_secrets(client,urls,extra=secret_lines)
     config=STATE/('mount-'+client)/'davfs2.conf'
     if not config.exists():return False
     entry=pwd.getpwnam(account()['username']);uid=entry.pw_uid;gid=entry.pw_gid
-    targets=previous.get('paths',[])
-    if len(targets)>len(aliases):return False
     mounted=[]
-    for target,url,alias in zip(targets,urls,aliases):
+    for alias,target,url in rows:
+        if target not in previous.get('paths',[]):continue
         target=Path(target);secure_root_directory(target,0o755)
         log('恢复原目录挂载：'+str(target));mount_davfs(str(target),url,config,uid,gid)
-        mounted.append(str(target));write(record,json.dumps({'paths':mounted,'urls':urls,'aliases':aliases}),0o600)
+        mounted.append(str(target));save(mounted)
         link_mount_alias(alias,str(target))
     return bool(mounted)
 
@@ -2177,7 +2223,9 @@ def apply_mounts(options,recover=False):
     aliases=[]
     previous_record=STATE/('mount-'+client+'.json')
     previous=json.loads(previous_record.read_text()) if previous_record.exists() else {}
-    previous_targets=dict(zip(previous.get('aliases',[]),previous.get('paths',[])))
+    reapply_missing=recover and not previous and options.get('reapplyIfMissing') is True
+    if reapply_missing:recover=False
+    previous_targets={alias:target for alias,target,_ in recorded_mounts(client,previous)}
     previous_secret_lines=mount_secret_lines(client,previous.get('urls',[])) if not recover else []
     log('正在检查服务器目录…')
     for mapping in mappings:
@@ -2193,6 +2241,10 @@ def apply_mounts(options,recover=False):
     if recover and (not previous or previous.get('aliases')!=aliases or not set(previous.get('paths',[])).issubset(set(targets))):raise OperationError('mount_target_invalid','原挂载记录不一致，已保留现有挂载，请检查后重新保存。')
     log('开始应用目录挂载配置…')
     existing_mounts=mounted_paths()
+    if reapply_missing and existing_mounts.intersection(targets):
+        raise OperationError('mount_target_invalid','挂载记录已丢失，但目录仍处于挂载状态。请先核对现有挂载。')
+    urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
+    if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
     # 先完成不会破坏旧挂载的目录、配置和 FUSE 检查，再卸载旧挂载。
     try:
         managed=Path('/mnt/safe-code');secure_root_directory(managed,0o755);managed=managed/a['username'];secure_root_directory(managed,0o755);managed=managed/client;secure_root_directory(managed,0o755)
@@ -2205,8 +2257,6 @@ def apply_mounts(options,recover=False):
     except OperationError:raise
     except Exception as error:raise OperationError('access_denied','创建目录挂载环境失败：'+str(error)) from error
     uid=pwd.getpwnam(a['username']).pw_uid;gid=pwd.getpwnam(a['username']).pw_gid
-    urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
-    if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
     old_removed=False
     if not recover:
         try:remove_mounts({'clientId':client,'syncProjects':False})
@@ -2217,17 +2267,21 @@ def apply_mounts(options,recover=False):
     try:
         if not recover:
             write_mount_secrets(client,urls,user,password)
-            write(record,json.dumps({'paths':[],'urls':urls,'aliases':aliases}),0o600)
+            write(record,json.dumps({'paths':[],'targets':targets,'urls':urls,'aliases':aliases}),0o600)
         for target,url,alias in zip(targets,urls,aliases):
-            if target in mounted:continue
+            if target in mounted:
+                link_mount_alias(alias,target)
+                continue
             target=Path(target)
             log('建立加密文件通道：'+str(target));mount_davfs(str(target),url,config,uid,gid)
-            mounted.append(str(target));write(record,json.dumps({'paths':[x for x in targets if x in mounted],'urls':urls,'aliases':aliases}),0o600)
+            mounted.append(str(target));write(record,json.dumps({'paths':[x for x in targets if x in mounted],'targets':targets,'urls':urls,'aliases':aliases}),0o600)
             link_mount_alias(alias,str(target))
+        if recover and previous.get('paths')!=targets:
+            write(record,json.dumps({'paths':targets,'targets':targets,'urls':urls,'aliases':aliases}),0o600)
         # Keep legacy m0/m1 paths after unmount too, so upgrading retains IDs.
         write(path_registry,json.dumps(remembered_paths),0o600)
         warning=sync_cloud_mount_projects()
-        return {'clientId':client,'paths':aliases,'managedPaths':mounted,'cloudWarning':warning}
+        return {'clientId':client,'paths':aliases,'managedPaths':targets,'cloudWarning':warning}
     except Exception as error:
         cleanup_error=None
         if not recover:
@@ -2347,6 +2401,9 @@ def main():
         result(socks_egress.probe(socks_egress.parse_proxy((request.get('options') or {}).get('proxyUrl'))));return
     if op=='desktop_public':result(prepare_public_desktop(request.get('options') or {}));return
     if op=='desktop_credentials':result(read_public_desktop_credentials(request.get('options') or {}));return
+    if op=='desktop_account':
+        require_desktop_services()
+        result(account());return
     if op=='account_info':result(account());return
     if op=='list_directories':result(list_directories(request.get('options') or {}));return
     if op=='create_directory':result(create_directory(request.get('options') or {}));return

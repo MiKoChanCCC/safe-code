@@ -414,6 +414,12 @@ def cloudcli_config(value):
             'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals}
 
 
+def cloudcli_requires_loopback(config):
+    questions = config.get('desktopQuestions') or {}
+    return bool(config.get('hostControl') or questions and
+                ('tokenFile' in questions or not config.get('desktopToolApprovals')))
+
+
 def valid_mac_workspace(value):
     return (isinstance(value, str) and value.startswith('/') and len(value.encode()) <= 4096
             and all(part not in ('', '.', '..') for part in value[1:].split('/'))
@@ -2616,6 +2622,7 @@ class CloudCliBackend:
                        'reply TEXT, created REAL NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS desktop_resume_receipts (scope TEXT PRIMARY KEY, '
                        'request TEXT NOT NULL, session TEXT NOT NULL, prompt TEXT NOT NULL, finished REAL NOT NULL)')
+            db.execute('CREATE INDEX IF NOT EXISTS desktop_resume_prompt ON desktop_resume_receipts(prompt)')
             db.execute('CREATE TABLE IF NOT EXISTS compact_receipts (scope TEXT PRIMARY KEY, history TEXT NOT NULL, '
                        'session TEXT NOT NULL, marker TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS request_operations (identity TEXT PRIMARY KEY, '
@@ -4110,27 +4117,33 @@ class CloudCliBackend:
 
     @staticmethod
     def confirmed_partial_history(db, namespace, partial_history):
-        # A final user message here is an explicitly interrupted turn whose reply was lost.
+        # A disconnect can leave the completed prompt with no assistant block or stop marker.
         missing = partial_history[-1]['role'] == 'user'
         text = None if missing else desktop_assistant_text(partial_history[-1])
-        if not missing and (not text or not text.strip()):
+        if not missing and text is None:
             return None
-        replies = db.execute('SELECT reply FROM requests WHERE scope=? AND reply IS NOT NULL LIMIT 2',
-                             (namespace,)).fetchall()
-        if len(replies) != 1:
-            return None
-        reply = json.loads(replies[0][0])
-        if not isinstance(reply, dict) or reply.get('stop_reason') != 'end_turn':
-            return None
-        complete = desktop_assistant_text(reply)
-        if not complete:
-            return None
-        if not missing and text.strip() not in ('Request failed', '请求失败'):
-            if len(text) >= len(complete) or not complete.startswith(text):
-                return None
-        # The caller verifies the reconstructed history against the same conversation's checkpoint.
+        visible_text = text.strip() if text else ''
         original = partial_history if missing else partial_history[:-1]
-        return history_signature([*original, reply], 'cloudcli')
+        receipts = db.execute('SELECT reply FROM requests WHERE scope=? AND reply IS NOT NULL', (namespace,))
+        matched = None
+        for (encoded,) in receipts:
+            reply = json.loads(encoded)
+            if not isinstance(reply, dict) or reply.get('stop_reason') != 'end_turn':
+                continue
+            complete = desktop_assistant_text(reply)
+            if not complete:
+                continue
+            if visible_text and visible_text.casefold().rstrip('.。') not in ('request failed', '请求失败'):
+                if len(text) >= len(complete) or not complete.startswith(text):
+                    continue
+            # Steering can leave multiple receipts. Accept only the reconstructed
+            # transcript that already has a checkpoint in this exact scope.
+            confirmed = history_signature([*original, reply], 'cloudcli')
+            if db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?', (namespace, confirmed)).fetchone():
+                if matched is not None and matched != confirmed:
+                    return None
+                matched = confirmed
+        return matched
 
     def imported_history_gap(self, session, messages):
         # Match a unique last web user message before transporting later desktop turns.
@@ -4245,7 +4258,29 @@ class CloudCliBackend:
                             return binding, None
                 raise CloudCliHistoryMismatch('No verified CloudCLI message anchor for this Desktop edit', 409)
             if position:
-                branch = self.desktop_branch_source(db, namespace, prefix, interrupted_prefixes)
+                alternatives = tuple(interrupted_prefixes) + ((legacy_prefix,) if legacy_prefix else ())
+                branch = self.desktop_branch_source(db, namespace, prefix, alternatives)
+                if branch is None and partial_history:
+                    # A fork may copy a truncated final answer from the Desktop
+                    # window. Match the original prompt receipt, then verify the
+                    # entire transcript and native fork anchors before dispatch.
+                    previous = partial_history if partial_history[-1]['role'] == 'user' else partial_history[:-1]
+                    if previous and previous[-1]['role'] == 'user':
+                        prompt = '\n'.join(SYSTEM_REMINDER.sub('', part['text']) for part in
+                                          blocks(previous[-1]['content']) if part.get('type') == 'text').strip()
+                        fingerprint = hashlib.sha256(prompt.encode()).hexdigest()
+                        sources = db.execute('SELECT scope FROM desktop_resume_receipts '
+                                             'WHERE scope LIKE ? AND scope!=? AND prompt=?',
+                                             (namespace.rsplit(':',1)[0]+':%', namespace, fingerprint))
+                        matches = set()
+                        for (source,) in sources:
+                            recovered = self.confirmed_partial_history(db, source, partial_history)
+                            if recovered:
+                                matches.add(recovered)
+                        if len(matches) == 1:
+                            branch = self.desktop_branch_source(db, namespace, matches.pop(), ())
+                            if branch is not None:
+                                return self.fork_desktop_branch(branch)
                 if branch is not None:
                     if self.legacy_tail_matches(db, branch, prefix, partial_history):
                         return branch[1:6], None
@@ -4304,14 +4339,14 @@ class CloudCliBackend:
         # a verified unchanged transcript accepts the edit as a normal send.
         return (users[-1].get('transcriptAnchorId') if users else None) == checkpoint[0]
 
-    def recover_tip(self, db, namespace, session):
+    def recover_tip(self, db, namespace, session, *, timeout=2):
         receipt = db.execute('SELECT fingerprint,dispatched,ended FROM anchor_receipts WHERE scope=? AND session=?',
                              (namespace,session)).fetchone()
         if receipt is None:
             return None
         # The terminal event can arrive just before CloudCLI publishes the user
         # record. Re-read history briefly without submitting the prompt again.
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + timeout
         while (remaining := deadline-time.monotonic()) > 0:
             anchor = self.resolve_turn_anchor(session, *receipt, timeout=remaining)
             if anchor:
@@ -4390,7 +4425,9 @@ class CloudCliBackend:
                 raise CloudCliError('The original CloudCLI conversation is still running', 409)
             if tip is None:
                 with closing(sqlite3.connect(self.path)) as db:
-                    tip = self.recover_tip(db,source_scope,source)
+                    # The native web index can lag the completed turn by several seconds.
+                    # Poll its read endpoint before issuing a single verified fork.
+                    tip = self.recover_tip(db,source_scope,source,timeout=12)
                 if tip is None:
                     raise CloudCliError('CloudCLI has not published the verified Desktop anchor',409)
             if anchor == '':
@@ -4416,8 +4453,24 @@ class CloudCliBackend:
             fork = result.get('data', {}).get('sessionId')
             if not isinstance(fork,str) or fork == source or not CLOUDCLI_SESSION_ID.fullmatch(fork):
                 raise CloudCliError('CloudCLI did not return a valid Desktop branch')
-            fork_users = self.history_users(fork,minimum=2 if previous else 1)
-            if not fork_users:
+            minimum = 2 if previous is not None else 1
+            fork_users = []
+            deadline = time.monotonic() + 12
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    fork_users = self.history_users(fork,minimum=minimum,timeout=remaining)
+                except CloudCliError as error:
+                    if error.status != 404:
+                        raise
+                    fork_users = []
+                if len(fork_users) >= minimum:
+                    break
+                # The fork already exists. Poll only its own read endpoint until indexed.
+                time.sleep(min(.25,max(0,deadline-time.monotonic())))
+            if len(fork_users) < minimum:
                 raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
             head = fork_users[-1]
             fork_anchor = head.get('transcriptAnchorId')
@@ -4780,9 +4833,7 @@ class CloudCliBackend:
                 legacy_prefix = history_signature(messages[:-1], 'cloudcli')
             messages, interrupted_prefixes, partial_history, stopped_requests = split_desktop_interruptions(visible)
             if partial_history is None and len(messages) >= 2:
-                previous = messages[:-1]
-                if previous[-1]['role'] == 'assistant' or history_signature(previous, 'cloudcli') in stopped_requests:
-                    partial_history = previous
+                partial_history = messages[:-1]
         if not messages or messages[-1]['role'] != 'user':
             raise CloudCliError('CloudCLI requires a new user task after stopping', 400)
         latest = blocks(messages[-1].get('content'))
@@ -4828,7 +4879,7 @@ class CloudCliBackend:
                                       manager.default_cloudcli_auto and bool(scope))
         tool_approvals = self.config.get('desktopToolApprovals', False)
         if chat_mode and not self.config.get('desktopQuestions'):
-            raise CloudCliError('此网关需要连接 CloudCLI 网页账户才能使用截图、附件或计划模式。请联系网关管理员，或改发普通文本。', 400)
+            raise CloudCliError('此网关尚未加载 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请管理员在 Safe Code「网关设置」授权 CloudCLI 网页账号，或改发普通文本。', 400)
         if not dispatch_task and not attachments:
             raise CloudCliError('CloudCLI requires text for the user task', 400)
         # Model checks can carry the current Desktop conversation ID. Reply
@@ -5826,6 +5877,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         if code >= 400 and (report := self.diagnostic_result(code, data.get('error', {}).get('type', 'api_error'))):
             self.send_header(DIAGNOSTIC_HEADER, json.dumps(report, separators=(',', ':')))
+        # This handler closes the socket after a JSON reply. Tell pooled HTTP clients before they reuse it.
+        if self.close_connection:
+            self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(body)
 

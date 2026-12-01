@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -586,13 +587,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None):
+    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3):
         headers = {'Authorization': f'Bearer {token}', 'x-claude-code-session-id': session or self.session}
         if beta:
             headers['anthropic-beta'] = beta
         if diagnostic is not None:
             headers['X-SafeCode-Diagnostics'] = '1'
-        with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=3)) as conn:
+        with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=timeout)) as conn:
             if payload is None:
                 conn.request('GET', path, headers=headers)
             else:
@@ -2159,6 +2160,45 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                     'fixture.web.token', port=3456)
         self.assertEqual(login.call_count, 2)
 
+    def test_public_gateway_web_authorization_rolls_back_to_original_config(self):
+        supplied = {'username': 'manual-user', 'password': 'fixture-only'}
+        listener = self.working_state/'config.json'
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = {**self.config, 'desktopQuestions': supplied}
+        self.config_path.write_text(json.dumps(original))
+        before = self.config_path.read_bytes()
+        backup = self.working_state/'previous.json'
+        with (patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False),
+              patch.object(setup_cloudcli, 'cloudcli_websocket'),
+              patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token'),
+              patch.object(setup_cloudcli, 'cloudcli_auth_request', return_value={'apiKey':{'apiKey':API_KEY}}),
+              patch.object(setup_cloudcli, 'verify_cloudcli_agent')):
+            result = setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {'login':supplied}, backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, 'different-digest', backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, result['updated'], backup)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_manual_web_authorization_does_not_save_disallowed_public_configuration(self):
+        listener = self.home/setup_cloudcli.MANAGED_GATEWAY_STATE/'config.json'
+        listener.parent.mkdir(parents=True)
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = self.config_path.read_bytes()
+        args = SimpleNamespace(long_context_models=None, desktop_questions=True, desktop_tool_approvals=None)
+        supplied = {'username':'manual-user', 'password':'fixture-only'}
+        with patch.object(setup_cloudcli, 'desktop_questions', return_value=supplied):
+            with self.assertRaisesRegex(ValueError, '--desktop-tool-approvals'):
+                setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+            self.assertEqual(self.config_path.read_bytes(), original)
+            args.desktop_tool_approvals = True
+            setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+        config = gateway.load_cloudcli_config()
+        self.assertEqual(config['desktopQuestions'], supplied)
+        self.assertTrue(config['desktopToolApprovals'])
+
     def test_rejected_saved_key_can_be_replaced_without_losing_route_settings(self):
         original = json.loads(self.config_path.read_text())
         key = 'fixture-replacement-key'
@@ -3449,6 +3489,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 status, problem = self.request(conversation('unused', messages=[{'role':'user','content':content}]))
                 self.assertEqual(status, 400, problem)
                 self.assertIn('CloudCLI 网页账户', problem['error']['message'])
+                self.assertIn('网关设置', problem['error']['message'])
         self.assertFalse(self.cloud.requests)
 
     def test_api_key_only_native_stop_retains_checkpoint_and_never_replays(self):
@@ -3668,13 +3709,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_resume_only_the_confirmed_reply_after_lost_desktop_output(self):
         follow = {'role': 'user', 'content': 'Continue this conversation.'}
-        for visible in ('Fixture', 'Request failed', '请求失败', None):
+        for visible in ('Fixture', 'Request failed', 'request failed.', '请求失败。', ' ', '', None):
             with self.subTest(visible=visible):
                 session = str(uuid.uuid4())
                 original = conversation('Keep this context.')
                 self.assertEqual(self.request(original, session=session)[0], 200)
+                backend = self.manager.cloudcli
+                with closing(sqlite3.connect(backend.path)) as db, db:
+                    extra = {'role':'assistant', 'content':'Other steering reply.', 'stop_reason':'end_turn'}
+                    db.execute('INSERT INTO requests VALUES (?,?,?,?)', (str(uuid.uuid4()),
+                               backend.identity+':'+session, json.dumps(extra), time.time()))
                 if visible is None:
                     tail = [{'role': 'user', 'content': '[Request interrupted by user]'}]
+                elif visible == '':
+                    tail = []  # Disconnection before the first assistant block reached Desktop.
                 else:
                     tail = [{'role': 'assistant', 'content': visible}]
                 unrelated = [{'role': 'user', 'content': 'Other context.'}, *tail, follow]
@@ -3739,14 +3787,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.cloud.reply = (200,cloud_turn('Continued the fork.',session_id=fork_id))
         with patch.object(backend,'web_request',side_effect=web_request):
             with patch.object(backend,'history_users',return_value=[{**original,'content':'Unexpected native prompt.'}]):
-                self.assertEqual(self.request(branch,session=str(uuid.uuid4()))[0],409)
-            histories = [[], [original]]
+                self.assertEqual(self.request(branch,session=str(uuid.uuid4()),timeout=16)[0],409)
+            self.assertEqual(self.request(corrupted,session=str(uuid.uuid4()))[0],409)
+            published_at = time.monotonic()+2.5
             with patch.object(backend,'history_users',side_effect=lambda *args, **kwargs:
-                              histories.pop(0) if len(histories) > 1 else histories[0]):
-                self.assertEqual(self.request(corrupted,session=str(uuid.uuid4()))[0],409)
-                self.assertEqual(self.request(branch,session=str(uuid.uuid4()))[0],200)
-            self.assertEqual(histories,[[original]])
-        self.assertEqual(requests,[('POST',f'/api/providers/sessions/{CLOUD_SESSION}/fork',{})])
+                              [original] if time.monotonic() >= published_at else []):
+                self.assertEqual(self.request(branch,session=str(uuid.uuid4()),timeout=16)[0],200)
+            partial = conversation('unused',messages=[prompt['messages'][0],
+                                   {'role':'assistant','content':'request failed.'},branch['messages'][-1]])
+            with patch.object(backend,'history_users',return_value=[original]):
+                self.assertEqual(self.request(partial,session=str(uuid.uuid4()))[0],200)
+        self.assertEqual(requests,[('POST',f'/api/providers/sessions/{CLOUD_SESSION}/fork',{})]*2)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'],fork_id)
         self.assertEqual(self.cloud.history[-1],original)
 
@@ -3759,8 +3810,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         tip = original[-1]['transcriptAnchorId']
         branch = ('source-scope',CLOUD_SESSION,None,None,MODEL,tip,tip)
         self.assertNotEqual(cloned[-1]['transcriptAnchorId'],tip)
+        published = iter((gateway.CloudCliError('Not indexed yet',404), [], cloned[:1], cloned))
+        def history(session, **options):
+            if session == CLOUD_SESSION:
+                return original
+            self.assertEqual(session,fork_id)
+            page = next(published,cloned)
+            if isinstance(page,Exception):
+                raise page
+            return page
         with patch.object(backend,'running_sessions',return_value=[]), \
-                patch.object(backend,'history_users',side_effect=lambda session, **kwargs:original if session==CLOUD_SESSION else cloned), \
+                patch.object(backend,'history_users',side_effect=history), \
                 patch.object(backend,'web_request',return_value={'data':{'sessionId':fork_id}}) as native:
             route,edit = backend.fork_desktop_branch(branch)
             self.assertEqual(route[0],fork_id)

@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
-                             IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, verify_cloudcli_agent)
+                             IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
@@ -40,7 +40,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 68
+GATEWAY_REVISION = 71
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -279,8 +279,10 @@ class PublicHandler(Handler):
                 return self.device_error(403, '同步历史需要已配对的本机设备。')
             self.device = binding.chat_binding(self.digest, self.platform, device, proof)
             cloud = self.manager.cloudcli
-            if not cloud or not cloud.config.get('desktopQuestions'):
-                return self.device_error(503, CLOUDCLI_REQUIRED)
+            if not cloud:
+                return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
+            if not cloud.config.get('desktopQuestions'):
+                return self.device_error(503, 'CloudCLI 网页授权不可用。', 'cloudcli_web_auth_unavailable')
             prefetch = self.headers.get('X-SafeCode-History-Prefetch') == '1'
             def running_ids():
                 return sorted({row['sessionId'] for row in cloud.running_sessions()
@@ -306,14 +308,16 @@ class PublicHandler(Handler):
                 # A full transcript can take longer to deliver than a small API reply.
                 self.connection.settimeout(60)
             return self.reply(200, result)
+        except DeviceOffline:
+            return self.device_error(503, '请先恢复本机设备回连。', 'device_offline')
         except DeviceError:
             return self.device_error(403, '同步历史需要已配对的本机设备。')
         except CloudCliWebAuthorizationError as error:
             return self.device_error(error.status, 'CloudCLI 网页授权不可用，请联系网关管理员检查 CloudCLI 网页登录设置。', error.code)
         except CloudCliError as error:
-            return self.device_error(error.status, str(error))
+            return self.device_error(error.status, str(error), 'cloudcli_history_read_failed')
         except (OSError, sqlite3.Error):
-            return self.device_error(503, '暂时无法同步网页历史。')
+            return self.device_error(503, '暂时无法同步网页历史。', 'cloudcli_history_read_failed')
 
     def desktop_followups(self):
         if not self.server.public_enabled:
@@ -328,8 +332,10 @@ class PublicHandler(Handler):
                 return self.device_error(403, '回填后续回复需要已配对的本机设备。')
             self.device = binding.chat_binding(self.digest, self.platform, device, proof)
             cloud = self.manager.cloudcli
-            if not cloud or not cloud.config.get('desktopQuestions'):
-                return self.device_error(503, CLOUDCLI_REQUIRED)
+            if not cloud:
+                return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
+            if not cloud.config.get('desktopQuestions'):
+                return self.device_error(503, 'CloudCLI 网页授权不可用。', 'cloudcli_web_auth_unavailable')
             developer = self.server.registry.desktop_policy(self.digest)[0]
             if self.path == DESKTOP_FOLLOWUPS:
                 result = {'scopes': cloud.desktop_followup_scopes(developer)}
@@ -341,6 +347,8 @@ class PublicHandler(Handler):
             if not self.server.registry.enabled(self.digest) or developer and not self.server.registry.desktop_policy(self.digest)[0]:
                 return self.device_error(403, '此 Key 的回填权限已变更。')
             return self.reply(200, result)
+        except DeviceOffline:
+            return self.device_error(503, '请先恢复本机设备回连。', 'device_offline')
         except DeviceError:
             return self.device_error(403, '回填后续回复需要已配对的本机设备。')
         except CloudCliWebAuthorizationError as error:
@@ -655,10 +663,7 @@ class PublicServer(ThreadingHTTPServer):
 
     def __init__(self, root, config):
         cloudcli = load_cloudcli_config()
-        questions = cloudcli.get('desktopQuestions') if cloudcli else None
-        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and (
-                cloudcli.get('hostControl') or
-                questions and ('tokenFile' in questions or not cloudcli.get('desktopToolApprovals'))):
+        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
             raise ValueError('Direct CloudCLI gateways cannot use a shared workstation or disable configured Desktop tool approvals.')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
         self.review_prompt = PromptReviewer(root, cloudcli)
@@ -911,7 +916,8 @@ class PublicServer(ThreadingHTTPServer):
         operation = request.get('action')
         if operation == 'public_status':
             status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
-                      'gatewayRevision': GATEWAY_REVISION}
+                      'gatewayRevision': GATEWAY_REVISION,
+                      'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
             if status['enabled'] and request.get('runtime') is True:
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),
@@ -924,7 +930,7 @@ class PublicServer(ThreadingHTTPServer):
             if self.config['cloudcli'] is None:
                 raise ValueError(CLOUDCLI_REQUIRED)
             (self.root/PUBLIC_ENABLED).touch(mode=0o600, exist_ok=True)
-            return {'enabled': self.public_enabled, 'backend': 'cloudcli', 'gatewayRevision': GATEWAY_REVISION}
+            return self.manage({'action': 'public_status'})
         if not self.public_enabled:
             raise ValueError(PUBLIC_DISABLED_MESSAGE)
         if operation in DIRECTORY or 'gateway_target' in request:

@@ -98,4 +98,40 @@ class Targets(unittest.TestCase):
         self.assertIn('41000',secrets.read_text())
         self.assertIn((str(old_target),'http://127.0.0.1:41000/m0/'),calls)
 
+    def test_busy_unmount_restores_only_removed_paths_with_their_original_urls(self):
+        from types import SimpleNamespace
+        client='b'*20
+        targets=[str(self.destination/name) for name in ('p0','p1','p2')]
+        aliases=[str(self.home/name) for name in ('first','second','third')]
+        urls=['http://127.0.0.1:41000/m'+str(index)+'/' for index in range(3)]
+        # The first mapping is already missing. The third can unmount, the second is busy.
+        old={'paths':targets[1:],'aliases':aliases,'urls':urls,'targets':targets}
+        record=self.base/('mount-'+client+'.json')
+        record.write_text(json.dumps(old))
+        mounted=set(targets[1:])
+        def unmount(args,**kwargs):
+            target=args[-1]
+            if target==targets[1]:return subprocess.CompletedProcess(args,32,'','target is busy')
+            mounted.remove(target)
+            return subprocess.CompletedProcess(args,0,'','')
+        def restore(target,url,*args):
+            self.assertEqual((target,url),(targets[2],urls[2]))
+            mounted.add(target)
+        with patch.object(agent,'STATE',self.base),patch.object(agent,'log'),patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=1000,pw_gid=1000)),patch.object(agent.os.path,'ismount',side_effect=mounted.__contains__),patch.object(agent.subprocess,'run',side_effect=unmount),patch.object(agent,'mount_davfs',side_effect=restore) as restored,patch.object(agent,'user_files') as alias:
+            with self.assertRaisesRegex(RuntimeError,'target is busy'):agent.remove_mounts({'clientId':client})
+        self.assertEqual(mounted,set(targets[1:]))
+        self.assertEqual(json.loads(record.read_text()),old)
+        restored.assert_called_once()
+        alias.assert_not_called()
+
+    def test_partial_legacy_mount_uses_saved_alias_mapping(self):
+        client='c'*20
+        aliases=[str(self.home/'first'),str(self.home/'second')]
+        targets=['/mnt/safe-code/fixture/'+client+'/m'+str(i) for i in range(2)]
+        urls=['http://127.0.0.1:41000/m'+str(i)+'/' for i in range(2)]
+        (self.base/('mount-project-paths-'+client+'.json')).write_text(json.dumps(dict(zip(aliases,targets))))
+        with patch.object(agent,'STATE',self.base),patch.object(agent,'account',return_value={'username':'fixture'}):
+            rows=agent.recorded_mounts(client,{'aliases':aliases,'paths':targets[1:],'urls':urls})
+        self.assertEqual(rows,list(zip(aliases,targets,urls)))
+
 if __name__=='__main__':unittest.main()

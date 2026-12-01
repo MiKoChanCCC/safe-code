@@ -41,7 +41,8 @@ public sealed class MainWindow : Window
     private bool closingApproved;
     private bool exitRequested,exitInProgress;
     private WindowState mainWindowState = WindowState.Normal;
-    private bool mainPageNeedsReload;
+    private const string MainPageUrl = "https://safe-code.local/web/index.html";
+    private readonly MainPageRecovery mainPageRecovery = new();
     private MountTray? mountTray;
     private DesktopKeyAccess? keyAccess;
     private DesktopKeyAccess.DeviceSetup? pendingKeyDevice;
@@ -222,6 +223,7 @@ public sealed class MainWindow : Window
     private void ShowMainWindow()
     {
         var restoredState = mainWindowState;
+        mainPageRecovery.WindowShown();
         ShowInTaskbar = true;
         Show();
         WindowState = restoredState;
@@ -234,11 +236,30 @@ public sealed class MainWindow : Window
                 ShowWindow(handle, restoredState == WindowState.Maximized ? ShowMaximized : RestoreWindow);
             Activate();
             browser.Visibility = Visibility.Visible;
-            if (!mainPageNeedsReload || browser.CoreWebView2 is not { } view) return;
-            mainPageNeedsReload = false;
-            try { view.Reload(); }
-            catch (COMException error) { RecordMainPageFailure($"Reload: {error.HResult:X8}"); }
+            RecoverMainPage();
         }, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void ScheduleMainPageRecovery(string detail)
+    {
+        RecordMainPageFailure(detail);
+        mainPageRecovery.Failed();
+        _ = Dispatcher.InvokeAsync(RecoverMainPage, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    private void RecoverMainPage()
+    {
+        if (lifetime.IsCancellationRequested || browser.CoreWebView2 is not { } view) return;
+        switch (mainPageRecovery.Next(IsVisible && WindowState != WindowState.Minimized))
+        {
+            case MainPageAction.Reload:
+                try { view.Navigate(MainPageUrl); }
+                catch (COMException error) { ScheduleMainPageRecovery($"Navigate: {error.HResult:X8}"); }
+                break;
+            case MainPageAction.ShowError:
+                MessageBox.Show(this, "主界面重新加载失败。请从托盘重新打开主窗口再试一次。", "Safe Code", MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+        }
     }
 
     private void RecordMainPageFailure(string detail)
@@ -341,9 +362,10 @@ public sealed class MainWindow : Window
             browser.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             browser.CoreWebView2.Settings.IsStatusBarEnabled = false;
             browser.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            ulong mainNavigation = 0;
             browser.CoreWebView2.NavigationStarting += (_, e) =>
             {
-                if (e.Uri.StartsWith("https://safe-code.local/", StringComparison.Ordinal)) return;
+                if (e.Uri.StartsWith("https://safe-code.local/", StringComparison.Ordinal)) { mainNavigation = e.NavigationId; return; }
                 e.Cancel = true;
                 if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && (uri.Scheme == "https" || uri.Scheme == "http")) WindowsClients.OpenUrl(e.Uri);
             };
@@ -351,21 +373,24 @@ public sealed class MainWindow : Window
             browser.CoreWebView2.WebMessageReceived += OnMessage;
             browser.CoreWebView2.ProcessFailed += (_, e) =>
             {
-                RecordMainPageFailure($"ProcessFailed: {e.ProcessFailedKind}, {e.Reason}, {e.ExitCode}");
+                var detail = $"ProcessFailed: {e.ProcessFailedKind}, {e.Reason}, {e.ExitCode}";
                 if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
-                    mainPageNeedsReload = true;
+                    ScheduleMainPageRecovery(detail);
+                else RecordMainPageFailure(detail);
             };
             browser.CoreWebView2.NavigationCompleted += async (_, e) =>
             {
-                if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                if (e.NavigationId != mainNavigation || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                if (!e.IsSuccess || e.HttpStatusCode >= 400)
                 {
-                    RecordMainPageFailure($"NavigationCompleted: {e.WebErrorStatus}");
-                    mainPageNeedsReload = true;
+                    ScheduleMainPageRecovery($"NavigationCompleted: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}");
+                    return;
                 }
-                else if (e.IsSuccess) { mainPageNeedsReload = false; await PresentWebsiteTrialAsync(); }
+                mainPageRecovery.Loaded();
+                await PresentWebsiteTrialAsync();
                 if(e.IsSuccess&&IsAcceptance){if(arguments[0]=="--updates-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunUpdateAcceptance()");else if(arguments[0]=="--ip-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunIpAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--maintenance-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunMaintenanceAcceptance()");else if(arguments[0]=="--connection-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunConnectionAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--services-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunServicesAcceptance()");else await RunAcceptanceAsync(arguments[1],arguments[2]);}
             };
-            browser.Source = new Uri("https://safe-code.local/web/index.html");
+            browser.Source = new Uri(MainPageUrl);
         }
         catch (Exception error)
         {

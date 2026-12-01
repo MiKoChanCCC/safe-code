@@ -39,6 +39,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private const int MaxMessagesRequest = 64 * 1024 * 1024;
     private const string DeviceAlreadyBoundMessage="该 Key 已绑定设备。请在原设备停用接入，或联系网关管理员检查绑定状态。";
     private const string UnbindPendingMessage="本机接入已停用，网关尚未确认解绑。请点击「重试解绑」查看结果。";
+    private const string GatewayTlsFailure="无法与网关建立 TLS 连接。请核对公网 HTTPS 地址、转发端口和证书。";
 
     internal sealed record DeviceBinding(string DeviceId,string DeviceProof,string Alias,int Port,string PublicKey);
     internal sealed record DeviceSetup(Ticket Remote,bool Replace,bool UseSaved,DeviceBinding? Existing,SshSession? HostSession=null,bool Switching=false);
@@ -108,7 +109,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
     }
     internal sealed record DevicePath(Func<string?> Problem,Func<bool,CancellationToken,Task> Check);
-    private sealed class RelayConnection(DevicePath? device,Func<bool>? hostReady)
+    internal sealed class RelayConnection(DevicePath? device,Func<bool>? hostReady)
     {
         internal string? DeviceProblem=>device?.Problem()??(hostReady?.Invoke()==false?"已授权的本机 SSH 控制通道尚未恢复，请检查 SafeCode 的本机远程控制状态。":null);
         internal async Task CheckDeviceAsync(bool force,CancellationToken ct)
@@ -116,6 +117,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(device!=null)await device.Check(force,ct);
             if(DeviceProblem is {} reason)throw new InvalidOperationException(reason);
         }
+        internal bool CanRenewDevice => device != null;
         internal volatile bool GatewayConnected;
         private long lastMessageCheck;
         internal async Task CheckMessageAsync(CancellationToken ct)
@@ -344,6 +346,36 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return document.RootElement.Clone();
     }
 
+    internal static async Task<HttpResponseMessage> SendWithDeviceRecoveryAsync(HttpClient client,
+        HttpRequestMessage request, RelayConnection connection, Stream body, CancellationToken ct)
+    {
+        var first = await client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
+        // Only this gateway code is returned before dispatch. A timeout or an
+        // unconfirmed model response must never cause a second submission.
+        if (!connection.CanRenewDevice || request.Content == null || !body.CanSeek ||
+            first.StatusCode != HttpStatusCode.ServiceUnavailable ||
+            first.Content.Headers.ContentLength is not (>0 and <=4096)) return first;
+        try
+        {
+            if ((await GatewayErrorDetailsAsync(first,ct)).Code != "device_offline") return first;
+            try { await connection.CheckDeviceAsync(true,ct); }
+            catch (Exception e) when (!ct.IsCancellationRequested &&
+                e is InvalidOperationException or HttpRequestException or IOException or OperationCanceledException)
+            { return first; }
+            body.Position = 0;
+            using var retry = new HttpRequestMessage(request.Method,request.RequestUri);
+            foreach (var header in request.Headers)
+                retry.Headers.TryAddWithoutValidation(header.Key,header.Value);
+            retry.Content = new StreamContent(body);
+            foreach (var header in request.Content.Headers)
+                retry.Content.Headers.TryAddWithoutValidation(header.Key,header.Value);
+            var result = await client.SendAsync(retry,HttpCompletionOption.ResponseHeadersRead,ct);
+            first.Dispose();
+            return result;
+        }
+        catch { first.Dispose(); throw; }
+    }
+
     private async Task Forward(HttpContext ctx,HttpClient client,string token,RelayConnection connection)
     {
         string path=ctx.Request.Path.Value??"";
@@ -364,6 +396,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         {
             var length=ctx.Request.ContentLength;
             if(length>MaxMessagesRequest){ctx.Response.StatusCode=413;return;}
+            if (connection.CanRenewDevice && length != null)
+                ctx.Request.EnableBuffering(bufferThreshold:256*1024, bufferLimit:MaxMessagesRequest);
             if(length==null)
             {
                 // The gateway requires a length. Spill a chunked request to
@@ -417,7 +451,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             // A non-streaming turn sends headers only after the provider finishes.
             using var headerWait=CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             if(path!="/v1/messages")headerWait.CancelAfter(TimeSpan.FromMinutes(11));
-            using var res=await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,headerWait.Token);
+            using var res=await SendWithDeviceRecoveryAsync(client,req,connection,ctx.Request.Body,headerWait.Token);
             if(gateway!=null)
             {
                 res.Headers.TryGetValues("X-SafeCode-Gateway-Diagnostic",out var headers);
@@ -669,7 +703,19 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private static string? ProfileText(JsonObject obj,string name)=>
         obj[name] is JsonValue value&&value.TryGetValue<string>(out var text)?text:null;
 
-    private Saved Load()=>JsonSerializer.Deserialize<Saved>(unprotect(File.ReadAllBytes(StatePath)),Json)??throw new IOException("无法读取保存的接入配置。");
+    private T ReadEncrypted<T>(string path, string label)
+    {
+        byte[] plain;
+        try { plain = unprotect(File.ReadAllBytes(path)); }
+        catch (CryptographicException error)
+        {
+            var hint = OperatingSystem.IsMacOS() ? "请核对当前 macOS 用户及原登录钥匙串。" : "请使用保存时的 Windows 用户。";
+            throw new CryptographicException("无法解密"+label+"。"+hint, error);
+        }
+        try { return JsonSerializer.Deserialize<T>(plain,Json) ?? throw new IOException("无法读取"+label+"。"); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+    private Saved Load()=>ReadEncrypted<Saved>(StatePath,"本机当前接入配置");
     private void Save(Saved value)
     {
         byte[] data=JsonSerializer.SerializeToUtf8Bytes(value,Json);
@@ -682,8 +728,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private List<KeyEntry> ReadEntries(bool includeCurrent=true)
     {
         var entries=File.Exists(KeyListPath)
-            ? JsonSerializer.Deserialize<List<KeyEntry>>(unprotect(File.ReadAllBytes(KeyListPath)),Json)
-                ?? throw new IOException("无法读取已保存的 Key。")
+            ? ReadEncrypted<List<KeyEntry>>(KeyListPath,"已保存的 Key 列表")
             : new List<KeyEntry>();
         if(includeCurrent&&Configured)
         {
@@ -728,7 +773,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return canonical;
     }
 
-    private string DeviceHistoryOrganization(string library,string previous)
+    private string DeviceHistoryOrganization(string library,string previous,IEnumerable<string>? sources=null)
     {
         var marker=Path.Combine(dataDirectory,"desktop-history-organization");
         var organization=File.Exists(marker)?File.ReadAllText(marker):previous;
@@ -737,7 +782,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         organization=parsed.ToString("D");
         if(!File.Exists(marker))WriteProfileFile(marker,Encoding.UTF8.GetBytes(organization));
         DesktopWebHistory.MergeLocalHistory(Path.GetDirectoryName(library)!,organization,
-            ReadEntries().Select(entry=>entry.HistoryOrganization).OfType<string>());
+            sources??ReadEntries().Select(entry=>entry.HistoryOrganization).OfType<string>());
         return organization;
     }
 
@@ -1554,7 +1599,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         {
             string message=error.HttpRequestError switch
             {
-                HttpRequestError.SecureConnectionError=>"无法与网关建立 TLS 连接。请核对公网 HTTPS 地址、转发端口和证书，必要时重新签发 Key。",
+                HttpRequestError.SecureConnectionError=>GatewayTlsFailure+"若证书已更换，请联系签发人更新 Key。",
                 HttpRequestError.NameResolutionError=>$"无法解析网关地址 {endpoint}。请核对 Key 的签发域名和当前网络的 DNS。",
                 HttpRequestError.ConnectionError when error.GetBaseException() is SocketException {SocketErrorCode:SocketError.ConnectionRefused}
                     =>$"网关的 TCP 端口 {endpoint} 拒绝连接。请检查网关是否已启动并监听该端口，以及防火墙和转发配置。",
@@ -1575,18 +1620,39 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         await gate.WaitAsync(ct);
         try
         {
+            // Read the active binding before stopping a working relay. An unreadable
+            // Key list must not prevent revocation of a readable, already migrated binding.
+            var saved = Configured ? Load() : null;
+            if (saved != null)
+            {
+                string library = Library(saved);
+                string? listOrganization = null;
+                try { listOrganization = BindHistoryOrganization(saved.Remote,saved); }
+                catch (Exception error) when (error is CryptographicException or JsonException)
+                {
+                    // The active binding still owns its profile when the separate list cannot be decoded.
+                }
+                if (listOrganization != null) DeviceHistoryOrganization(library,listOrganization);
+                else
+                {
+                    // Preserve the unreadable list. The current profile still
+                    // identifies its own history when upgrading an older install.
+                    string organization = saved.Profile;
+                    var profile = ReadOptionalFile(Path.Combine(library,saved.Profile+".json"));
+                    if (profile != null && JsonNode.Parse(profile) is JsonObject current &&
+                        Guid.TryParse(ProfileText(current,"deploymentOrganizationUuid"),out var id) && id != Guid.Empty)
+                        organization = id.ToString("D");
+                    DeviceHistoryOrganization(library,organization,[organization]);
+                }
+            }
             if(relay!=null)
             {
                 var current=relay;
                 relay=null;
                 await current.DisposeAsync();
             }
-            if(Configured)
+            if(saved is {} s)
             {
-                var s=Load();
-                var history=BindHistoryOrganization(s.Remote,s);
-                if(!File.Exists(Path.Combine(dataDirectory,"desktop-history-organization")))
-                    DeviceHistoryOrganization(Library(s),history);
                 if(s.Device is {} binding)
                 {
                     if(!s.UnbindPending)
@@ -1601,6 +1667,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                         if(response.ValueKind!=JsonValueKind.Object||
                            !response.TryGetProperty("revoked",out var revoked)||revoked.ValueKind!=JsonValueKind.True)
                             return Status("网关返回的解绑确认无效，请核对网关版本后重试。");
+                    }
+                    catch(HttpRequestException error) when(error.HttpRequestError==HttpRequestError.SecureConnectionError)
+                    {
+                        return Status("解绑未确认："+GatewayTlsFailure+"本机已保留原绑定，若网关证书已更换，请联系签发人核对这把 Key 的设备绑定。");
+                    }
+                    catch(OperationCanceledException) when(!ct.IsCancellationRequested)
+                    {
+                        return Status("解绑未确认：等待网关应答超时。请检查网络和网关状态后重试。");
                     }
                     catch(Exception error) when(error is IOException or HttpRequestException or InvalidOperationException
                                                 or OperationCanceledException or JsonException)

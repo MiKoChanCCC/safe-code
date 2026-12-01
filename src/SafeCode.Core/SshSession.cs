@@ -54,8 +54,9 @@ public sealed partial class SshSession : IDisposable
         try
         {
             var routes = await SshRoute.RankAsync(settings, cancellationToken);
-            foreach (var route in routes)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
+                var route = routes[Math.Min(attempt, routes.Length - 1)];
                 var info = route.Password(settings);
                 info.Timeout = SshLoginTimeout;
                 info.RetryAttempts = 2;
@@ -88,12 +89,17 @@ public sealed partial class SshSession : IDisposable
                     sshRoute = route;
                     break;
                 }
-                catch (Exception error) when (routes.Length > 1 && route == routes[0] &&
-                    !hostKeyReceived && !cancellationToken.IsCancellationRequested &&
-                    (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException && loginDeadline.IsCancellationRequested))
+                catch (Exception error) when (attempt == 0 && !hostKeyReceived && !cancellationToken.IsCancellationRequested &&
+                    (routes.Length > 1 && (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException && loginDeadline.IsCancellationRequested)
+                     || routes.Length == 1 && ClosedBeforeIdentification(error)))
                 {
                     DisposeMountResource(candidate);
                     client = null;
+                    if (routes.Length == 1)
+                    {
+                        Log?.Invoke("SSH 服务在发送协议标识前关闭了连接，稍后重试一次。");
+                        await Task.Delay(TimeSpan.FromMilliseconds(750), cancellationToken);
+                    }
                 }
                 catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested && loginDeadline.IsCancellationRequested)
                 {
@@ -144,6 +150,9 @@ public sealed partial class SshSession : IDisposable
             throw;
         }
     }
+    public static bool ClosedBeforeIdentification(Exception error) => error is SshConnectionException &&
+        error.Message.Contains("before a valid SSH identification string was received", StringComparison.OrdinalIgnoreCase);
+
     public static Dictionary<string,string> ParseOsRelease(string input) => input.Split('\n').Where(x => x.Contains('=')).Select(x => x.Split('=', 2)).ToDictionary(x => x[0].Trim(), x => x[1].Trim().Trim('"'));
 
     private static async Task UploadManagementModulesAsync(SftpClient sftp, string directory, CancellationToken ct)

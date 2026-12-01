@@ -69,6 +69,18 @@ public sealed partial class SshSession
         await mountLifecycle.WaitAsync(ct);
         try
         {
+            if (fileServer != null && fileForward?.IsStarted == true && mountTransport?.IsConnected == true
+                && guardedMappings.SequenceEqual(mappings))
+            {
+                await EnsureMountControlAsync(ct);
+                var existing = await RequestAsync<MountResult>("mount_recover", new
+                {
+                    clientId = mountClientId, port = mountRemotePort, reapplyIfMissing = true,
+                    username = fileServer.Username, password = fileServer.Password, mappings
+                }, ct);
+                SaveMountMappings(mappings);
+                return existing;
+            }
             var key=CreateWorkspaceKey();var clientId=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key.PublicKey)))[..20].ToLowerInvariant();
             var proposed=new WebDavServer(mappings);var transport=NewMountConnection();ForwardedPortRemote? forward=null;MountResult result;
             try
