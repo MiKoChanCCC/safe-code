@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.30"
+private let safeCodeVersion = "0.4.32"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -59,7 +59,25 @@ private func readKeychainSecret(allowCreate: Bool) throws -> Data {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
+    private var pendingWebsiteTrial: String?
     private var web: WKWebView!
+    func application(_ application:NSApplication,open urls:[URL]) {
+        let prefix="safecode://trial/open/"
+        guard urls.count==1, let url=urls.first?.absoluteString, url.hasPrefix(prefix) else{return}
+        let code=String(url.dropFirst(prefix.count))
+        guard code.utf8.count==43, code.range(of:"^[A-Za-z0-9_-]{43}$",options:.regularExpression) != nil else{return}
+        pendingWebsiteTrial=code
+        if web != nil { showMain(); presentWebsiteTrial() }
+    }
+    private func presentWebsiteTrial() {
+        guard let code=pendingWebsiteTrial, web?.url?.standardizedFileURL==index.standardizedFileURL else{return}
+        web.evaluateJavaScript("typeof window.safeCodeWebsiteTrial === 'function'") { [weak self] ready,_ in
+            guard let self=self, ready as? Bool==true, self.pendingWebsiteTrial==code,
+                self.web.url?.standardizedFileURL==self.index.standardizedFileURL else{return}
+            self.pendingWebsiteTrial=nil
+            self.web.evaluateJavaScript("void window.safeCodeWebsiteTrial('\(code)')")
+        }
+    }
     private var backend: Process?
     private var stdin: FileHandle?
     private var readBuffer = Data()
@@ -369,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     self.withUnlockedSecrets(replyID:id,diagnostic:.accountCustomization){self.request(op,args,completion:$0)}
                 }else{self.answer(id,with:result)}
             }
-        case "desktopKey.list","desktopKey.save":
+        case "desktopKey.list","desktopKey.save","desktopKey.websiteTrial":
             withUnlockedSecrets(replyID:id,diagnostic:.desktopKeyRestore){self.request(op,args,completion:$0)}
         case "account.draft.save","desktopKey.enable":
             withUnlockedSecrets(replyID:id,diagnostic:op=="desktopKey.enable" ? .desktopKeyEnable : .accountCustomization){self.request(op,args,completion:$0)}
@@ -912,6 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
+        if webView===web { presentWebsiteTrial() }
         guard webView===web,smokeOutput != nil,!didRunSmoke else{return};didRunSmoke=true
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in self?.runSmoke()}
     }

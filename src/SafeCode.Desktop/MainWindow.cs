@@ -56,6 +56,30 @@ public sealed class MainWindow : Window
     private bool IsAcceptance=>arguments.Length>=3&&(arguments[0]=="--acceptance"||arguments[0]=="--services-acceptance"||arguments[0]=="--connection-acceptance"||arguments[0]=="--maintenance-acceptance"||arguments[0]=="--ip-acceptance"||arguments[0]=="--updates-acceptance");
     private bool CanReportDiagnostics=>!IsAcceptance;
     private readonly string dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafeCode");
+    private string? pendingTrialCode;
+    internal void ReceiveWebsiteTrial(string code)
+    {
+        if (!WebsiteTrialPipe.Valid(code)) return;
+        pendingTrialCode = code;
+        ShowMainWindow();
+        _ = PresentWebsiteTrialAsync();
+    }
+
+    private async Task PresentWebsiteTrialAsync()
+    {
+        var page = browser.CoreWebView2;
+        if (pendingTrialCode == null || page?.Source != "https://safe-code.local/web/index.html") return;
+        var code = pendingTrialCode;
+        try
+        {
+            if (await page.ExecuteScriptAsync("typeof window.safeCodeWebsiteTrial === 'function'") != "true") return;
+            if (pendingTrialCode != code) return;
+            pendingTrialCode = null;
+            await page.ExecuteScriptAsync("void window.safeCodeWebsiteTrial(" + JsonSerializer.Serialize(code) + ")");
+        }
+        catch (InvalidOperationException) { pendingTrialCode ??= code; }
+    }
+
     public MainWindow(string[] arguments)
     {
         this.arguments=arguments;
@@ -112,7 +136,7 @@ public sealed class MainWindow : Window
         Loaded += LoadMainPage;
         if(!IsAcceptance)
         {
-            keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null);
+            keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
             Activated+=(_,_)=>keyAccess?.WakeHistory();
             claudeBridge=new ClaudeCodexBridge(dataDirectory);
             integrationTimer.Tick+=async(_,_)=>
@@ -185,6 +209,14 @@ public sealed class MainWindow : Window
         browser.Visibility = Visibility.Hidden;
         Hide();
         ShowInTaskbar = false;
+    }
+
+    internal bool ActivateFromLaunch(string? code)
+    {
+        if (exitInProgress || closingApproved || lifetime.IsCancellationRequested) return false;
+        if (code == null) ShowMainWindow();
+        else ReceiveWebsiteTrial(code);
+        return true;
     }
 
     private void ShowMainWindow()
@@ -330,7 +362,7 @@ public sealed class MainWindow : Window
                     RecordMainPageFailure($"NavigationCompleted: {e.WebErrorStatus}");
                     mainPageNeedsReload = true;
                 }
-                else if (e.IsSuccess) mainPageNeedsReload = false;
+                else if (e.IsSuccess) { mainPageNeedsReload = false; await PresentWebsiteTrialAsync(); }
                 if(e.IsSuccess&&IsAcceptance){if(arguments[0]=="--updates-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunUpdateAcceptance()");else if(arguments[0]=="--ip-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunIpAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--maintenance-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunMaintenanceAcceptance()");else if(arguments[0]=="--connection-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunConnectionAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--services-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunServicesAcceptance()");else await RunAcceptanceAsync(arguments[1],arguments[2]);}
             };
             browser.Source = new Uri("https://safe-code.local/web/index.html");
@@ -380,7 +412,7 @@ public sealed class MainWindow : Window
         }
     }
     private DesktopKeyAccess KeyAccess => keyAccess??=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,
-        LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null);
+        LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
 
     private async Task<object> AuthorizeKeyDeviceAsync(CancellationToken ct)
     {
@@ -515,6 +547,8 @@ public sealed class MainWindow : Window
                 return await KeyAccess.RestoreAsync(lifetime.Token,
                     interactive:args.TryGetProperty("interactive",out var interactive)&&interactive.ValueKind==JsonValueKind.True);
             case "desktopKey.list": return await KeyAccess.ListKeysAsync(lifetime.Token);
+            case "desktopKey.websiteTrial":
+                return await KeyAccess.ImportWebsiteTrialAsync(Read("code"),lifetime.Token);
             case "desktopKey.save":
                 await KeyAccess.SaveKeyAsync(Read("key"),Read("name"),lifetime.Token);
                 return true;

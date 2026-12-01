@@ -32,7 +32,7 @@ namespace SafeCode.Desktop;
 // Claude receives a device-local bearer. Only SafeCode holds the remote bearer and TLS pin.
 internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]> protect,
     Func<byte[],byte[]> unprotect, string? profileDirectory=null,ClientServices? diagnostics=null,
-    string? windowsPolicyPath=null) : IDisposable
+    string? windowsPolicyPath=null, Action<IReadOnlyDictionary<string,DesktopKeyAccess.PolicyChange>,bool>? authorizePolicy=null) : IDisposable
 {
     private const string DesktopTurnHeader = "X-SafeCode-Desktop-Turn";
     private const string DesktopStopPath = "/v1/cloudcli/desktop-stop";
@@ -782,7 +782,23 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         finally{gate.Release();}
     }
-    internal async Task SaveKeyAsync(string code,string name,CancellationToken ct)
+    internal async Task<string> ImportWebsiteTrialAsync(string code,CancellationToken ct)
+    {
+        if (code.Length != 43 || !Regex.IsMatch(code, @"\A[A-Za-z0-9_-]{43}\z"))
+            throw new InvalidOperationException("启动凭证无效，请回官网重新打开。");
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 8192 };
+        using var body = new StringContent(JsonSerializer.Serialize(new { code }), Encoding.UTF8, "application/json");
+        using var response = await http.PostAsync("https://safecode.tommukan.dpdns.org/trial/v1/redeem",body,ct);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException("试用凭证已失效或服务暂不可用，请回官网重新打开。");
+        using var result = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+        var ticket = result.RootElement.GetProperty("ticket").GetString();
+        if (string.IsNullOrEmpty(ticket)) throw new InvalidOperationException("试用服务没有返回有效密钥。");
+        return await SaveKeyAsync(ticket,"群内试用",ct);
+    }
+
+    internal async Task<string> SaveKeyAsync(string code,string name,CancellationToken ct)
     {
         name=KeyName(name);
         var ticket=Ticket.Parse(code.Trim());
@@ -794,6 +810,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(existing<0)entries.Add(NewEntry(ticket,name,false));
             else entries[existing]=entries[existing] with {Name=name};
             WriteEntries(entries);
+            return existing < 0 ? entries[^1].Id : entries[existing].Id;
         }
         finally{gate.Release();}
     }
@@ -826,9 +843,9 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         finally{gate.Release();}
     }
 
-    private sealed record PolicyChange(PolicyValue? Before,PolicyValue? After);
+    internal sealed record PolicyChange(PolicyValue? Before,PolicyValue? After);
     private string WindowsPolicyPath=>windowsPolicyPath??ClaudeDesktopPolicy.RegistryPath;
-    private const string WindowsPolicyPermissionMessage="Windows 拒绝访问 Claude Desktop 的本机策略。请先安全退出 Safe Code，再用当前 Windows 账户右键 Safe Code，选择「以管理员身份运行」后重试。若此账户没有管理员权限，或重试后仍失败，请联系管理员检查策略权限。";
+    private const string WindowsPolicyPermissionMessage="Windows 拒绝读写当前账户的 Claude Desktop 策略。请联系管理员检查这项策略的权限。";
     private const string WindowsPolicyConflictMessage="Claude Desktop 现有管理策略与 Safe Code API 接入冲突，请先停用原管理配置。";
 
     [SupportedOSPlatform("windows")]
@@ -942,6 +959,12 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             }
             return ()=>UndoWindowsPolicy(applied);
         }
+        catch(Exception error) when((error is SecurityException or UnauthorizedAccessException) &&
+            authorizePolicy != null && windowsPolicyPath == null && applied.Count == 0)
+        {
+            authorizePolicy(changes, false);
+            return () => authorizePolicy(ReverseChanges(changes), true);
+        }
         catch(Exception error) when(error is SecurityException or UnauthorizedAccessException)
         {
             throw new InvalidOperationException(WindowsPolicyPermissionMessage,error);
@@ -1003,6 +1026,9 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
     }
 
+    private static Dictionary<string,PolicyChange> ReverseChanges(IEnumerable<KeyValuePair<string,PolicyChange>> changes) =>
+        changes.Reverse().ToDictionary(pair => pair.Key, pair => new PolicyChange(pair.Value.After, pair.Value.Before));
+
     [SupportedOSPlatform("windows")]
     private void UndoWindowsPolicy(List<KeyValuePair<string,PolicyChange>> applied)
     {
@@ -1010,6 +1036,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         {
             using var key=OpenWindowsPolicy(Registry.CurrentUser,writable:true);
             if(key!=null)RestorePolicyValues(key,applied);
+        }
+        catch(Exception error) when((error is SecurityException or UnauthorizedAccessException) &&
+            authorizePolicy != null && windowsPolicyPath == null)
+        {
+            authorizePolicy(ReverseChanges(applied), true);
         }
         catch(Exception error) when(error is SecurityException or UnauthorizedAccessException)
         {

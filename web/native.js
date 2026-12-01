@@ -1409,6 +1409,20 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       renderKey();
       await loadKeyList();
     }
+    let websiteTrialBusy=false;
+    window.safeCodeWebsiteTrial=async code=>{
+      if(websiteTrialBusy||libraryBusy||keyBusy||keyDeviceSetup||!/^[-A-Za-z0-9_]{43}$/.test(code))return;
+      websiteTrialBusy=true;
+      try{
+        const accepted=await showAppMessage('如果你刚刚在 SafeCode 官网验证了自己的 QQ 邮箱，可以继续接入。接入后将使用试用额度打开 Claude Desktop。',{
+          title:'接入群内试用',confirm:'继续接入',cancel:'取消'});
+        if(!accepted)return;
+        const id=await native('desktopKey.websiteTrial',{code});
+        await openKeyList();
+        await switchSavedKey({id,name:'群内试用'});
+      }catch(error){await showAppMessage(error.message);}
+      finally{websiteTrialBusy=false;}
+    };
     async function switchSavedKey(entry){
       if(libraryBusy)return;
       lockLibrary(true);keyMessage.textContent='正在连接 '+entry.name+'…';

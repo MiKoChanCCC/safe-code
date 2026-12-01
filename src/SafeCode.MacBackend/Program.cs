@@ -278,6 +278,8 @@ internal sealed class MacBackend : IDisposable
             case "desktopKey.status":
                 return await RestoreKeyAccessAsync(Flag("interactive"),ct);
             case "desktopKey.list": return await KeyAccess().ListKeysAsync(ct);
+            case "desktopKey.websiteTrial":
+                return await KeyAccess().ImportWebsiteTrialAsync(Read("code"),ct);
             case "desktopKey.save":
                 await KeyAccess().SaveKeyAsync(Read("key"),Read("name"),ct);
                 return true;
