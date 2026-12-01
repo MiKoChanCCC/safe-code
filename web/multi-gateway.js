@@ -72,6 +72,21 @@
   const remoteMatch = /^#gateway=([a-f0-9]{32})$/.exec(location.hash);
   const pageGateway = remoteMatch?.[1] || (location.hash === '#gateways' ? 'all' : 'local');
 
+  let unboundLocal = false;
+  let directoryRequest = 0;
+  let lastDisplayedRequest = 0;
+  if (pageGateway !== 'local') {
+    const waiting = new Option(pageGateway === 'all' ? '全部网关' : '已绑定网关（等待读取名称）', pageGateway);
+    waiting.disabled = true;
+    select.add(waiting);
+    select.value = pageGateway;
+    if (pageGateway === 'all') {
+      main.classList.add('mg-remote');
+      panel.hidden = false;
+      panel.textContent = '等待读取网关列表…';
+    }
+  }
+
   async function call(action, data = {}) {
     const result = await rpc('safeCodeApi.manage', {action, ...data});
     if (result.error) {
@@ -169,10 +184,21 @@
   }
 
   async function load() {
-    directory = await call('multi.list');
+    const request = ++directoryRequest;
+    let result;
+    try {
+      result = await call('multi.list');
+    } catch (error) {
+      if (request === directoryRequest) unboundLocal = !directory && pageGateway === 'local' && error.status === 401;
+      throw error;
+    }
+    if (request < lastDisplayedRequest) return;
+    lastDisplayedRequest = request;
+    unboundLocal = false;
+    directory = result;
     select.replaceChildren(
       new Option('本机网关 · ' + (directory.self.address || directory.self.name), 'local'),
-      ...(directory.children.length ? [new Option('全部网关', 'all')] : []),
+      ...(directory.children.length || pageGateway === 'all' ? [new Option('全部网关', 'all')] : []),
       ...directory.children.map((entry) => new Option([entry.name, entry.address].filter(Boolean).join(' · '), entry.id)),
     );
     if ([...select.options].some(option => option.value === pageGateway)) {
@@ -285,5 +311,5 @@
   });
   if (location.hash === '#directory') gear.click();
   else load().catch(() => {});
-  setInterval(() => { if (directory && document.visibilityState === 'visible') load().catch(() => {}); }, 30000);
+  setInterval(() => { if (!unboundLocal && document.visibilityState === 'visible') load().catch(() => {}); }, 30000);
 })();
