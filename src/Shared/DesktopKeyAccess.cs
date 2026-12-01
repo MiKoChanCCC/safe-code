@@ -800,24 +800,29 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
 
     internal async Task<object> LegacyHistoryAsync(string? context, string[] ids, CancellationToken ct)
     {
-        await gate.WaitAsync(ct);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var marker = Path.Combine(dataDirectory, "desktop-history-organization");
-            var saved = Configured ? Load() : null;
-            string? namespaceId = File.Exists(marker) ? File.ReadAllText(marker) :
-                saved != null ? BindHistoryOrganization(saved.Remote, saved) : null;
-            if (!Guid.TryParse(namespaceId, out var organization) || organization == Guid.Empty)
-            {
-                if (context != null) throw new InvalidOperationException("当前接入已更改，请重新打开旧会话列表。");
-                return new DesktopLegacyHistory.Listing(null, []);
-            }
-            string userData = Path.GetDirectoryName(Library(saved))!;
-            return context == null
-                ? DesktopLegacyHistory.List(userData, organization.ToString("D"))
-                : DesktopLegacyHistory.Restore(userData, organization.ToString("D"), context, ids);
+            return await Task.Run(() => ReadOrRestoreLegacyHistory(context, ids, ct), ct).ConfigureAwait(false);
         }
         finally { gate.Release(); }
+    }
+
+    private object ReadOrRestoreLegacyHistory(string? context, string[] ids, CancellationToken ct)
+    {
+        var marker = Path.Combine(dataDirectory, "desktop-history-organization");
+        var saved = Configured ? Load() : null;
+        string? namespaceId = File.Exists(marker) ? File.ReadAllText(marker) :
+            saved != null ? BindHistoryOrganization(saved.Remote, saved) : null;
+        if (!Guid.TryParse(namespaceId, out var organization) || organization == Guid.Empty)
+        {
+            if (context != null) throw new InvalidOperationException("当前接入已更改，请重新打开旧会话列表。");
+            return new DesktopLegacyHistory.Listing(null, []);
+        }
+        string userData = Path.GetDirectoryName(Library(saved))!;
+        return context == null
+            ? DesktopLegacyHistory.List(userData, organization.ToString("D"), ct)
+            : DesktopLegacyHistory.Restore(userData, organization.ToString("D"), context, ids, ct);
     }
 
     internal async Task<object> ListKeysAsync(CancellationToken ct)

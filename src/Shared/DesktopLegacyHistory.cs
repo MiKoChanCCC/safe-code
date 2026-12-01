@@ -48,13 +48,14 @@ internal static class DesktopLegacyHistory
     private static JsonObject Metadata(string path) =>
         JsonNode.Parse(File.ReadAllBytes(path)) as JsonObject ?? throw new InvalidDataException("旧会话格式无效。");
 
-    internal static Listing List(string userData, string organization)
+    internal static Listing List(string userData, string organization, CancellationToken ct)
     {
         var locations = Locations(userData, organization);
         if (locations is not { } paths) return new(null, []);
         var sessions = new List<Session>();
         foreach (string file in Directory.EnumerateFiles(paths.Source, "local_*.json"))
         {
+            ct.ThrowIfCancellationRequested();
             string name = Path.GetFileName(file);
             string id = Path.GetFileNameWithoutExtension(name)[6..];
             if (!Guid.TryParseExact(id, "D", out _) || IsLink(file) || HasDestination(Path.Combine(paths.Target, name))) continue;
@@ -71,7 +72,7 @@ internal static class DesktopLegacyHistory
         return new(paths.Context, sessions.OrderByDescending(row => row.Modified).ThenBy(row => row.Id).ToList());
     }
 
-    private static string CopyTranscript(string source, string target, string id)
+    private static string CopyTranscript(string source, string target, string id, CancellationToken ct)
     {
         string staging = Path.Combine(target, "imported-staging");
         if (IsLink(staging)) throw new IOException("目标暂存目录不可用。");
@@ -81,11 +82,21 @@ internal static class DesktopLegacyHistory
         {
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using (var input = File.OpenRead(source))
             using (var output = new FileStream(temp, options))
-                input.CopyTo(output);
-            string digest;
-            using (var copy = File.OpenRead(temp)) digest = Convert.ToHexStringLower(SHA256.HashData(copy));
+            {
+                byte[] buffer = new byte[81920];
+                int count;
+                while ((count = input.Read(buffer)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    output.Write(buffer, 0, count);
+                    hash.AppendData(buffer, 0, count);
+                }
+            }
+            ct.ThrowIfCancellationRequested();
+            string digest = Convert.ToHexStringLower(hash.GetHashAndReset());
             string path = Path.Combine(staging, $"legacy-{id}-{digest}.jsonl");
             try { File.Move(temp, path); }
             catch (IOException) when (File.Exists(path) && !IsLink(path))
@@ -98,7 +109,7 @@ internal static class DesktopLegacyHistory
         finally { File.Delete(temp); }
     }
 
-    internal static Result Restore(string userData, string organization, string context, string[] ids)
+    internal static Result Restore(string userData, string organization, string context, string[] ids, CancellationToken ct)
     {
         var locations = Locations(userData, organization);
         if (locations is not { } paths || paths.Context != context)
@@ -110,6 +121,7 @@ internal static class DesktopLegacyHistory
         int restored = 0;
         foreach (string id in selected)
         {
+            ct.ThrowIfCancellationRequested();
             string name = "local_" + id + ".json";
             string file = Path.Combine(paths.Source, name), target = Path.Combine(paths.Target, name);
             if (!File.Exists(file) || IsLink(file) || HasDestination(target)) continue;
@@ -118,7 +130,7 @@ internal static class DesktopLegacyHistory
                 var metadata = Metadata(file);
                 metadata["permissionMode"] = "auto";
                 if (StagedFile(metadata, paths.Source) is string transcript)
-                    metadata["stagedTranscriptPath"] = CopyTranscript(transcript, paths.Target, id);
+                    metadata["stagedTranscriptPath"] = CopyTranscript(transcript, paths.Target, id, ct);
                 DesktopKeyAccess.WriteProfileFile(target, JsonSerializer.SerializeToUtf8Bytes(metadata), overwrite:false);
                 restored++;
             }
