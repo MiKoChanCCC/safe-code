@@ -44,6 +44,8 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   if(op==='deployment.settings.get')result={accountSaved:true,localeRegion:'us_ny'};
   if(op==='resources')result={cpuPercent:18.4,memoryUsedBytes:3.2*1024**3,memoryTotalBytes:8*1024**3,diskUsedBytes:26*1024**3,diskTotalBytes:80*1024**3};
   if(op==='metrics')result={latencyMs:32,lossPercent:0};
+  if(op==='desktop.resolution.get')result={width:1280,height:800};
+  if(op==='safeCodeApi.publicStatus')result=window.gatewayFixture??null;
   if(op==='ip.info')result={location:'美国 · 洛杉矶',city:'Los Angeles',regionCode:'us',score:86,geoSource:'fixture'};
   if(op==='environment.assess')result={riskScore:18,level:'low',message:'低风险'};
   if(op==='desktopKey.status')result={configured:false,running:false};
@@ -51,6 +53,41 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   queueMicrotask(reply);
 }}};
 """
+
+
+def check_workspace_layout(page, platform, widths):
+    for width in widths:
+        page.set_viewport_size({'width': width, 'height': 700})
+        problems = page.evaluate("""() => {
+          const problems = [];
+          const rect = selector => document.querySelector(selector).getBoundingClientRect();
+          const near = (a,b) => Math.abs(a-b) <= 1;
+          const centerX = r => (r.left+r.right)/2;
+          const centerY = r => (r.top+r.bottom)/2;
+          if (innerWidth>540) {
+            for (const [left,right] of [['.ip-addresses','.network-top'],['.server-resources','.ip-intel'],['.connection-details-row','.environment-rating']]) {
+              const a=rect(left), b=rect(right);
+              if (!near(a.top,b.top)||!near(a.bottom,b.bottom)||!near(a.right,b.left)) problems.push(left);
+            }
+            for (const child of [1,2]) {
+              if (!near(centerY(rect('.ip-address-row:nth-child('+child+')')),centerY(rect('.network-top > div:nth-child('+child+')')))) problems.push('address reading '+child);
+            }
+            if (!near(rect('.server-resources dd').top,rect('#ip-location').top)) problems.push('resource values');
+          } else if (rect('.connection-card').bottom>rect('.network-card').top) problems.push('stacked overview');
+          if (!near(centerX(rect('.connection-details-row')),centerX(rect('#switch-server')))) problems.push('switch position');
+          const rail=rect('.workspace-bottom');
+          const entries=[...document.querySelectorAll('.gateway-statuses .gateway-status,#mount-guard-status,#services-entry')].map(e=>e.getBoundingClientRect()).filter(r=>r.height);
+          for (const r of entries) {
+            if (r.left<rail.left || r.right>rail.right || r.top<rail.top || r.bottom>rail.bottom) problems.push('footer overflow');
+            if (innerWidth>=640 && !near(centerY(r),centerY(entries[0]))) problems.push('split footer');
+          }
+          if (innerWidth>=640 && rail.height>38) problems.push('empty footer row');
+          const screen=document.querySelector('#workspace-screen');
+          if (screen.scrollWidth>screen.clientWidth) problems.push('horizontal overflow');
+          return problems;
+        }""")
+        assert not problems, (platform, width, problems)
+    page.set_viewport_size({'width': 820, 'height': 700 if platform=='windows' else 660})
 
 
 def run(evidence=None):
@@ -102,10 +139,35 @@ def run(evidence=None):
             else:
                 assert not page.evaluate('motion')
             page.wait_for_timeout(490)
+            if platform == 'windows':
+                expect(page.locator('#public-gateway-runtime')).to_have_text('公网网关 · 状态不可用')
+            else:
+                expect(page.locator('#public-gateway-runtime')).to_be_hidden()
+            check_workspace_layout(page, platform, (360, 420, 540, 541, 640, 740, 820, 1024))
             capture('deployment')
+            long_readings = {'#server-ingress':'2001:db8:9abc:def0:1234:5678:9abc:def0',
+                             '#ip-location':'美国 · 加利福尼亚州 · 洛杉矶',
+                             '#rating-state':'多个位置来源存在分歧',
+                             '#resource-disk':'1024.1 / 2048.0 G'}
+            def set_readings(values):
+                return page.evaluate("""values=>Object.fromEntries(Object.entries(values).map(([s,text])=>{
+                  const e=document.querySelector(s), previous=e.textContent;
+                  e.textContent=text;return [s,previous];
+                }))""", values)
+            previous = set_readings(long_readings)
+            try:
+                check_workspace_layout(page, platform, (360, 541, 660, 820))
+            finally:
+                set_readings(previous)
             page.locator('#maintenance-mode').click()
             page.wait_for_timeout(460)
             capture('maintenance')
+            title=page.locator('.desktop-card h3').bounding_box()
+            page.mouse.click(title['x']+title['width']/2,title['y']+title['height']/2)
+            assert page.evaluate("calls.some(m=>m.op==='desktop')")
+            page.locator('#desktop-resolution').click()
+            expect(page.locator('#resolution-dialog')).to_be_visible()
+            page.locator('#resolution-dialog .close').click()
             awaitable = page.locator('#server-switch-dialog')
             page.locator('#switch-server').click()
             expect(awaitable.locator('.server-option')).to_have_count(3)
@@ -128,9 +190,23 @@ def run(evidence=None):
             page.locator('#app-message-confirm').click()
             expect(page.locator('#workspace-hostname')).to_have_text('atlas-dev')
             page.evaluate("window.failDisconnect=false;window.holdConnect=false")
+            page.evaluate("""window.gatewayFixture={enabled:true,installed:true,backend:'cloudcli',gatewayRevision:999,active:2,concurrency:4,waiting:1,
+              subscription:{state:'available',windows:{five_hour:{used:12.5},seven_day:{used:86}}}}""")
             page.locator('#switch-server').click()
             awaitable.locator('.server-option').nth(1).click()
             expect(page.locator('#workspace-hostname')).to_have_text('atlas-build')
+            if platform=='windows':
+                quota=page.locator('#footer-claude-limits')
+                expect(quota.locator('[data-limit=five_hour]')).to_have_text('87.5%')
+                expect(quota.locator('[data-limit=seven_day]')).to_have_text('14%')
+                for width in (360, 740, 1024):
+                    page.set_viewport_size({'width':width,'height':700})
+                    assert quota.evaluate("""q=>{
+                      const rail=document.querySelector('.workspace-bottom').getBoundingClientRect();
+                      const limits=[...q.children].filter(e=>!e.hidden).map(e=>e.getBoundingClientRect());
+                      return limits.every(r=>r.width && r.left>=rail.left && r.right<=rail.right && r.bottom<=rail.bottom);
+                    }"""), width
+                page.set_viewport_size({'width':820,'height':700})
             args=page.evaluate("calls.filter(m=>m.op==='connect').at(-1).args")
             assert args['savedProfile'] and 'password' not in args and args['port']==2222
             page.locator('#switch-server').click()

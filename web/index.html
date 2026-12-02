@@ -82,11 +82,11 @@
       </section>
       <section class="network-card" aria-label="服务器网络状态">
         <div class="network-top"><div><span class="metric-label">连接延迟</span><strong>—</strong></div><div><span class="metric-label">丢包率</span><strong>—</strong></div></div>
-        <div class="ip-intel"><div class="ip-intel-label"><span>IP 归属与评分</span><span id="rating-state"></span></div>
-          <div class="ip-intel-data"><span id="ip-location">—</span><strong><span id="ip-score">—</span><small id="score-unit"></small></strong></div>
+        <div class="ip-intel">
+          <div class="ip-origin"><div class="ip-origin-label">IP 归属<span id="rating-state"></span></div><span id="ip-location">—</span></div>
+          <div class="ip-rating"><span id="score-source">Net.Coffee 评分</span><strong><span id="ip-score">—</span><small id="score-unit"></small></strong></div>
         </div>
         <div class="environment-rating" title="环境评分"><span>环境评分</span><strong id="environment-rating-result" role="status">未连接</strong></div>
-        <span id="score-source">Net.Coffee · IP 评分</span>
       </section>
     </div>
     <nav class="workspace-tabs" aria-label="工作模式">
@@ -103,7 +103,15 @@
     <section class="maintenance-panel" id="maintenance-panel" hidden>
       <div class="maintenance-cards unified-maintenance-cards">
         <button class="maintenance-card" id="account-card"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg><h3>工作账户</h3><p>查看用户名与密码</p><span>查看账户</span></button>
-        <article class="maintenance-card desktop-card"><button class="maintenance-card-trigger" id="desktop-card"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M12 16v5M7 21h10"/></svg><h3>远程桌面</h3><p>打开并连接服务器桌面</p><span>打开桌面</span></button><button type="button" id="desktop-credentials" class="text-button rdp-credentials-link" hidden>查看链接凭据</button><button type="button" id="desktop-resolution" class="text-button resolution-link">分辨率设置</button></article>
+        <article class="maintenance-card desktop-card">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M12 16v5M7 21h10"/></svg>
+          <h3>远程桌面</h3><p>打开并连接服务器桌面</p>
+          <div class="desktop-card-actions">
+            <button type="button" id="desktop-card" class="text-button"><span>打开桌面</span></button>
+            <button type="button" id="desktop-credentials" class="text-button" hidden>查看链接凭据</button>
+            <button type="button" id="desktop-resolution" class="text-button">分辨率设置</button>
+          </div>
+        </article>
         <button class="maintenance-card" id="terminal-card"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><h3>SSH 终端</h3><p>打开终端并连接服务器</p><span>连接终端</span></button>
         <article class="advanced-card"><div class="advanced-copy"><svg viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M9 13h6m-3-3v6"/></svg><div><h3>目录挂载</h3><p id="mount-summary">将本机目录挂载到服务器，支持多组目录。</p></div></div><div class="advanced-actions"><span id="mount-state">未安装</span><button class="deploy-button" id="install-mount">安装</button><button class="deploy-button" id="mount-settings">设置</button></div></article>
         <article class="advanced-card"><div class="advanced-copy"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18m-13 4-2 2 2 2m8-4 2 2-2 2"/></svg><div><h3>CloudCLI 网页界面</h3><p>在浏览器中使用 Claude Code。</p></div></div><div class="advanced-actions"><span id="cloud-state">未安装</span><button class="deploy-button" id="install-cloud">安装</button><button type="button" class="deploy-button" id="cloud-login" disabled>查询密码</button><button class="deploy-button" id="open-cloud" disabled>打开</button><button class="deploy-button" id="open-cloud-remote" disabled>其它设备打开</button></div></article>
@@ -113,14 +121,20 @@
         <article class="advanced-card bridge-card"><div class="advanced-copy"><img class="client-logo" src="../assets/codex-client.webp" alt="" width="22" height="22"><div><div class="client-card-heading"><h3>本地 Codex 接入</h3><p class="bridge-credit" id="bridge-credit">特别鸣谢：亚撒西の空白</p></div><p id="bridge-summary">习惯 Codex 客户端？在里面连接服务器上的 Claude。</p></div></div><div class="bridge-card-actions"><span id="bridge-state">未启动</span><button type="button" class="deploy-button" id="codex-launch" disabled aria-label="打开 Codex 客户端">打开客户端</button><button class="deploy-button" id="bridge-manage" disabled>设置</button></div></article>
       </div>
     </section>
-    <div class="workspace-bottom"><div class="gateway-statuses"><button type="button" id="mount-guard-status" class="text-button inactive" title="查看挂载守护状态">挂载守护 · 未挂载</button><span id="claude-gateway-status" aria-live="polite" class="gateway-status inactive">连通失败</span><span id="codex-gateway-status" aria-live="polite" class="gateway-status inactive">Codex网关未启用</span></div><div class="workspace-bottom-actions"><button class="text-button" data-open-services id="services-entry">更新与反馈</button></div>
-      <div class="public-gateway-footer" id="public-gateway-footer" hidden>
-        <button type="button" id="public-gateway-runtime" class="gateway-status">公网网关 · 正在读取</button>
-        <div id="footer-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量" hidden>
-          <span>Claude 用量</span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
+    <footer class="workspace-bottom">
+      <div class="gateway-statuses">
+        <button type="button" id="mount-guard-status" class="text-button inactive" title="查看挂载守护状态">挂载守护 · 未挂载</button>
+        <span id="claude-gateway-status" aria-live="polite" class="gateway-status inactive">连通失败</span>
+        <span id="codex-gateway-status" aria-live="polite" class="gateway-status inactive">Codex网关未启用</span>
+        <div id="public-gateway-footer" hidden>
+          <button type="button" id="public-gateway-runtime" class="gateway-status">公网网关 · 正在读取</button>
+          <div id="footer-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量" hidden>
+            <span>Claude 用量</span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
+          </div>
         </div>
       </div>
-    </div>
+      <div class="workspace-bottom-actions"><button class="text-button" data-open-services id="services-entry">更新与反馈</button></div>
+    </footer>
   </section>
 </main>
 <dialog class="account-window" id="maintenance-result" aria-labelledby="result-title"><header class="titlebar"><span class="app-name" id="result-title">工作账户</span><button class="close" id="close-result" aria-label="关闭账户窗口"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header><div class="account-body"><h2>工作账户</h2><p class="account-description">用于登录远程桌面和日常开发。</p><div id="result-body"></div><button class="primary" id="account-done">关闭</button></div></dialog>

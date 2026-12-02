@@ -1132,6 +1132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           document.querySelector('#claude-gateway-status').textContent='Claude 已接入';
           document.querySelector('#claude-gateway-status').classList.remove('inactive');
           await waitFor(()=>innerWidth===820,'home window width');
+          const box=selector=>document.querySelector(selector).getBoundingClientRect();
+          const aligned=(a,b)=>Math.abs(box(a).top-box(b).top)<=1;
+          if(!aligned('.server-resources','.ip-intel')||!aligned('.connection-details-row','.environment-rating'))throw Error('Workspace dividers do not align');
+          if(!aligned('#mount-guard-status','#services-entry')||box('#public-gateway-runtime').height||box('.workspace-bottom').height>38)throw Error('Unexpected macOS workspace footer layout');
           const sample={host:'192.0.2.42',username:'workspace',port:22};
           let selected;
           openServerPicker(sample,async()=>[sample,{...sample,host:'192.0.2.43'}],p=>{selected=p});

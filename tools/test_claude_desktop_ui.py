@@ -300,7 +300,7 @@ with sync_playwright() as p:
         page.locator('#codex-launch').scroll_into_view_if_needed()
         assert page.locator('.gateway-statuses').evaluate('''(e,width)=>{
           const group=e.getBoundingClientRect();
-          const children=[...e.children].map(x=>x.getBoundingClientRect());
+          const children=[...e.querySelectorAll('.gateway-status,#mount-guard-status')].map(x=>x.getBoundingClientRect()).filter(x=>x.height);
           const fits=children.every(x=>x.left>=group.left&&x.right<=group.right&&x.bottom<=group.bottom);
           return fits&&(width===360||children.every(x=>Math.abs(x.top-children[0].top)<1));
         }''',width)

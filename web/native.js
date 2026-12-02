@@ -1039,6 +1039,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       publicGatewayReachable=reachable;
       publicGatewayStatusError=error;
       badge.classList.toggle('inactive',!reachable||!publicGatewayEnabled);
+      badge.classList.toggle('unavailable',!reachable);
       badge.title=error||(publicGatewayEnabled?'打开 Safe Code API 网关管理':'打开 Safe Code API 公网设置');
       if(!reachable)badge.textContent=/SSH 认证失败|服务器身份已变化/.test(error||'')
         ?'公网网关 · 需检查 SSH':publicGatewayEnabled?'公网网关 · 管理连接重连中':'公网网关 · 状态不可用';
@@ -2142,6 +2143,17 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if($('#workspace-screen').hidden||!$('#developer-preview'))throw new Error('开发预览没有正常进入');
           await sizeRequest;await new Promise(r=>setTimeout(r,460));
           if(innerWidth<660 || $('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台未展开');
+          // The offline preview has no work account. Show its unavailable gateway reading for the status-bar check.
+          renderPublicGatewayStatus(null);
+          $('#public-gateway-footer').hidden=false;
+          const bounds=selector=>$(selector).getBoundingClientRect();
+          const dividerOffsets=[
+            bounds('.server-resources').top-bounds('.ip-intel').top,
+            bounds('.connection-details-row').top-bounds('.environment-rating').top
+          ];
+          const statusTops=['#mount-guard-status','#claude-gateway-status','#codex-gateway-status','#public-gateway-runtime','#services-entry'].map(s=>bounds(s).top);
+          if(dividerOffsets.some(offset=>Math.abs(offset)>1)||Math.max(...statusTops)-Math.min(...statusTops)>1)throw new Error('工作台分隔线或底栏未对齐');
+          const footerHeight=bounds('.workspace-bottom').height;
           await native('acceptance.capture',{tag:'deployment'});
           const sample={host:'192.0.2.42',username:'dev',port:22};
           let selected;
@@ -2151,7 +2163,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(selected?.port!==2222)throw new Error('未选中不同端口的服务器');
           switchMode('maintenance');if($('#maintenance-panel').hidden)throw new Error('维护模式不可见');
           await new Promise(r=>setTimeout(r,460));await native('acceptance.capture',{tag:'maintenance'});
-          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true});
+          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,dividerOffsets,footerHeight});
         }catch(error){await native('acceptance.done',{success:false,error:error.message});}return;
       }
 
