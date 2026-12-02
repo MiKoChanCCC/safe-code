@@ -11,7 +11,6 @@
   <ItemGroup><Content Include="../../web/tray.html;../../web/index.html;../../web/styles.css;../../web/app.js;../../web/client-preview.html;../../web/native.js;../../web/qrcode.min.js;../../web/gateway.html;../../web/gateway.css;../../web/gateway.js;../../web/gateway-charts.js;../../web/gateway-status.js;../../web/multi-gateway.js;../../web/multi-gateway.css" Link="Web/web/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><Content Include="../../assets/safe-code-logo.png" Link="Web/assets/safe-code-logo.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><Content Include="../../assets/server-login-tutorial.png" Link="Web/assets/server-login-tutorial.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
-  <ItemGroup><Content Include="../../assets/workspace-mascot.png" Link="Web/assets/workspace-mascot.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><Content Include="../../assets/claude-client.png;../../assets/codex-client.webp" Link="Web/assets/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><ProjectReference Include="../SafeCode.Core/SafeCode.Core.csproj" /></ItemGroup>
   <ItemGroup><Content Include="service-endpoints.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>

@@ -199,6 +199,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         config.userContentController.addUserScript(WKUserScript(source:flag,injectionTime:.atDocumentStart,forMainFrameOnly:true))
         return config
     }
+    private var deferredLayout: (layout: String, wide: Bool)?
+    func windowDidResize(_ notification: Notification) {
+        guard let resized = notification.object as? NSWindow, resized === window,
+              let next = deferredLayout, !window.styleMask.contains(.fullScreen), !window.isZoomed else { return }
+        resizeMainWindow(layout: next.layout, wide: next.wide)
+    }
+    func windowDidExitFullScreen(_ notification: Notification) { windowDidResize(notification) }
+
+    private func resizeMainWindow(layout: String, wide: Bool) {
+        if window.styleMask.contains(.fullScreen) || window.isZoomed {
+            deferredLayout = (layout, wide)
+            return
+        }
+        deferredLayout = nil
+        guard let area = window.screen?.visibleFrame else { return }
+        let size: NSSize
+        switch layout {
+        case "connecting": size = NSSize(width: 535, height: 66)
+        case "failed": size = NSSize(width: 535, height: 128)
+        case "identity": size = NSSize(width: 520, height: 350)
+        case "api": size = NSSize(width: 660, height: 495)
+        default: size = wide ? NSSize(width: 820, height: 660) : NSSize(width: 360, height: 536)
+        }
+        let old = window.frame
+        let compact = layout == "connecting" || layout == "failed" || layout == "identity"
+        window.contentMinSize = NSSize(width: 360, height: compact ? size.height : 460)
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        frame.size.width = min(frame.width, area.width)
+        frame.size.height = min(frame.height, area.height)
+        frame.origin.x = min(max(old.midX - frame.width / 2, area.minX), area.maxX - frame.width)
+        frame.origin.y = min(max(old.midY - frame.height / 2, area.minY), area.maxY - frame.height)
+        window.setFrame(frame, display: true)
+    }
+
     private func makeWindow() {
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:360,height:536),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title=isolated ? "Safe Code · 隔离预览":"Safe Code";window.minSize=NSSize(width:360,height:500);window.center();window.delegate=self;window.isReleasedWhenClosed=false
@@ -377,6 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "desktop":
             openRemoteDesktop(replyID:id)
         case "login.restoreAvailable":answer(id,!isolated && encryptionKey==nil && hasSavedLogin)
+        case "login.servers":
+            guard !isolated && hasSavedLogin else { answer(id,[] as [Any]); return }
+            withUnlockedSecrets(replyID:id,diagnostic:.loginRestore){self.request(op,args,completion:$0)}
         case "login.restoreSaved":
             guard !isolated && hasSavedLogin else{answer(id);return}
             withUnlockedSecrets(replyID:id,diagnostic:.loginRestore){self.request("login.restoreSaved",completion:$0)}
@@ -447,10 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             reconcileDialogs()
             answer(id,true)
         case "window.resize":
-            let wide=args["wide"] as? Bool ?? false
-            let api=args["layout"] as? String == "api"
-            window.setContentSize(NSSize(width:api ? 660:(wide ? 740:360),height:api ? 495:(wide ? 634:536)))
-            window.center();answer(id,true)
+            resizeMainWindow(layout:args["layout"] as? String ?? "",wide:args["wide"] as? Bool ?? false)
+            answer(id,true)
         case "window.drag":if let event=NSApp.currentEvent,event.type == .leftMouseDown {window.performDrag(with:event)};answer(id,true)
         case "window.minimize":window.miniaturize(nil);answer(id,true)
         case "window.maximize":window.zoom(nil);answer(id,true)
@@ -462,8 +497,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "window.gateway.open":openGateway(id)
         case "connect","preview.begin","connection.disconnect":
             guard !gatewayMutationPending && !gatewayOpening else{answer(id,error:"请等待当前网关操作完成。");return}
-            gatewayWindow?.close()
-            send(body)
+            if op == "connection.disconnect" && args["switching"] as? Bool == true {
+                request(op,args){ [weak self] result in
+                    if case .success = result { self?.gatewayWindow?.close() }
+                    self?.answer(id,with:result)
+                }
+            } else {
+                gatewayWindow?.close()
+                send(body)
+            }
         case "services.consent","services.confirm","diagnostics.consent","updates.check":serviceRequest(op,args,id:id,from:web)
         case "mount.status.open":toggleStatus();answer(id,true)
         case "open":openURL(args["url"] as? String ?? "");answer(id,true)
@@ -935,7 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in self?.runSmoke()}
     }
     private func saveSmokeScreenshot(_ name: String, replyID: String) {
-        let views=["notice","login","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","status","status-key"]
+        let views=["notice","login","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","status","status-key"]
         guard let output=smokeOutput, views.contains(name) ||
             (name.hasPrefix("dialog-") && name.count <= 48 && name.utf8.allSatisfy { $0 == 45 || (97...122).contains($0) }) else {
             answer(replyID,error:"Invalid smoke screenshot name");return
@@ -1072,7 +1114,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await waitPanel('',0);
         }
         if(capture) {
-          showScreen('workspace');switchMode('maintenance');
+          setWorkspacePhase('connecting');showScreen('workspace');
+          await waitFor(()=>innerWidth===535 && innerHeight===66,'compact connection window');
+          if([...document.querySelector('#workspace-screen').children].filter(e=>e.getClientRects().length).map(e=>e.id).join()!=='connection-progress')throw Error('Connecting window shows workspace controls');
+          await rpc('window.smoke.screenshot',{name:'connecting'});
+          const settleWorkspace=async()=>{await new Promise(r=>requestAnimationFrame(r));await Promise.all(document.querySelector('#workspace-screen').getAnimations({subtree:true}).filter(a=>a.effect?.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})));await new Promise(r=>requestAnimationFrame(r));};
+          setWorkspacePhase('ready');showScreen('workspace');switchMode('maintenance');
           document.querySelector('#server-ingress').textContent='192.0.2.42';
           document.querySelector('#server-address').textContent='198.51.100.27';
           document.querySelector('#resource-cpu').textContent='2.6 %';
@@ -1080,13 +1127,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           document.querySelector('#resource-disk').textContent='18.3 / 29.4 G';
           document.querySelector('#update-login-password').hidden=false;
           document.querySelector('#disconnect-server').hidden=false;
+          document.querySelector('#switch-server').hidden=false;
           document.querySelector('#host-state').textContent='已连接';
           document.querySelector('#claude-gateway-status').textContent='Claude 已接入';
           document.querySelector('#claude-gateway-status').classList.remove('inactive');
-          await waitFor(()=>innerWidth===740,'home window width');
+          await waitFor(()=>innerWidth===820,'home window width');
+          const sample={host:'192.0.2.42',username:'workspace',port:22};
+          let selected;
+          openServerPicker(sample,async()=>[sample,{...sample,host:'192.0.2.43'}],p=>{selected=p});
+          await waitPanel('server-switch-dialog',1);
+          await rpc('window.smoke.screenshot',{name:'server-switch'});
+          document.querySelector('#server-switch-list button:enabled').click();
+          await waitPanel('',0);
+          if(selected?.host!=='192.0.2.43')throw Error('Wrong saved server selected');
           if(getComputedStyle(document.querySelector('.window'),'::after').content!=='none')throw Error('Duplicate macOS border shown');
           if(getComputedStyle(document.querySelector('#public-gateway-footer')).display!=='none')throw Error('Extra gateway footer shown');
-          await rpc('window.smoke.screenshot',{name:'maintenance'});
+          await settleWorkspace();await rpc('window.smoke.screenshot',{name:'maintenance'});
           document.querySelector('#desktop-credentials').click();
           await waitPanel('desktop-credentials-dialog',1);
           const credentialValues=[...document.querySelectorAll('#desktop-credentials-fields code')].map(e=>e.textContent);
@@ -1096,7 +1152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await waitPanel('',0);
           await waitFor(()=>!document.querySelector('#desktop-credentials-fields').textContent,'desktop credentials cleared');
           switchMode('deployment');
-          await rpc('window.smoke.screenshot',{name:'deployment'});
+          await settleWorkspace();await rpc('window.smoke.screenshot',{name:'deployment'});
           switchMode('maintenance');
           const entry=document.querySelector('#claude-desktop-manage');
           entry.disabled=false;

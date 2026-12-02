@@ -405,6 +405,7 @@ internal sealed class MacBackend : IDisposable
                     &&hostControl?.CanResume(remembered)==true;
                 return remembered!=null&&(resumeHost||SshSession.CanResumePublicGateway(directory,remembered))?remembered:null;
             case "login.load":case "login.restoreSaved":return LocalSecrets.IsUnlocked?LocalSecrets.Load():null;
+            case "login.servers": return LocalSecrets.Login.List();
             case "connection.info":return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
                 if(connectionPending!=0)throw new InvalidOperationException("请等待当前连接完成。");
@@ -420,6 +421,9 @@ internal sealed class MacBackend : IDisposable
             case "notice.accept":File.WriteAllText(Path.Combine(directory,"notice-accepted-v2"),DateTimeOffset.UtcNow.ToString("O"));return true;
             case "connection.cancel":connecting?.Cancel();challenge=null;return true;
             case "connection.disconnect":
+                if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
+                    (session?.HasMounts == true || hostControl?.Enabled == true))
+                    throw new InvalidOperationException("请先停用本机控制，并安全卸载目录，再切换服务器。");
                 if(activeMutations>0||Interlocked.CompareExchange(ref connectionPending,1,0)!=0)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
                 try
@@ -442,7 +446,12 @@ internal sealed class MacBackend : IDisposable
                 {
                     connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(ct);
                     session?.Dispose();session=new(directory);session.Log+=line=>Log(step,line);session.DirectoryLog+=line=>Log("folder",line);
-                    var settings=new ConnectionSettings(Read("host"),Read("username"),Read("password"),args.TryGetProperty("port",out var port)?port.GetInt32():22);
+                    var host = Read("host");
+                    var username = Read("username");
+                    int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
+                    var settings = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True
+                        ? LocalSecrets.Login.Find(host, username, sshPort)
+                        : new ConnectionSettings(host, username, Read("password"), sshPort);
                     var server=await session.ConnectAsync(settings,_=>false,connecting.Token);challenge=null;
                     var warnings=new List<string>();
                     if (!LocalSecrets.IsUnlocked)
@@ -540,7 +549,7 @@ internal sealed class MacBackend : IDisposable
             case "mount.apply":step="mount_apply";return await RequireSession().ApplyMountsAsync(JsonSerializer.Deserialize<List<MountMapping>>(args.GetProperty("mappings"),JsonDefaults.Options)??[],ct);
             case "ip.apply":
                 step="ip_policy";var changed=await RequireSession().ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少设置。"),ct);
-                try{if(LocalSecrets.IsUnlocked&&LocalSecrets.Load() is {} saved)LocalSecrets.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port});}
+                try{if(LocalSecrets.IsUnlocked&&LocalSecrets.Load() is {} saved)LocalSecrets.Login.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port}, saved);}
                 catch{Log("connection","服务器设置已应用，但本机保存的登录信息未能更新。");}
                 return changed;
             case "socks.probe":

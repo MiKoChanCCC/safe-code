@@ -41,6 +41,7 @@ public sealed class MainWindow : Window
     private bool closingApproved;
     private bool exitRequested,exitInProgress;
     private WindowState mainWindowState = WindowState.Normal;
+    private (string Layout, bool Wide)? deferredLayout;
     private const string MainPageUrl = "https://safe-code.local/web/index.html";
     private readonly MainPageRecovery mainPageRecovery = new();
     private MountTray? mountTray;
@@ -79,6 +80,36 @@ public sealed class MainWindow : Window
             await page.ExecuteScriptAsync("void window.safeCodeWebsiteTrial(" + JsonSerializer.Serialize(code) + ")");
         }
         catch (InvalidOperationException) { pendingTrialCode ??= code; }
+    }
+
+    private void ResizeForScreen(string layout, bool wide)
+    {
+        if (WindowState != WindowState.Normal) { deferredLayout = (layout, wide); return; }
+        deferredLayout = null;
+        var (width, height) = layout switch
+        {
+            "connecting" => (535, 106),
+            "failed" => (535, 173),
+            "identity" => (520, 390),
+            "api" => (660, 495),
+            _ => wide ? (820, 700) : (360, 536)
+        };
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var origin = PointToScreen(new System.Windows.Point());
+        double w = Math.Min(width, area.Width / dpi.DpiScaleX);
+        double h = Math.Min(height, area.Height / dpi.DpiScaleY);
+        // Keep the centre on the same monitor, including monitors left of the primary display.
+        double x = Math.Clamp(origin.X + (ActualWidth - w) * dpi.DpiScaleX / 2,
+            area.Left, Math.Max(area.Left, area.Right - w * dpi.DpiScaleX));
+        double y = Math.Clamp(origin.Y + (ActualHeight - h) * dpi.DpiScaleY / 2,
+            area.Top, Math.Max(area.Top, area.Bottom - h * dpi.DpiScaleY));
+        MinHeight = Math.Min(h, layout is "connecting" or "failed" or "identity" ? height : 495);
+        Left += (x - origin.X) / dpi.DpiScaleX;
+        Top += (y - origin.Y) / dpi.DpiScaleY;
+        Width = w;
+        Height = h;
     }
 
     public MainWindow(string[] arguments)
@@ -135,6 +166,11 @@ public sealed class MainWindow : Window
         SystemEvents.PowerModeChanged+=PowerChanged;
         Closed+=(_,_)=>SystemEvents.PowerModeChanged-=PowerChanged;
         Loaded += LoadMainPage;
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Normal && deferredLayout is {} next)
+                Dispatcher.BeginInvoke(() => ResizeForScreen(next.Layout, next.Wide));
+        };
         if(!IsAcceptance)
         {
             keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
@@ -700,11 +736,8 @@ public sealed class MainWindow : Window
                 gatewayWindow?.Close();
                 connecting?.Cancel();pendingHostTrust=null;clients.Dispose();session?.Dispose();session=null;return true;
             case "window.resize":
-                var api = Read("layout") == "api";
-                MinHeight = api ? 495 : 500;
-                Width = api ? 660 : args.GetProperty("wide").GetBoolean() ? 740 : 360;
-                Height = api ? 495 : args.GetProperty("wide").GetBoolean() ? 634 : 536;
-                Left = Math.Max(0, (SystemParameters.WorkArea.Width - Width) / 2); Top = Math.Max(0, (SystemParameters.WorkArea.Height - Height) / 2); return true;
+                ResizeForScreen(Read("layout"), args.GetProperty("wide").GetBoolean());
+                return true;
             case "window.drag":
                 ReleaseCapture(); SendMessage(new System.Windows.Interop.WindowInteropHelper(this).Handle, 0xA1, (IntPtr)2, IntPtr.Zero); return true;
             case "window.minimize":
@@ -735,6 +768,7 @@ public sealed class MainWindow : Window
                 return remembered!=null&&(claudeBridge?.Preference.Matches(remembered)==true||SshSession.CanResumePublicGateway(dataDirectory,remembered))?remembered:null;
             case "login.restoreAvailable": return LocalSecrets.HasSavedLogin;
             case "login.load": case "login.restoreSaved": return LocalSecrets.Load();
+            case "login.servers": return LocalSecrets.Login.List();
             case "connection.info": return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
                 if(deploying||connectionPending||maintenanceOperations>1)throw new InvalidOperationException("请等待当前操作完成后更新登录密码。");
@@ -751,7 +785,7 @@ public sealed class MainWindow : Window
             case "pickFolder": var dialog = new OpenFolderDialog { Title = "选择要挂载到 VPS 的本地目录", InitialDirectory=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) }; return dialog.ShowDialog(this) == true ? dialog.FolderName : null;
             case "acceptance.capture":
                 if(!IsAcceptance)throw new InvalidOperationException("未启用验收模式。");
-                string tag=Read("tag");if(tag!="login"&&tag!="notice"&&tag!="deployment"&&tag!="mount"&&tag!="custom"&&tag!="services"&&tag!="loading"&&tag!="error"&&tag!="advanced"&&tag!="trust"&&tag!="resolution"&&tag!="draft"&&tag!="install"&&tag!="folder"&&tag!="maintenance"&&tag!="ip"&&tag!="update")throw new ArgumentException("截图标识无效。");
+                string tag=Read("tag");if(tag!="login"&&tag!="notice"&&tag!="deployment"&&tag!="mount"&&tag!="custom"&&tag!="services"&&tag!="loading"&&tag!="error"&&tag!="advanced"&&tag!="trust"&&tag!="resolution"&&tag!="draft"&&tag!="install"&&tag!="folder"&&tag!="maintenance"&&tag!="ip"&&tag!="update"&&tag!="switch")throw new ArgumentException("截图标识无效。");
                 await Task.Delay(200);using(var image=File.Create(arguments[2]+"."+tag+".png"))await browser.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,image);return true;
             case "acceptance.window-sizes":
                 if(!IsAcceptance)throw new InvalidOperationException("未启用验收模式。");
@@ -777,6 +811,9 @@ public sealed class MainWindow : Window
                 _ = Dispatcher.BeginInvoke(() => Close()); return true;
             case "connection.cancel": connecting?.Cancel();pendingHostTrust=null;return true;
             case "connection.disconnect":
+                if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
+                    (session?.HasMounts == true || hostControl?.Enabled == true || claudeBridge?.Running == true))
+                    throw new InvalidOperationException("请先停用本机控制和正在运行的本机通道，并安全卸载目录，再切换服务器。");
                 if(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
                 exitInProgress=true;
@@ -808,7 +845,12 @@ public sealed class MainWindow : Window
                 session?.Dispose(); session = new SshSession(dataDirectory);
                 session.Log += text => {if(IsAcceptance)File.AppendAllText(arguments[2]+".stage.log","SSH "+text+"\n");QueueLog(activeStep,text);};
                 session.DirectoryLog+=text=>QueueLog("folder",text);
-                var settings = new ConnectionSettings(Read("host"), Read("username"), Read("password"), args.TryGetProperty("port", out var port) ? port.GetInt32() : 22);
+                    var loginHost = Read("host");
+                    var loginUser = Read("username");
+                    int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
+                    var settings = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True
+                        ? LocalSecrets.Login.Find(loginHost, loginUser, sshPort)
+                        : new ConnectionSettings(loginHost, loginUser, Read("password"), sshPort);
                     var current=session;var server=await Task.Run(()=>current.ConnectAsync(settings,host=>acceptanceFingerprint!=null&&acceptanceFingerprint==host.Fingerprint,connecting.Token),connecting.Token);
                     pendingHostTrust=null;
                     var gatewayWarnings=new List<string>();
@@ -919,7 +961,7 @@ public sealed class MainWindow : Window
                 try
                 {
                     var changed=await RequireSession().ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少 IP 设置。"),lifetime.Token);
-                    try{var saved=LocalSecrets.Load();if(saved!=null)LocalSecrets.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port});}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
+                    try{var saved=LocalSecrets.Load();if(saved!=null)LocalSecrets.Login.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port}, saved);}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
                     return changed;
                 }
                 finally{deploying=false;activeStep="";}

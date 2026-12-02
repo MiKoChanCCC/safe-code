@@ -13,11 +13,43 @@ using Microsoft.Extensions.Logging;
 namespace SafeCode.Desktop;
 internal static class MacSelfTest
 {
+    private static void CheckSavedLoginProfiles()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string path = Path.Combine(directory, "profiles.aes");
+            var store = new SavedLoginStore(path, LocalSecrets.Protect, LocalSecrets.Unprotect);
+            var first = new ConnectionSettings("first.example", "dev", "fixture-one", 22);
+            var second = new ConnectionSettings("second.example", "dev", "fixture-two", 2222);
+            var altUser = first with { Username = "Dev", Password = "fixture-three" };
+            var altPort = first with { Port = 2222 };
+            File.WriteAllBytes(path, LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(first, JsonDefaults.Options)));
+            if (store.Load() != first || store.List().Length != 1) throw new Exception("旧登录记录未迁入。");
+            foreach (var settings in new[] { second, altUser, altPort, first }) store.Save(settings);
+            if (store.List().Length != 4 || store.Load() != first || store.Find("SECOND.EXAMPLE", "dev", 2222) != second ||
+                store.Find(first.Host, "Dev", 22) != altUser || store.Find(first.Host, "dev", 2222) != altPort)
+                throw new Exception("服务器切换或去重错误。");
+            var replaced = first with { Host = "new.example", Password = "fixture-new" };
+            store.Save(replaced, first);
+            string metadata = JsonSerializer.Serialize(store.List(), JsonDefaults.Options);
+            if (metadata.Contains("password", StringComparison.OrdinalIgnoreCase) || metadata.Contains("fixture") ||
+                store.List().Length != 4 || store.Load() != replaced)
+                throw new Exception("服务器列表或入口迁移错误。");
+            var legacy = JsonSerializer.Deserialize<ConnectionSettings>(LocalSecrets.Unprotect(File.ReadAllBytes(path)), JsonDefaults.Options);
+            if (legacy != replaced) throw new Exception("旧客户端无法读取当前登录记录。");
+            File.WriteAllBytes(path, [1, 2, 3]);
+            if (store.Load() != first || store.List().Length != 4) throw new Exception("多服务器登录备份恢复失败。");
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     public static async Task RunAsync()
     {
         LocalSecrets.Initialize(RandomNumberGenerator.GetBytes(32));byte[] plain=Encoding.UTF8.GetBytes("fixture-password-not-a-real-secret");byte[] cipher=LocalSecrets.Protect(plain);
         if(!LocalSecrets.Unprotect(cipher).SequenceEqual(plain))throw new Exception("加密保存往返失败。");
         cipher[^1]^=1;try{LocalSecrets.Unprotect(cipher);throw new Exception("接受了被改写的密文。");}catch(CryptographicException){}
+        CheckSavedLoginProfiles();
         if(MacClients.Quote("a'b")!="'a'\\''b'")throw new Exception("Shell 参数转义失败。");
         string Feed(string suffix)=>JsonSerializer.Serialize(new{tag_name="Beta-0.4.4.2",draft=false,prerelease=true,assets=new[]{new{name="SafeCode-Beta-0.4.4.2-"+suffix,browser_download_url="https://github.com/Muchuaner/safe-code/releases/download/Beta-0.4.4.2/SafeCode-Beta-0.4.4.2-"+suffix,digest="sha256:"+new string('a',64),size=123}}});
         using(var win=JsonDocument.Parse(Feed("Setup-x64.exe")))if(ClientServices.ParseRelease(win.RootElement,"Beta-0.4.4.1","macOS-arm64.dmg").CanInstall)throw new Exception("Mac 更新误选 Windows 安装包。");

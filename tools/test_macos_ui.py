@@ -48,9 +48,13 @@ with sync_playwright() as p:
  assert page.locator('.window-controls').is_hidden();assert page.locator('#codex-launch').is_disabled();assert page.locator('#claude-desktop-launch').count()==0;assert '暂不可用' in page.locator('#bridge-state').inner_text()
  assert 'macOS' in page.locator('#usage-detail').inner_text();assert '系统设置' in page.locator('.host-risk small').inner_text()
  assert page.locator('#score-source').get_attribute('href') is None
- assert page.locator('#mount-guard-status').evaluate('el=>getComputedStyle(el).backgroundColor')=='rgb(255, 248, 220)'
+ guard = page.locator('#mount-guard-status')
+ assert 'inactive' in guard.get_attribute('class').split()
+ inactive_color = guard.evaluate("el => getComputedStyle(el, '::before').backgroundColor")
  page.evaluate("safeCodeMountStatus({count:1,state:'connected',message:'Connected'})")
- page.wait_for_function("getComputedStyle(document.querySelector('#mount-guard-status')).backgroundColor==='rgb(247, 250, 246)'")
+ expect(guard).to_contain_text('守护中')
+ assert 'inactive' not in guard.get_attribute('class').split()
+ page.wait_for_function("previous => getComputedStyle(document.querySelector('#mount-guard-status'), '::before').backgroundColor !== previous", arg=inactive_color)
  page.locator('#bridge-manage').click()
  page.wait_for_selector('#app-message-dialog[open]')
  assert '自行承担后果' in page.locator('#app-message-body').inner_text()

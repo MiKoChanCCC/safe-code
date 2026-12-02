@@ -36,8 +36,9 @@ with sync_playwright() as p:
         if remembered and notice:
             page.wait_for_function("calls.includes('connect')")
             if failure:
-                page.wait_for_selector('#app-message-dialog[open]')
-                assert 'SSH unavailable' in page.locator('#app-message-dialog').inner_text()
+                page.wait_for_selector('#workspace-screen[data-phase="failed"]')
+                assert 'SSH unavailable' in page.locator('#connection-progress-text').inner_text()
+                assert page.locator('#retry-connect').is_visible() and page.locator('#edit-connection').is_visible()
             else:
                 page.wait_for_function("calls.includes('bridge.status')")
                 if warning:page.wait_for_selector('#app-message-dialog[open]')

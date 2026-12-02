@@ -99,7 +99,8 @@ with sync_playwright() as p:
         page.set_viewport_size({'width':width,'height':900})
         button=workspace_key.bounding_box()
         maintenance=page.locator('#maintenance-mode').bounding_box()
-        assert button['y']>=maintenance['y']+maintenance['height']
+        assert button['x'] >= maintenance['x'] + maintenance['width']
+        assert abs((button['y'] + button['height']/2) - (maintenance['y'] + maintenance['height']/2)) < 2
     page.set_viewport_size({'width':1000,'height':900})
     workspace_key.click()
     page.locator('#api-manage-key').click()

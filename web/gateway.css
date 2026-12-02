@@ -3,12 +3,12 @@
   --type-medium: 14px;
   --type-small: 12px;
   color-scheme: light;
-  --paper: #f5f7f4;
+  --paper: #f5f6f3;
   --surface: #fff;
-  --ink: #182a24;
-  --muted: #566b61;
-  --line: #dce5de;
-  --accent: #24664f;
+  --ink: #202923;
+  --muted: #59665f;
+  --line: #dce2dc;
+  --accent: #17634f;
   --accent-wash: #e6f2e9;
   --danger: #9f3839;
   --danger-wash: #faeeee;
