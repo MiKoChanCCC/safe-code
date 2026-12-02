@@ -53,6 +53,25 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(stored['correlation'],event['context']);self.assertEqual(stored['report']['stage'],'job_started')
         feedback['eventId']=str(uuid.uuid4());feedback['context']=None
         self.assertEqual(self.post('/v1/feedback',feedback),202)
+    def test_device_check_reasons_are_scoped_to_gateway_rejections(self):
+        event = self.diagnostic_v2()
+        event['schema'] = 3
+        gateway = dict(endpoint='count_tokens', platform='windows', responseBytes=0, sseError=False,
+                       httpStatus=503, stage='local_device_check')
+        event['report'].update(operation='desktop_key_request', gateway=gateway)
+        for stage, status, reason, expected in [
+                ('local_device_check',503,None,202), ('device_check',503,None,202),
+                ('device_check',503,'device_offline',202), ('device_check',503,'device_service_unavailable',202),
+                ('device_check',503,'device_state_unavailable',202), ('device_check',503,'private text',400),
+                ('local_device_check',503,'device_offline',400), ('device_check',200,'device_offline',400)]:
+            with self.subTest(stage=stage,status=status,reason=reason):
+                event['eventId'] = event['context']['operationId'] = str(uuid.uuid4())
+                gateway.update(stage=stage,httpStatus=status)
+                gateway.pop('deviceReason',None)
+                if reason is not None:
+                    gateway['deviceReason'] = reason
+                self.assertEqual(self.post('/v1/diagnostics',event), expected)
+
     def test_gateway_diagnostics_are_searchable_and_reject_unstructured_fields(self):
         event=self.diagnostic_v2()
         event['schema']=3

@@ -39,11 +39,12 @@ GATEWAY_ERROR_TYPES = {
 GATEWAY_CHOICES = {
     'endpoint': {'messages','models','count_tokens'}, 'platform': {'macos','windows'},
     'backend': {'claude_code','cloudcli','unknown'},
-    'stage': {'gateway_auth','device_check','request_decode','gateway_validation','gateway_queue',
+    'stage': {'local_device_check','gateway_auth','device_check','request_decode','gateway_validation','gateway_queue',
               'session_route','cloudcli_connect','cloudcli_response','cli_turn','anthropic_response'},
     'modelFamily': {'opus','sonnet','haiku','fable','mythos'},
     'errorType': GATEWAY_ERROR_TYPES, 'anthropicError': GATEWAY_ERROR_TYPES,
     'anthropicEvidence': {'cli_event','cli_error_text'},
+    'deviceReason': {'device_offline','device_service_unavailable','device_state_unavailable'},
 }
 GATEWAY_BOUNDS = {
     'active': 1000000, 'waiting': 1000000, 'slots': 1000000, 'gatewayMs': 900000,
@@ -57,6 +58,8 @@ GATEWAY_STATUSES = {'httpStatus','gatewayStatus','cloudcliStatus','anthropicStat
 def validate_gateway(detail):
     if not isinstance(detail, dict) or not {'endpoint','platform','responseBytes','sseError'} <= detail.keys():
         raise ValueError('网关诊断字段无效')
+    if 'deviceReason' in detail and (detail.get('httpStatus') != 503 or detail.get('stage') != 'device_check'):
+        raise ValueError('设备错误码与诊断阶段不符')
     for key, value in detail.items():
         if key in GATEWAY_CHOICES:
             valid = isinstance(value, str) and value in GATEWAY_CHOICES[key]

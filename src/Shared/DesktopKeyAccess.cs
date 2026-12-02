@@ -443,6 +443,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 catch(Exception e) when(!ctx.RequestAborted.IsCancellationRequested &&
                     e is InvalidOperationException or OperationCanceledException or IOException or HttpRequestException)
                 {
+                    failure=e is OperationCanceledException ? new TimeoutException() : e;
+                    gateway?.LocalDeviceRejection();
                     var reason=e is InvalidOperationException?e.Message:"设备回连验证未完成，请检查 SafeCode 的连接状态后重试。";
                     await RelayError(ctx,503,"api_error","device_offline",reason);
                     return;
@@ -456,7 +458,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             {
                 res.Headers.TryGetValues("X-SafeCode-Gateway-Diagnostic",out var headers);
                 gateway.Response((int)res.StatusCode,headers);
-                if(!res.IsSuccessStatusCode && !await gateway.IsUnsupportedTokenCountAsync(res,ctx.RequestAborted))
+                if(await gateway.IsFailureAsync(res,ctx.RequestAborted))
                     failure=new HttpRequestException(null,null,res.StatusCode);
             }
             ctx.Response.StatusCode=(int)res.StatusCode;

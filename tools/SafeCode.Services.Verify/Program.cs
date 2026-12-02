@@ -69,11 +69,35 @@ try{
  using(var response=new HttpResponseMessage(HttpStatusCode.NotFound)){
   response.Content=new StringContent(unsupportedCount,Encoding.UTF8,"application/json");
   var count=new GatewayDiagnostic("count_tokens");
-  Assert(await count.IsUnsupportedTokenCountAsync(response,default),"expected probe was reported as a failure");
+  Assert(!await count.IsFailureAsync(response,default),"expected probe was reported as a failure");
   Assert(await response.Content.ReadAsStringAsync()==unsupportedCount,"probe body was consumed");
-  Assert(!await new GatewayDiagnostic("messages").IsUnsupportedTokenCountAsync(response,default),"suppressed chat 404");
+  Assert(await new GatewayDiagnostic("messages").IsFailureAsync(response,default),"suppressed chat 404");
   response.Content=new StringContent("""{"error":{"type":"not_found_error","message":"Unknown route"}}""",Encoding.UTF8,"application/json");
-  Assert(!await count.IsUnsupportedTokenCountAsync(response,default),"suppressed unrelated count 404");
+  Assert(await count.IsFailureAsync(response,default),"suppressed unrelated count 404");
+ }
+ foreach (string endpoint in new[] { "messages", "count_tokens" })
+ {
+  var local = new GatewayDiagnostic(endpoint);
+  local.LocalDeviceRejection();
+  var detail = local.Finish(0);
+  Assert(Equals(detail["stage"],"local_device_check") && Equals(detail["httpStatus"],503) &&
+         !detail.ContainsKey("gatewayStatus") && !detail.ContainsKey("id"),"local rejection attributed to gateway");
+ }
+ foreach (var (stage,code,expected) in new[] {
+  ("device_check","device_offline",true), ("device_check","device_service_unavailable",true),
+  ("device_check","device_state_unavailable",true), ("cli_turn","device_offline",false), ("device_check","private",false) })
+ {
+  var diagnostic = new GatewayDiagnostic("count_tokens");
+  diagnostic.Response(503,[JsonSerializer.Serialize(new {protocol=1,stage})]);
+  string wire = JsonSerializer.Serialize(new {error=new {code,message="private error message"}});
+  using var rejection = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+   { Content = new StringContent(wire,Encoding.UTF8,"application/json") };
+  Assert(await diagnostic.IsFailureAsync(rejection,default),"device error suppressed");
+  var detail = diagnostic.Finish(wire.Length);
+  Assert(detail.TryGetValue("deviceReason",out var reason)==expected && (!expected||Equals(reason,code)),
+         "incorrect device failure reason");
+  Assert(!JsonSerializer.Serialize(detail).Contains("private") && await rejection.Content.ReadAsStringAsync()==wire,
+         "rejection body leaked or was changed");
  }
  var relay=new GatewayDiagnostic("messages");
  relay.Response(200,null);
