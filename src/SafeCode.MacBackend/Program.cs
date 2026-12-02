@@ -557,7 +557,7 @@ internal sealed class MacBackend : IDisposable
     }
     private SshSession RequireGatewaySession() => connectionPending == 0 && session?.Server != null
         ? session : throw new InvalidOperationException("请先连接服务器。");
-    private SshSession RequireSession()=>connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:throw new InvalidOperationException("SSH 已断开，请重新连接。");
+    private SshSession RequireSession()=>connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
     private DesktopKeyAccess KeyAccess()=>keyAccess??=new DesktopKeyAccess(directory,LocalSecrets.Protect,LocalSecrets.Unprotect,
         diagnostics:services);
     private void Log(string operation,string line)

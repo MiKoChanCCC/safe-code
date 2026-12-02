@@ -29,6 +29,7 @@ OPERATIONS=LEGACY_OPERATIONS|{
 LEGACY_SIGNALS={'package_lock_wait','dns_failure','disk_full','package_fetch_failed','package_interrupted','remote_started','packages_present','request_uploaded','job_started','ssh_authenticated','agent_ready','package_unpacking','package_configuring'}
 SIGNALS=LEGACY_SIGNALS|{'claude_download_started','claude_download_verified'}
 ERRORS={'ssh_auth_failed','ssh_timeout','ssh_connection_failed','network_error','json_invalid','mount_failed','mount_timeout','mount_target_invalid','deployment_busy','none','cancelled','directory_not_found','file_not_found','access_denied','timeout','crypto_error','http_error','io_error','invalid_argument','operation_failed'}|LEGACY_SIGNALS
+DESKTOP_LAUNCH_ERRORS={'desktop_ssh_unavailable','desktop_not_ready'}
 RELAY_ERRORS={'gateway_invalid_request','gateway_auth_failed','gateway_conflict','gateway_rate_limited',
               'gateway_not_supported','gateway_upstream_failed'}
 SITES={'unknown','account_draft_clear','account_draft_save','account_draft_read','remote_task','directory_mount','connection'}
@@ -91,6 +92,8 @@ def validate_diagnostic(report,extended=False, gateway=False):
         validate_gateway(report['gateway'])
     operations=OPERATIONS if extended else LEGACY_OPERATIONS
     errors=ERRORS|RELAY_ERRORS if extended else ERRORS
+    if extended and report['operation']=='desktop_launch' and report['outcome']=='failure':
+        errors=errors|DESKTOP_LAUNCH_ERRORS
     for key,allowed in [('operation',operations),('outcome',{'success','failure','cancelled'}),('errorKind',errors),('failureSite',SITES)]:
         if not isinstance(report[key],str) or report[key] not in allowed:raise ValueError('诊断值不受支持')
     if not extended and report['errorKind'] in {'ssh_auth_failed','ssh_timeout','ssh_connection_failed','network_error','json_invalid','mount_failed','mount_timeout','mount_target_invalid','deployment_busy'}:raise ValueError('旧版诊断错误码无效')

@@ -198,6 +198,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     async function beginPreview(){
       await native('preview.begin');
       developerPreview=true;connectionAttempt++;stopConnectionMonitors();connectionReady=false;connectionInFlight=false;nativeServer=null;
+      renderDesktopCard();
       resetHostControl();
       $('#advanced-dialog').close();enterDeveloperPreview();lockWorkspace(false);$('#connection-progress').hidden=true;
       setMetrics(null);for(const value of $$('.network-top strong'))value.textContent='—';
@@ -219,6 +220,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(server.observedEgressIp){serverConnection.egressIp=server.observedEgressIp;$('#server-address').textContent=server.observedEgressIp;}
       if(server.ipPolicy)serverConnection.ingressIp=server.ipPolicy.ingressIp;
       $('#ip-policy-summary').textContent=server.ipPolicy?.lockEgress?'住宅出口已固定；外部检测：'+(server.observedEgressIp||'待确认'):'未固定出口，当前实际出口：'+(server.observedEgressIp||'待确认');
+      renderDesktopCard();
       updateSocksCard(server.socksEgress);
       $('#mount-state').textContent=server.mountReady?'已安装':'未安装';$('#install-mount').disabled=server.mountReady;$('#install-mount').textContent=server.mountReady?'已安装':'安装';
       $('#cloud-state').textContent=server.cloudReady?'已就绪':'未安装';$('#install-cloud').disabled=server.cloudReady;$('#install-cloud').textContent=server.cloudReady?'已安装':'安装';$('#open-cloud').disabled=!server.cloudReady;if($('#open-cloud-remote'))$('#open-cloud-remote').disabled=!server.cloudReady;
@@ -532,7 +534,25 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       };
       dialog.addEventListener('close',()=>fields.replaceChildren());
     }
-    async function runMaintenanceCard(selector,action){const card=$(selector);const caption=card.querySelector('span');const text=caption.textContent;card.disabled=true;caption.textContent='正在连接…';try{await action();}catch(e){showAppMessage(e.message);}finally{card.disabled=false;caption.textContent=text;}}
+    function renderDesktopCard(){
+      const card=$('#desktop-card');
+      if(card.hasAttribute('aria-busy'))return;
+      const needsInstall=nativeServer?.desktopReady===false;
+      card.disabled=needsInstall;
+      card.querySelector('span').textContent=needsInstall?'请先安装虚拟桌面':'打开桌面';
+    }
+    async function runMaintenanceCard(selector,action,refresh){
+      const card=$(selector);
+      if(card.disabled)return;
+      const caption=card.querySelector('span'), text=caption.textContent;
+      card.disabled=true;card.setAttribute('aria-busy','true');caption.textContent='正在连接…';
+      try{await action();}
+      catch(e){showAppMessage(e.message);}
+      finally{
+        card.removeAttribute('aria-busy');card.disabled=false;caption.textContent=text;
+        refresh?.();
+      }
+    }
     $('#desktop-card').onclick=()=>runMaintenanceCard('#desktop-card',async()=>{
       const result=await native('desktop');
       if(isMac&&result?.installationRequired){
@@ -540,7 +560,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           link:{url:result.installationURL,label:'在 Mac App Store 安装 Windows App'}
         });
       }
-    });
+    },renderDesktopCard);
     $('#terminal-card').onclick=()=>runMaintenanceCard('#terminal-card',async()=>{const result=await native('terminal');if(result)applyServer(result);});
     let advancedOperation=null;let displayedOperation=null;const operationHistory=new Map();
     function appendOperationLog(line){

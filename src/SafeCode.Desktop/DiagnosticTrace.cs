@@ -8,6 +8,9 @@ using System.Net.Sockets;
 
 namespace SafeCode.Desktop;
 
+internal sealed class SshSessionUnavailableException(string message) : InvalidOperationException(message);
+internal sealed class DesktopNotReadyException() : InvalidOperationException("请先安装虚拟桌面。");
+
 // 诊断只输出固定词表，原始日志、异常文本、堆栈和请求参数从不进入报告。
 internal sealed record DiagnosticSignal(int Seconds,string Code);
 internal sealed record DiagnosticReport(string Operation,string Outcome,string ErrorKind,string FailureSite,int DurationSeconds,DiagnosticSignal[] Signals,int OmittedLines,string Stage,
@@ -126,6 +129,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
         // 就把本地目录校验、参数校验或安装前置检查误标为远端失败。
         Exception cause=error;
         while(cause is InvalidOperationException&&cause is not RemoteOperationException&&cause.InnerException!=null)cause=cause.InnerException;
+        if(operation=="desktop_launch" && cause is SshSessionUnavailableException)return "connection";
         if(cause is RemoteOperationException)return "remote_task";
         if(cause is SshAuthenticationException or SshConnectionException or SshOperationTimeoutException or SocketException)
             return operation=="connection"?"connection":"remote_task";
@@ -154,7 +158,12 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
     public DiagnosticReport Finish(Exception? error)
     {
         // 对远端包装后的异常仅提取已知错误码，不上传原始 message。
-        string kind=ErrorKind(error);
+        string kind=(operation,error) switch
+        {
+            ("desktop_launch", SshSessionUnavailableException)=>"desktop_ssh_unavailable",
+            ("desktop_launch", DesktopNotReadyException)=>"desktop_not_ready",
+            _=>ErrorKind(error)
+        };
         string? signal=error==null?null:ClassifyLine(error.Message);
         if(signal!=null&&PhaseRanks.ContainsKey(signal))signal=null;
         if(signal!=null){Observe(error!.Message);kind=signal;}

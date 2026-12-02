@@ -41,7 +41,7 @@ internal sealed class MacClients(string directory)
         RdpResizePreferences display, CancellationToken ct)
     {
         if (session.Server?.DesktopReady != true)
-            throw new InvalidOperationException("请先安装虚拟桌面。");
+            throw new DesktopNotReadyException();
         var endpoint = await session.RequestAsync<DesktopEndpoint>("desktop_public", DesktopOptions(session), ct);
         await SshSession.VerifyPublicRemoteDesktopAsync(endpoint.Ip, endpoint.Port, endpoint.CertificateFingerprint, ct);
         string folder = Path.Combine(directory, "Desktops");

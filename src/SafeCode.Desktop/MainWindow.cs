@@ -960,7 +960,7 @@ public sealed class MainWindow : Window
     }
     private SshSession RequireGatewaySession() => !connectionPending && session?.Server != null
         ? session : throw new InvalidOperationException("请先连接服务器。");
-    private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new InvalidOperationException("SSH 连接已断开，请重新连接。");
+    private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new SshSessionUnavailableException("SSH 连接已断开，请重新连接。");
     private async Task RespondAsync(string id, object? result, string? error)
     {
         if (lifetime.IsCancellationRequested || browser.CoreWebView2 == null) return;

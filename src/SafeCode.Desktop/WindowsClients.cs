@@ -54,7 +54,7 @@ public sealed class WindowsClients : IDisposable
     }
     private async Task<RdpDesktop> LaunchDesktopAsync(SshSession session,CancellationToken ct,DesktopResolution? resolution=null)
     {
-        if(session.Server?.DesktopReady!=true)throw new InvalidOperationException("请先安装虚拟桌面。");
+        if(session.Server?.DesktopReady!=true)throw new DesktopNotReadyException();
         var account=await session.RequestAsync<AccountInfo>("desktop_account",null,ct);
         var connection=await session.PrepareRemoteDesktopAsync(account.Username,false,ct);
         ObjectDisposedException.ThrowIf(disposed, this);

@@ -53,6 +53,16 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(stored['correlation'],event['context']);self.assertEqual(stored['report']['stage'],'job_started')
         feedback['eventId']=str(uuid.uuid4());feedback['context']=None
         self.assertEqual(self.post('/v1/feedback',feedback),202)
+    def test_desktop_launch_prerequisites_are_scoped_to_failed_launches(self):
+        for kind in ('desktop_ssh_unavailable','desktop_not_ready'):
+            for op,status in [('desktop_launch',202),('desktop',400),('connection',400)]:
+                event=self.diagnostic_v2()
+                event['report'].update(operation=op, errorKind=kind, stage='started', signals=[])
+                self.assertEqual(self.post('/v1/diagnostics',event),status)
+        legacy=self.diagnostic()
+        legacy['report'].update(operation='desktop',errorKind='desktop_not_ready')
+        self.assertEqual(self.post('/v1/diagnostics',legacy),400)
+
     def test_device_check_reasons_are_scoped_to_gateway_rejections(self):
         event = self.diagnostic_v2()
         event['schema'] = 3
