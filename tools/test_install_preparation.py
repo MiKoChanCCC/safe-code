@@ -4,6 +4,21 @@ from pathlib import Path
 from unittest.mock import patch,Mock
 spec=importlib.util.spec_from_file_location('agent',Path(__file__).resolve().parents[1]/'src/SafeCode.Core/Remote/agent.py');a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
 class Installation(unittest.TestCase):
+    def test_only_a_healthy_private_xrdp_listener_can_survive_reconfiguration(self):
+        private='LISTEN 0 2 127.0.0.1:3389 0.0.0.0:* users:(("xrdp",pid=118,fd=7))'
+        public=private.replace('127.0.0.1:3389','0.0.0.0:3389')
+        with patch.object(a,'active',return_value=True), patch.object(a,'run') as query, \
+             patch.object(a,'desktop_tls_fingerprint',return_value='A'*64) as tls:
+            for listing in ('',public,private+'\n'+public,private.replace('"xrdp"','"other"')):
+                query.return_value.stdout=listing
+                self.assertFalse(a.healthy_private_desktop_listener())
+            tls.assert_not_called()
+            query.return_value.stdout=private
+            self.assertTrue(a.healthy_private_desktop_listener())
+            tls.assert_called_once_with('127.0.0.1')
+            tls.side_effect=ConnectionRefusedError()
+            self.assertFalse(a.healthy_private_desktop_listener())
+
     def test_public_desktop_config_preserves_loopback_and_is_idempotent(self):
         initial = ('[Globals]\nport=tcp://127.0.0.1:3389\nsecurity_layer=negotiate\n'
                    '[Xorg]\nport=-1\n')

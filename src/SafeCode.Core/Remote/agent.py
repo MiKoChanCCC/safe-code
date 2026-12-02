@@ -709,15 +709,20 @@ def setup_desktop(options):
     new,count=re.subn(r'(?m)^port=(?:3389|tcp://[^\n]+:3389)\s*$', 'port=tcp://127.0.0.1:3389',text,count=1)
     if count!=1:raise RuntimeError('无法安全识别 xrdp 监听设置，未修改配置。')
     if not (STATE/'backup-xrdp.ini').exists():write(STATE/'backup-xrdp.ini',text,0o600)
-    write(config,new)
-    config=Path('/etc/xrdp/sesman.ini');text=config.read_text()
+    changed=new!=text
+    if changed:write(config,new)
+    config=Path('/etc/xrdp/sesman.ini');original=config.read_text();text=original
     if not (STATE/'backup-sesman.ini').exists():write(STATE/'backup-sesman.ini',text,0o600)
     for key,value in {'AllowRootLogin':'false','MaxSessions':'1','KillDisconnected':'false','DisconnectedTimeLimit':'0','IdleTimeLimit':'0'}.items():
         text=re.sub(r'(?m)^'+key+r'=.*$',key+'='+value,text)
-    write(config,text)
+    if text!=original:
+        write(config,text)
+        changed=True
     setup_xsession();run(['usermod','-aG','ssl-cert','xrdp'])
     user_write('.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml','<?xml version="1.0"?><channel name="xfwm4" version="1.0"><property name="general" type="empty"><property name="use_compositing" type="bool" value="false"/></property></channel>')
-    run(['systemctl','enable','xrdp']);run(['systemctl','start','xrdp-sesman']);run(['systemctl','restart','xrdp'])
+    run(['systemctl','enable','xrdp']);run(['systemctl','start','xrdp-sesman'])
+    if changed or not healthy_private_desktop_listener():
+        run(['systemctl','restart','xrdp'])
     require_desktop_services()
     log('XFCE 与 xrdp 已就绪。RDP 仅监听回环地址，通过 SSH 连接。')
 
@@ -726,6 +731,21 @@ RDP_LOOPBACK='tcp://127.0.0.1:3389'
 RDP_PUBLIC_MARKER='; Safe Code public RDP\n'
 
 XRDP_CONFIG=Path('/etc/xrdp/xrdp.ini')
+
+def healthy_private_desktop_listener():
+    if not active('xrdp'):
+        return False
+    try:
+        sockets=run(['ss','-Hltnp',f'sport = :{RDP_PORT}'],timeout=5).stdout.splitlines()
+        if len(sockets)!=1:
+            return False
+        fields=sockets[0].split()
+        if len(fields)<6 or fields[3]!=f'127.0.0.1:{RDP_PORT}' or '("xrdp",' not in fields[5]:
+            return False
+        desktop_tls_fingerprint('127.0.0.1')
+        return True
+    except (OSError,RuntimeError,subprocess.TimeoutExpired):
+        return False
 
 def xrdp_global_section(text):
     return re.search(r'(?ims)^\[Globals\][ \t]*\n(.*?)(?=^\[|\Z)',text)
