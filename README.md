@@ -12,6 +12,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6b4a3a?style=for-the-badge" alt="MIT License"></a>
 </p>
 
+<p align="center">
+  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="https://img.shields.io/badge/加入%20QQ%20群-1500%20人%E5%A4%A7%E7%BE%A4-1677FF?style=for-the-badge" alt="加入 QQ 群｜1500 人大群"></a>
+</p>
+
 macOS 版支持 Apple Silicon（arm64），安装、构建与验证范围见 [Mac 使用说明](docs/MACOS.md)。
 
 ## ✨ 功能
@@ -38,5 +42,5 @@ macOS 版支持 Apple Silicon（arm64），安装、构建与验证范围见 [Ma
 ---
 
 <p align="center">
-  <a href="docs/WINDOWS.md">使用说明</a> · <a href="https://qm.qq.com/q/cyUWAwYKQg">QQ 群</a> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
+  <a href="docs/WINDOWS.md">使用说明</a> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
 </p>
