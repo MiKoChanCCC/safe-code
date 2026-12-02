@@ -13,7 +13,7 @@
 </p>
 
 <h2 align="center">
-  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="https://static-res.qq.com/static-res/imqq/qq-logo.png" width="24" height="24" alt=""> 加入QQ群 [1500人]</a>
+  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" alt=""> 加入QQ群 [1500人]</a>
 </h2>
 
 macOS 版支持 Apple Silicon（arm64），安装、构建与验证范围见 [Mac 使用说明](docs/MACOS.md)。
