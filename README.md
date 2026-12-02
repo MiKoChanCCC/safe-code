@@ -13,7 +13,7 @@
 </p>
 
 <h2 align="center">
-  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" align="absmiddle" alt=""> 加入QQ群 (1500人) (进群免费使用Cloud)</a>
+  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" align="absmiddle" alt=""> 加入QQ群(2000人)进群免费使用</a>
 </h2>
 
 <p align="center">
@@ -44,5 +44,5 @@
 ---
 
 <p align="center">
-  <a href="docs/WINDOWS.md">使用说明</a> · <strong><a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（1500人）</a></strong> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
+  <a href="docs/WINDOWS.md">使用说明</a> · <strong><a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（2000人）</a></strong> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
 </p>
