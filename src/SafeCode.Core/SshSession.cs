@@ -15,6 +15,7 @@ namespace SafeCode.Core;
 public sealed partial class SshSession : IDisposable
 {
     private static readonly TimeSpan SshLoginTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan SshRetryBannerTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan SshSetupTimeout = TimeSpan.FromSeconds(90);
     private SshClient? client;
     private string remoteDirectory = "";
@@ -54,6 +55,7 @@ public sealed partial class SshSession : IDisposable
         try
         {
             var routes = await SshRoute.RankAsync(settings, cancellationToken);
+            var retryTimedOutBanner = false;
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var route = routes[Math.Min(attempt, routes.Length - 1)];
@@ -82,6 +84,12 @@ public sealed partial class SshSession : IDisposable
                 Log?.Invoke($"正在尝试 SSH {route.Label}…");
                 using var loginDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 loginDeadline.CancelAfter(SshLoginTimeout);
+                // Keep the normal login window on slow servers. Only the extra banner attempt is shorter.
+                if (retryTimedOutBanner)
+                {
+                    loginDeadline.CancelAfter(SshRetryBannerTimeout);
+                    candidate.ServerIdentificationReceived += (_, _) => loginDeadline.CancelAfter(SshLoginTimeout);
+                }
                 try
                 {
                     await candidate.ConnectAsync(loginDeadline.Token);
@@ -90,14 +98,16 @@ public sealed partial class SshSession : IDisposable
                     break;
                 }
                 catch (Exception error) when (attempt == 0 && !hostKeyReceived && !cancellationToken.IsCancellationRequested &&
-                    (routes.Length > 1 && (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException && loginDeadline.IsCancellationRequested)
-                     || routes.Length == 1 && ClosedBeforeIdentification(error)))
+                    CanRetryLogin(error, info, routes.Length > 1, loginDeadline.Token))
                 {
                     DisposeMountResource(candidate);
                     client = null;
                     if (routes.Length == 1)
                     {
-                        Log?.Invoke("SSH 服务在发送协议标识前关闭了连接，稍后重试一次。");
+                        retryTimedOutBanner = !ClosedBeforeIdentification(error);
+                        Log?.Invoke(retryTimedOutBanner
+                            ? "等待 SSH 协议标识超时，重新连接一次。"
+                            : "SSH 服务在发送协议标识前关闭了连接，稍后重试一次。");
                         await Task.Delay(TimeSpan.FromMilliseconds(750), cancellationToken);
                     }
                 }
@@ -150,6 +160,14 @@ public sealed partial class SshSession : IDisposable
             throw;
         }
     }
+    private static bool CanRetryLogin(Exception error, ConnectionInfo info, bool hasAlternateRoute, CancellationToken deadline)
+    {
+        var timedOut = error is OperationCanceledException && deadline.IsCancellationRequested;
+        if (hasAlternateRoute) return timedOut || SshRoute.IsNetworkFailure(error);
+        return ClosedBeforeIdentification(error) ||
+               string.IsNullOrEmpty(info.ServerVersion) && (timedOut || error is SshOperationTimeoutException);
+    }
+
     public static bool ClosedBeforeIdentification(Exception error) => error is SshConnectionException &&
         error.Message.Contains("before a valid SSH identification string was received", StringComparison.OrdinalIgnoreCase);
 
