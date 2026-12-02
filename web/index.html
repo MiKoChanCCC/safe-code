@@ -125,7 +125,7 @@
   <header class="titlebar"><span class="app-name" id="socks-title">开发模式</span><button type="button" class="close" id="socks-close" aria-label="关闭开发模式"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header>
   <form class="config-body" id="socks-form">
     <h2>SOCKS5 整机出口</h2>
-    <p class="config-description">保留机房 IP 接入，把 Ubuntu 主机主动发起的 TCP 和 UDP 连接通过代理出站。</p>
+    <p class="config-description">保留机房 IP 接入，公网 TCP 和 UDP 连接通过代理出站。本机访问 IPv4 链路本地的云管理服务（HTTP、HTTPS）和 NTP 校时服务时使用原网络。</p>
     <div class="socks-warning" role="note"><strong>开发功能，谨慎使用</strong><p>代理故障时，受控的出站连接会中断。原入口的入站回复保留，包括 SSH 管理连接。</p></div>
     <div id="socks-setup">
       <label for="socks-url">SOCKS5 代理地址</label>
