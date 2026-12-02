@@ -39,4 +39,10 @@ SSH 终端调用 macOS 的 Terminal 和 SSH 客户端。登录信息与工作账
 
 ## 本地构建
 
-使用 Apple Silicon、Apple Command Line Tools 和 .NET 10 SDK 构建安装包。
+在装有 Apple Command Line Tools、.NET 10 SDK 和 Python 3.11 或更高版本的 Apple Silicon Mac 上，从仓库根目录运行以下命令，生成带拖拽安装引导的 DMG。
+
+```sh
+python3 -m venv .local/dmg-venv
+.local/dmg-venv/bin/python -m pip install -r tools/requirements-macos-dmg.txt
+.local/dmg-venv/bin/python tools/build_macos.py
+```

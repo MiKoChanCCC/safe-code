@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a self-contained Apple Silicon app and disk image without changing installed apps or publishing."""
 from verify_gateway_bundle import verify_gateway_bundle
+from build_macos_dmg import build_disk_image, require_dmgbuild
 import argparse,hashlib,json,os,plistlib,shutil,subprocess,tarfile,tempfile,urllib.request
 from pathlib import Path,PurePosixPath
 root=Path(__file__).resolve().parents[1]
@@ -8,6 +9,8 @@ frp_version='0.65.0';frp_archive='frp_'+frp_version+'_darwin_arm64.tar.gz'
 frp_url='https://github.com/fatedier/frp/releases/download/v'+frp_version+'/'+frp_archive
 frp_sha256='bce3badaf40cf5d3811c9eae593f3b24833bf7cb13b8b7c3f9453e94af45ded1'
 p=argparse.ArgumentParser();p.add_argument('--arch',choices=['arm64'],default='arm64');p.add_argument('--dotnet',default=str(root/'.local/dotnet/dotnet') if (root/'.local/dotnet/dotnet').is_file() else shutil.which('dotnet') or 'dotnet');p.add_argument('--output-dir',type=Path,default=root/'dist/macos');p.add_argument('--sign-identity',default='-');p.add_argument('--skip-dmg',action='store_true');p.add_argument('--work-dir',type=Path,default=Path.home()/'Library/Caches/SafeCode/Builds');a=p.parse_args()
+if not a.skip_dmg:
+ require_dmgbuild()
 sdk=subprocess.check_output([a.dotnet,'--list-sdks'],text=True)
 if not any(line.startswith('10.') for line in sdk.splitlines()):raise SystemExit('需要 .NET 10 SDK；可用 --dotnet 指定 SDK 所在的 dotnet。')
 if not shutil.which('swiftc'):raise SystemExit('需要 Apple Command Line Tools / Swift。')
@@ -80,10 +83,8 @@ run(['xattr','-cr',app])
 subprocess.run(['xattr','-xd','com.apple.FinderInfo',str(app)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 run(['codesign','--force','--sign',a.sign_identity,'--timestamp=none',app]);run(['codesign','--verify','--deep','--strict',app])
 if not a.skip_dmg:
- with tempfile.TemporaryDirectory(prefix='safecode-dmg-') as temp:
-  stage=Path(temp);shutil.copytree(app,stage/app.name,symlinks=True);(stage/'Applications').symlink_to('/Applications')
-  image=base.parent/('SafeCode-'+version+'-macOS-'+a.arch+'.dmg')
-  run(['hdiutil','create','-volname','Safe Code','-srcfolder',stage,'-format','UDZO','-ov',image])
+ image=base.parent/('SafeCode-'+version+'-macOS-'+a.arch+'.dmg')
+ build_disk_image(app,image)
  image.with_suffix('.dmg.sha256').write_text(hashlib.sha256(image.read_bytes()).hexdigest()+'  '+image.name+'\n')
 (base/'build-report.json').write_text(json.dumps({'app':str(app),'architecture':a.arch,'version':version,'notarized':False},ensure_ascii=False,indent=2))
 print(json.dumps({'app':str(app),'architecture':a.arch,'files':len(manifest['files']),'notarized':False},ensure_ascii=False))
