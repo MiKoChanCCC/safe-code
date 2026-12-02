@@ -5008,6 +5008,8 @@ class CloudCliBackend:
                             raise CloudCliError('本轮已中断。请在原对话发送下一条消息。', 400)
                         raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409)
                     return json.loads(prior[0])
+                if auto_mode and not web_account:
+                    raise CloudCliError('此网关尚未配置 Auto 权限检查所需的 CloudCLI 网页授权。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
                 compact_context = desktop_compact_context(messages[:-1]) if scope else None
                 saved = self.closed_question_binding(db, namespace, interrupted_prefixes) if interrupted_prefixes else None
                 edit = None
@@ -5134,8 +5136,6 @@ class CloudCliBackend:
                              or auto_mode or existing_project or desktop_project
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
                 if chat_mode:
-                    if auto_mode and not web_account:
-                        raise CloudCliError('此网关需要连接 CloudCLI 网页账户才能执行 Auto 权限检查。请联系网关管理员。', 503)
                     cloudcli_websocket()
                     self.question_token()
                 payload['projectPath'] = project

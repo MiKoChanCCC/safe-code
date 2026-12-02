@@ -4065,10 +4065,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
         auto = {**payload, 'safeguards': [
             {'type': 'dangerous_tool_use', 'classifier_context': {'v': 1, 'permission_mode': 'auto'}},
         ]}
-        for request, session in ((payload, uuid.uuid4().hex), (auto, None)):
-            with self.assertRaisesRegex(gateway.CloudCliError, 'Auto 权限检查') as failure:
-                manager.run(request, session_header=session)
-            self.assertEqual(failure.exception.status, 503)
+        with patch.object(manager.cloudcli, 'project_for_directory', wraps=manager.cloudcli.project_for_directory) as route:
+            for request, session in ((payload, uuid.uuid4().hex), (auto, None)):
+                with self.assertRaisesRegex(gateway.CloudCliError, 'Auto 权限检查') as failure:
+                    manager.run(request, session_header=session)
+                self.assertEqual((failure.exception.status, failure.exception.error_type), (400, 'invalid_request_error'))
+                self.assertIn('补录 CloudCLI 网页授权', str(failure.exception))
+            route.assert_not_called()
         self.assertFalse(self.cloud.requests)
 
     def test_desktop_one_time_permission_confirms_the_original_remote_operation(self):
