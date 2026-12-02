@@ -2936,7 +2936,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def test_new_desktop_answer_with_continue(self):
         self.assert_desktop_question_flow(new_format=True, retry='继续')
 
-    def assert_desktop_question_flow(self, new_format=False, retry=None):
+    def test_desktop_question_with_an_accompanying_follow_up(self):
+        self.assert_desktop_question_flow(new_format=True, note='Keep the Sample ID.\nCheck the case.')
+
+    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None):
         credentials = {'username': 'fixture-user', 'password': 'fixture-password'}
         second_model = 'claude-sonnet-5-5'
         self.config['models'].append(second_model)
@@ -2958,7 +2961,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
             for label in ('Size', 'Texture'):
                 questions['questions'].append({**questions['questions'][1], 'header': label, 'question': label + '?'})
                 choices[label + '?'] = 'Formal'
-        pending = {'requestId': 'fixture-approval', 'toolName': 'AskUserQuestion', 'input': questions,
+        native_input = questions.copy()
+        if note:
+            native_input['annotations'] = {question: {'preview': 'Original preview'}, 'Texture?': {'notes': 'Original note'}}
+        pending = {'requestId': 'fixture-approval', 'toolName': 'AskUserQuestion', 'input': native_input,
                    'sessionId': CLOUD_SESSION}
         actions = []
         accepted = threading.Event()
@@ -3031,6 +3037,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                {'role': 'user', 'content': [result]}]
             if retry:
                 follow_messages[-1]['content'].append({'type': 'text', 'text': retry})
+            if note:
+                for text in note.splitlines():
+                    follow_messages[-1]['content'].append({'type': 'text', 'text': text})
+                follow_messages[-1]['content'].append({'type': 'text', 'text': '<system-reminder>fixture</system-reminder>'})
             second_request = conversation('unused', model=second_model, messages=follow_messages, tools=tools)
             if new_format:
                 result['content'] = rendered.replace('follow what they actually say.', 'continue.')
@@ -3043,10 +3053,32 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(self.request(second_request, session=str(uuid.uuid4()))[0], 409)
             self.assertEqual(self.request(conversation('Do something different.'))[0], 409)
             self.assertEqual(actions, [dispatch])
-            status, reply = self.request(second_request)
+            original_blocks = follow_messages[-1]['content'][:]
+            if note:
+                denied = {'type': 'tool_result', 'tool_use_id': card['id'], 'is_error': True, 'content': ''}
+                follow_messages[-1]['content'][0] = denied
+                self.assertEqual(self.request(second_request)[0], 400)
+                follow_messages[-1]['content'][0] = result
+                with patch.object(self.manager, 'review_prompt', side_effect=gateway.CloudCliError('fixture blocked', 403)):
+                    self.assertEqual(self.request(second_request)[0], 403)
+                self.assertEqual(actions, [dispatch])
+                with patch.object(self.manager, 'review_prompt', return_value='Reviewed: ' + note) as reviewer:
+                    status, reply = self.request(second_request)
+                    self.assertEqual(self.request(second_request), (status, reply))
+                    reviewer.assert_called_once_with(note)
+            else:
+                status, reply = self.request(second_request)
             self.assertEqual(status, 200, reply)
             self.assertEqual(reply['model'], MODEL)
             self.assertIn('Fixture selections accepted.', reply['content'][0]['text'])
+            if retry:
+                # Rev76 stored only the original “继续” transcript. Retry with a different rendering after upgrade.
+                legacy = gateway.history_signature([*follow_messages, reply], 'cloudcli')
+                with closing(sqlite3.connect(self.manager.cloudcli.path)) as db, db:
+                    db.execute('DELETE FROM sessions WHERE session=? AND history<>?', (CLOUD_SESSION, legacy))
+                    self.assertEqual(db.execute('SELECT history FROM sessions WHERE session=?',
+                                                (CLOUD_SESSION,)).fetchall(), [(legacy,)])
+                follow_messages[-1]['content'] = [result]
             self.assertEqual(self.request(second_request), (200, reply))
             if new_format:
                 blocks = follow_messages[-1]['content']
@@ -3057,15 +3089,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertEqual(self.request(second_request), (200, reply))
                 blocks.append({'type': 'text', 'text': 'Choose something else.'})
                 self.assertEqual(self.request(second_request)[0], 400)
-                blocks[:] = [result]
-                if retry:
-                    blocks.append({'type': 'text', 'text': retry})
+                blocks[:] = original_blocks
+            updated = {**native_input, 'answers': choices}
+            if note:
+                updated['annotations'] = {question: {'preview': 'Original preview'},
+                                          'Texture?': {'notes': 'Original note\n\nReviewed: ' + note}}
             self.assertEqual(actions, [
                 dispatch,
                 {'type': 'chat.subscribe', 'sessions': [{'sessionId': CLOUD_SESSION}]},
                 {'type': 'chat.permission-response', 'allow': True, 'requestId': pending['requestId'],
-                 'updatedInput': {**questions, 'answers': choices}},
+                 'updatedInput': updated},
             ])
+            if note or retry:
+                # Desktop can keep the rendering of the retried answer in its next transcript.
+                follow_messages[-1]['content'] = [result, {'type': 'text', 'text': 'Try again'}]
             follow_up = conversation('unused', messages=[*follow_messages, {'role': 'assistant', 'content': reply['content']},
                                                         {'role': 'user', 'content': 'Continue in the same chat.'}], tools=tools)
             status, reply = self.request(follow_up)

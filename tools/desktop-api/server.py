@@ -41,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 76
+GATEWAY_REVISION = 77
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -401,16 +401,22 @@ class PublicHandler(Handler):
 
     def diagnostic_result(self, status, error_type):
         report = super().diagnostic_result(status, error_type)
-        if report and status == 503 and self.digest:
+        if report and (status == 503 or (status == 409 and report['stage'] == 'session_route')) and self.digest:
             endpoint = 'count_tokens' if self.path.partition('?')[0] == COUNT_TOKENS_PATH else 'messages'
+            reason = self.device_failure or report['errorType']
+            if status == 409:
+                reason = self.route_conflict
+                if reason not in ('question_closing', 'session_unmatched', 'previous_unconfirmed'):
+                    reason = 'session_conflict'
             logging.getLogger(__name__).warning(
-                'SafeCode Desktop 503 request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
-                report['id'], endpoint, report['stage'], self.device_failure or report['errorType'], report['gatewayMs'])
+                'SafeCode Desktop %d request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
+                status, report['id'], endpoint, report['stage'], reason, report['gatewayMs'])
         return report
 
     def do_POST(self):
         self.digest = None
         self.device_failure = None
+        self.route_conflict = None
         self.device = None
         if self.path.partition('?')[0] in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)

@@ -1153,6 +1153,32 @@ if sys.stdin.buffer.read(1) == b'\r':
             self.assertFalse(public.manage({'action':'list'})['activation_required'])
             self.assertIsNotNone(free_issue())
 
+    def test_session_conflict_log_uses_only_a_fixed_reason_and_the_returned_request_id(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.path = '/v1/messages'
+        handler.digest = self.digests[0]
+        handler.device_failure = None
+        handler.headers = {'X-SafeCode-Diagnostics': '1'}
+        for reason in ('session_unmatched', 'question_closing', 'previous_unconfirmed', 'private content'):
+            handler.route_conflict = reason
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='session_route')
+                with self.assertLogs(server.__name__, level='WARNING') as logs:
+                    report = handler.diagnostic_result(409, 'invalid_request_error')
+            expected = 'session_conflict' if reason == 'private content' else reason
+            self.assertEqual([r.getMessage() for r in logs.records], [
+                f"SafeCode Desktop 409 request={report['id']} endpoint=messages "
+                f"stage=session_route reason={expected} elapsed_ms={report['gatewayMs']}"])
+            self.assertNotIn('route_reason', report)
+        with self.assertNoLogs(server.__name__, level='WARNING'):
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='device_check')
+                handler.diagnostic_result(409, 'invalid_request_error')
+            handler.headers.clear()
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='session_route')
+                self.assertIsNone(handler.diagnostic_result(409, 'invalid_request_error'))
+
     def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
         handler = object.__new__(server.PublicHandler)
         handler.headers = {'X-SafeCode-Diagnostics': '1'}

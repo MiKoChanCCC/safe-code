@@ -1158,8 +1158,9 @@ class DesktopHistory:
 
 class CloudCliError(GatewayError):
     """A safe error at the CloudCLI boundary; never exposes agent text or paths."""
-    def __init__(self, message, status=502):
+    def __init__(self, message, status=502, *, route_reason=None):
         super().__init__(message, status)
+        self.route_reason = route_reason
         self.error_type = {
             401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error',
             413: 'request_too_large', 429: 'rate_limit_error', 529: 'overloaded_error',
@@ -1419,8 +1420,10 @@ class CloudCliApproval:
             return None
         return cls(session, request_id, original, block)
 
-    def decision(self, result):
+    def decision(self, result, *, note='', review=None):
         decision = {'type': 'chat.permission-response', 'requestId': self.request_id, 'allow': False}
+        if note and (self.tool_name != 'AskUserQuestion' or result.get('is_error') is True):
+            raise CloudCliError('Please send additional text separately from a tool approval or dismissed question', 400)
         if result.get('is_error') is True:
             return {**decision, 'message': 'The user declined or dismissed the request in Claude Desktop.'}
         content = result.get('content')
@@ -1473,7 +1476,18 @@ class CloudCliApproval:
             if selected == '拒绝':
                 return {**decision, 'message': 'The user denied this tool request in Claude Desktop.'}
             raise CloudCliError('Choose Allow once or Deny for this CloudCLI tool request', 400)
-        return {**decision, 'allow': True, 'updatedInput': {**self.original, 'answers': answers}}
+        updated = {**self.original, 'answers': answers}
+        if note:
+            # The native tool returns annotations alongside the choices, in question order.
+            last = questions[-1]
+            annotations = updated.get('annotations', {})
+            previous = annotations.get(last, {}) if isinstance(annotations, dict) else None
+            if not isinstance(previous, dict) or not isinstance(previous.get('notes', ''), str):
+                raise CloudCliError('CloudCLI returned invalid question annotations')
+            text = review(note) if review is not None else note
+            notes = '\n\n'.join(filter(None, (previous.get('notes'), text)))
+            updated['annotations'] = {**annotations, last: {**previous, 'notes': notes}}
+        return {**decision, 'allow': True, 'updatedInput': updated}
 
     @staticmethod
     def only_context(text):
@@ -1493,6 +1507,11 @@ class CloudCliPausedTurn:
     expected: str
     timer: Optional[threading.Timer] = None
     alternate_history: Optional[str] = None
+    replayed_history: Optional[str] = None
+
+    @property
+    def histories(self):
+        return (self.expected, self.alternate_history, self.replayed_history)
 
 
 SSH_TRANSPORT_ERROR = re.compile(
@@ -3889,8 +3908,34 @@ class CloudCliBackend:
         if history not in histories or (card is not None and card != issued_card):
             return None
         if any(not isinstance(entry, dict) or entry.get('sessionId') == session for entry in self.running_sessions()):
-            raise CloudCliError('The original CloudCLI question is still closing; retry shortly', 409)
+            raise CloudCliError('The original CloudCLI question is still closing; retry shortly', 409,
+                                route_reason='question_closing')
         return session, project, workspace, model, None
+
+    def remember_answer_history(self, namespace, messages, answer, reply, *, legacy_marker):
+        # A cached reply can outlive its head. Only link renderings of a checkpoint that still exists.
+        prefix = messages[:-1]
+        plain = {'role': 'user', 'content': [answer]}
+        canonical = history_signature([*prefix, plain, reply], 'cloudcli')
+        replayed = history_signature([*messages, reply], 'cloudcli')
+
+        def binding(db, digest):
+            return db.execute('SELECT session, created FROM sessions WHERE scope=? AND history=?',
+                              (namespace, digest)).fetchone()
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = binding(db, canonical) or binding(db, replayed)
+            if row is None and legacy_marker:
+                # Older versions saved only the literal Desktop retry label, including its case.
+                for marker in ('继续', 'Continue', 'continue', 'Try again', 'try again', 'Try Again'):
+                    rendered = {'role': 'user', 'content': [answer, {'type': 'text', 'text': marker}]}
+                    row = binding(db, history_signature([*prefix, rendered, reply], 'cloudcli'))
+                    if row is not None:
+                        break
+            if row is not None:
+                db.executemany('INSERT OR IGNORE INTO sessions SELECT scope, ?, session, created FROM sessions '
+                               'WHERE scope=? AND session=? AND created=? LIMIT 1',
+                               [(digest, namespace, *row) for digest in {canonical, replayed}])
 
     def answer(self, manager, data, messages, latest, namespace, stream, check_model=None):
         answers = [part for part in latest if isinstance(part, dict) and part.get('type') == 'tool_result']
@@ -3904,31 +3949,42 @@ class CloudCliBackend:
                 raise CloudCliError('Expected a single Claude Desktop answer', 400)
             text = SYSTEM_REMINDER.sub('', part['text']).strip()
             if text:
-                follow_up.append(text.casefold())
-        # Desktop may resend the same answer with a retry marker. Never discard a new instruction.
-        if follow_up and (len(follow_up) != 1 or follow_up[0] not in ('继续', 'continue', 'try again')):
-            raise CloudCliError('Submit the Claude Desktop answer by itself, then send the follow-up separately', 400)
+                follow_up.append(text)
+        retry = len(follow_up) == 1 and follow_up[0].casefold() in ('继续', 'continue', 'try again')
+        note = '' if retry else '\n'.join(follow_up)
         expected = history_signature(messages[:-1], 'cloudcli')
         answer = {k: v for k, v in answers[0].items() if k != 'cache_control'}
-        identity = hashlib.sha256(json.dumps([namespace, expected, answer], sort_keys=True).encode()).hexdigest()
+        bare_messages = [*messages[:-1], {'role': 'user', 'content': [answer]}] if follow_up else None
+        card_identity = hashlib.sha256(json.dumps([namespace, expected, answer], sort_keys=True).encode()).hexdigest()
+        identity = card_identity + ':' + hashlib.sha256(note.encode()).hexdigest() if note else card_identity
         with self.conversation_slot(namespace), self.configuration_lock():
             with closing(sqlite3.connect(self.path)) as db:
-                prior = db.execute('SELECT reply FROM requests WHERE identity=?', (identity,)).fetchone()
-            if prior is not None and prior[0] is not None:
-                reply = json.loads(prior[0])
+                prior = db.execute('SELECT identity, reply FROM requests WHERE identity=? OR identity GLOB ?',
+                                   (card_identity, card_identity + ':*')).fetchone()
+            if prior is not None:
+                if note and prior[0] != identity:
+                    raise CloudCliError('This answer was already submitted. Send the new follow-up as a separate message.', 400)
+                # A Desktop retry may omit the original note or replace it with "continue".
+                identity = prior[0]
+            if prior is not None and prior[1] is not None:
+                reply = json.loads(prior[1])
                 if check_model is not None:
                     check_model(self.resolve_model(reply['model'])[0])
+                self.remember_answer_history(namespace, messages, answer, reply, legacy_marker=identity == card_identity)
                 return reply
             with self.active_lock:
                 turn = self.paused_turns.get(namespace)
             if turn is not None and turn.request == identity:
+                if check_model is not None:
+                    check_model(turn.progress.model)
+                turn.replayed_history = history_signature([*messages, turn.reply], 'cloudcli')
                 return turn.reply
             card = answers[0].get('tool_use_id')
             if turn is None and isinstance(card, str):
                 with closing(sqlite3.connect(self.path)) as db, db:
                     source = namespace
                     closed = self.closed_question_binding(db, source, [expected], card)
-                    if closed is None and follow_up:
+                    if closed is None and retry:
                         # A new Desktop UUID can replay an expired card. Its receipt only permits a local notice.
                         candidates = db.execute(
                             'SELECT scope FROM question_receipts WHERE scope GLOB ? AND scope<>? AND history=? '
@@ -3948,17 +4004,22 @@ class CloudCliBackend:
                         if source != namespace:
                             return reply
                         confirmed = history_signature([*messages, reply], 'cloudcli')
-                        self.save_session(db, namespace, expected, session, project, workspace, [confirmed])
+                        histories = [confirmed]
+                        if bare_messages is not None:
+                            histories.append(history_signature([*bare_messages, reply], 'cloudcli'))
+                        self.save_session(db, namespace, expected, session, project, workspace, histories)
                         db.execute('INSERT OR REPLACE INTO requests VALUES (?,?,?,?)',
                                    (identity, namespace, json.dumps(reply, ensure_ascii=False), time.time()))
                         # Keep the receipt until the next task so a retry under a new UUID can be explained.
                         return reply
-            if (turn is None or expected not in (turn.expected, turn.alternate_history)
-                    or card != turn.question.block['id']):
+            if turn is None or expected not in turn.histories or card != turn.question.block['id']:
                 raise CloudCliError('No matching pending question for this Desktop conversation', 409)
             if check_model is not None:
                 check_model(turn.progress.model)
-            action = turn.question.decision(answers[0])
+            review = manager.review_prompt
+            if note and self.device and self.desktop_policy is not None and self.desktop_policy()[1]:
+                review = None
+            action = turn.question.decision(answers[0], note=note, review=review)
             with self.active_lock:
                 if self.paused_turns.get(namespace) is not turn:
                     raise CloudCliError('This Desktop question has expired', 409)
@@ -3978,7 +4039,8 @@ class CloudCliBackend:
                 if stream is not None:
                     stream.model = original_model
                 return self.advance(manager, {**data, 'model': original_model}, messages, stream, namespace,
-                                    identity, turn.events, turn.progress, turn.previous_history, turn.project, turn.workspace)
+                                    identity, turn.events, turn.progress, turn.previous_history, turn.project, turn.workspace,
+                                    bare_answer=bare_messages)
             except CloudCliStopped:
                 raise
             except Exception:
@@ -3987,7 +4049,7 @@ class CloudCliBackend:
                 raise
 
     def advance(self, manager, data, messages, stream, namespace, identity, events, progress,
-                previous_history, project, workspace):
+                previous_history, project, workspace, *, bare_answer=None):
         try:
             question = next(events)
         except (CloudCliStopped, CloudCliNativeStop):
@@ -4006,6 +4068,8 @@ class CloudCliBackend:
             expected = history_signature(messages+[{'role': 'assistant', 'content': content}], 'cloudcli')
             turn = CloudCliPausedTurn(events, progress, question, previous_history, project, workspace, identity,
                                       result, expected)
+            if bare_answer is not None:
+                turn.alternate_history = history_signature([*bare_answer, result], 'cloudcli')
             steer_replies = progress.resume_turn.steer_replies(result) if progress.resume_turn is not None else []
             for _, receipt, reply in reversed(steer_replies):
                 if receipt.cursor is not None:
@@ -4024,6 +4088,8 @@ class CloudCliBackend:
             return result
         confirmed = history_signature(messages+[{'role': 'assistant', 'content': content}], 'cloudcli')
         aliases = progress.resume_turn.steer_histories(messages, content) if progress.resume_turn is not None else []
+        if bare_answer is not None:
+            aliases.append(history_signature([*bare_answer, result], 'cloudcli'))
         steer_replies = progress.resume_turn.steer_replies(result) if progress.resume_turn is not None else []
         anchor = self.turn_anchor(progress, session) if namespace.rpartition(':')[2] else None
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -4286,7 +4352,8 @@ class CloudCliBackend:
                         return branch[1:6], None
                     return self.fork_desktop_branch(branch)
         if position and history_signature([], 'cloudcli') not in interrupted_prefixes:
-            raise CloudCliHistoryMismatch('No matching CloudCLI session; start a new Desktop conversation', 409)
+            raise CloudCliHistoryMismatch('No matching CloudCLI session; start a new Desktop conversation', 409,
+                                          route_reason='session_unmatched')
         return None, None
 
     def legacy_tail_matches(self, db, branch, prefix, history):
@@ -4841,6 +4908,7 @@ class CloudCliBackend:
         latest = blocks(messages[-1].get('content'))
         namespace = self.identity+':'+scope
         if any(isinstance(part, dict) and part.get('type') == 'tool_result' for part in latest):
+            diagnostic(stage='session_route')
             if not scope or self.config.get('desktopQuestions') is None:
                 raise CloudCliError('No matching pending question for this Desktop conversation', 409)
             return self.answer(manager, data, messages, latest, namespace, stream, check_model)
@@ -4954,7 +5022,7 @@ class CloudCliBackend:
             if paused is not None:
                 if paused.request == identity:
                     return paused.reply
-                if not ({paused.expected, paused.alternate_history} & set(interrupted_prefixes)):
+                if not set(interrupted_prefixes).intersection(paused.histories):
                     raise CloudCliError('This CloudCLI conversation is waiting for a Desktop answer', 409)
                 # Desktop explicitly stopped this exact card before sending a new task.
                 paused.timer.cancel()
@@ -5006,7 +5074,8 @@ class CloudCliBackend:
                                 db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
                                            (namespace, history_signature(messages, 'cloudcli'))).fetchone()):
                             raise CloudCliError('本轮已中断。请在原对话发送下一条消息。', 400)
-                        raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409)
+                        raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409,
+                                            route_reason='previous_unconfirmed')
                     return json.loads(prior[0])
                 if auto_mode and not web_account:
                     raise CloudCliError('此网关尚未配置 Auto 权限检查所需的 CloudCLI 网页授权。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
@@ -5990,6 +6059,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_sse(event, payload)
             else:self.reply(200, response)
         except GatewayError as error:
+            self.route_conflict = getattr(error, 'route_reason', None)
             self.message_error(stream, error.status, getattr(error, 'error_type', 'api_error'), str(error))
         except (ValueError, TypeError, KeyError, AttributeError):
             self.message_error(stream, 400, 'invalid_request_error', 'Invalid Messages request')
