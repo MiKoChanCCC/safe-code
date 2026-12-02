@@ -13,10 +13,12 @@
 </p>
 
 <h2 align="center">
-  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" alt=""> 加入QQ群 [1500人]</a>
+  <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" align="absmiddle" alt=""> 加入QQ群 (1500人) (进群免费使用Cloud)</a>
 </h2>
 
-macOS 版支持 Apple Silicon（arm64），安装、构建与验证范围见 [Mac 使用说明](docs/MACOS.md)。
+<p align="center">
+  macOS 版支持 <strong>Apple Silicon（arm64）</strong> · <a href="docs/MACOS.md">Mac 使用说明</a>
+</p>
 
 ## ✨ 功能
 
