@@ -31,7 +31,7 @@ from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_P
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
                              IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
-                           paired_device, pairing_lock, read_json, device_service_problem)
+                           paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
 from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, DirectoryError, GatewayDirectory,
                                installed_directory, is_remote_issue)
@@ -41,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 75
+GATEWAY_REVISION = 76
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -1031,11 +1031,12 @@ class PublicServer(ThreadingHTTPServer):
         if operation=='list':
             active, waiters, concurrency = self.queue.snapshot()
             keys = self.registry.list(include_project_bindings=request.get('include_project_bindings') is True)
+            bindings = listed_devices(self.root, (key['id'] for key in keys))
             for key in keys:
                 key['active_count'] = active.get(key['id'], 0)
                 key['active'] = bool(key['active_count'])
                 key['waiting'] = waiters.get(key['id'],0)
-                key['bound_device'] = paired_device(self.root, key['id'])
+                key['bound_device'] = bindings.get(key['id'])
             result = {'keys':keys,'origin':self.public_origin,
                       'activation_required':any(key['enabled'] for key in keys),
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,

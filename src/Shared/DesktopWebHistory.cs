@@ -41,6 +41,8 @@ internal static class DesktopWebHistory
         if (index is null) return;
         var scopes = index.RootElement.GetProperty("scopes").EnumerateArray()
                           .Select(value => Uuid(value.GetString())).ToHashSet();
+        ct.ThrowIfCancellationRequested();
+        if (scopes.Count == 0) return;
         var nativeProjects = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".claude","projects");
         var records = Directory.EnumerateFiles(root,"local_*.json").Select(path =>
         {
@@ -137,9 +139,8 @@ internal static class DesktopWebHistory
             activity = Math.Max(activity,Timestamp(resume,"timestamp",0));
             count++;
         }
-        using var output = new MemoryStream(history.Length+4096);
-        output.Write(history);
-        if (history[^1] != (byte)'\n') output.WriteByte((byte)'\n');
+        using var appended = new MemoryStream();
+        if (history[^1] != (byte)'\n') appended.WriteByte((byte)'\n');
         var pending = recover ? new[]{resume}.Concat(records.EnumerateArray()) : records.EnumerateArray().AsEnumerable();
         foreach (var record in pending)
         {
@@ -154,10 +155,10 @@ internal static class DesktopWebHistory
             var message = new { id="msg_"+id.Replace("-",""),type="message",role="assistant",model,
                   content=new[]{new {type="text",text=body}},stop_reason="end_turn",
                   usage=new {input_tokens=0,output_tokens=0} };
-            JsonSerializer.Serialize(output,new { parentUuid=parent,isSidechain=false,userType="external",cwd,
+            JsonSerializer.Serialize(appended,new { parentUuid=parent,isSidechain=false,userType="external",cwd,
                 sessionId=cli,timestamp=DateTimeOffset.FromUnixTimeMilliseconds(timestamp).ToString("O"),
                 type="assistant",uuid=id,message });
-            output.WriteByte((byte)'\n');
+            appended.WriteByte((byte)'\n');
             parent = id;
             activity = Math.Max(activity,timestamp);
             count++;
@@ -170,7 +171,8 @@ internal static class DesktopWebHistory
         metadata["lastAssistantUuid"] = parent;
         metadata["lastAssistantCliSessionId"] = cli;
         metadata["lastActivityAt"] = activity;
-        DesktopKeyAccess.WriteProfileFile(transcript,output.ToArray());
+        var tail = appended.GetBuffer().AsSpan(0, checked((int)appended.Length));
+        DesktopKeyAccess.WriteProfileFile(transcript, tail.IsEmpty ? history : [.. history, .. tail]);
         DesktopKeyAccess.WriteProfileFile(metadataPath,JsonSerializer.SerializeToUtf8Bytes(metadata));
         return count;
     }

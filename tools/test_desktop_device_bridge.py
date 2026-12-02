@@ -1,4 +1,5 @@
 import importlib.util
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
@@ -13,6 +14,46 @@ spec.loader.exec_module(bridge)
 
 
 class DevicePairingTests(unittest.TestCase):
+    def test_admin_list_and_live_pairing_agree_on_ready_pending_and_legacy_devices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy, required = root/'ssh-devices', root/'device-required'
+            legacy.mkdir()
+            required.mkdir()
+            a, b, c, d, e = owners = [format(i, '064x') for i in range(5)]
+            first, last = 'ssh-'+'1'*20, 'ssh-'+'f'*20
+            for owner in owners[:3]:
+                for device in (last, first):
+                    (legacy/f'{owner}-{device}').touch()
+            (legacy/f'{d}-{first}').symlink_to(legacy/f'{a}-{first}')
+            (legacy/f'{e}-{first}-old').touch()
+            (required/c).touch()
+
+            def compare(expected):
+                with patch.object(bridge.sqlite3, 'connect', wraps=bridge.sqlite3.connect) as connect:
+                    self.assertEqual(bridge.listed_devices(root, owners), expected)
+                    self.assertLessEqual(connect.call_count, 1)
+                self.assertEqual([bridge.paired_device(root, owner) for owner in owners],
+                                 [expected.get(owner) for owner in owners])
+
+            compare({a:first, b:first})
+            self.assertFalse((root/'device-bridge.sqlite3').exists())
+            store = bridge.Devices(root, home=root)
+            with closing(store.connect()) as db, db:
+                for i, (owner, ready, expiry) in enumerate([
+                    (a, 1, 60), (a, 1, 60), (a, 0, 400), (b, 0, 200),
+                    (c, 0, 200), (c, 0, 300), (d, 0, 100)
+                ]):
+                    device = format(i+1, '020x')
+                    db.execute('INSERT INTO devices(id,owner,proof,platform,hostname,alias,port,expires,ready) '
+                               'VALUES (?,?,?,?,?,?,?,?,?)',
+                               (device, owner, 'fixture', 'macos', 'test', 'mac-'+device, 45300+i, expiry, ready))
+            with patch.object(bridge.time, 'time', return_value=100):
+                compare({a:format(1,'020x'), b:first, c:format(6,'020x')})
+                self.assertEqual(bridge.listed_devices(root, [e]), {})
+                self.assertEqual(bridge.listed_devices(root, []), {})
+
+
     def test_device_liveness_reads_a_fragmented_ssh_prefix_with_a_deadline(self):
         with tempfile.TemporaryDirectory() as folder:
             devices = bridge.Devices(Path(folder), home=Path(folder))

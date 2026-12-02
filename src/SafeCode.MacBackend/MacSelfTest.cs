@@ -451,6 +451,10 @@ internal static class MacSelfTest
         await DesktopWebHistory.SyncAsync(client,userData,data,organization,"claude-fixture",CancellationToken.None,LocalSecrets.Unprotect);
         if(fixture.Downloads!=1 || Directory.GetFiles(userData,"*.jsonl",SearchOption.AllDirectories).Length!=1)
             throw new Exception("冷启动未复用缓存或错误导入了会话。");
+        var sessionRoot=Path.Combine(userData,"claude-code-sessions",account,organization);
+        // A cold launch with no pending replies must ignore unrelated metadata still being written.
+        File.WriteAllText(Path.Combine(sessionRoot,"local_incomplete.json"),"{");
+        await DesktopWebHistory.SyncFollowupsAsync(client,userData,organization,CancellationToken.None);
         fixture.Developer=false;
         await Fetch();
         if(Directory.GetFiles(data,"*.aes",SearchOption.AllDirectories).Length!=0)
@@ -470,7 +474,8 @@ internal static class MacSelfTest
             var prefetch=request.Headers.Contains("X-SafeCode-History-Prefetch");
             var path=request.RequestUri!.AbsolutePath;
             object result;
-            if(path=="/v1/desktop-history")
+            if(path=="/v1/desktop-followups") result=new {scopes=Array.Empty<string>()};
+            else if(path=="/v1/desktop-history")
             {
                 var sessions=new[]{new {id=session,scope,title="Fixture",updated=1700000000000,count=1},
                     new {id=busy,scope=busyScope,title="Busy",updated=1700000000001,count=1}};

@@ -967,11 +967,6 @@ public sealed class MainWindow : Window
         string json = JsonSerializer.Serialize(new { id, result, error }, JsonDefaults.Options);
         await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeNativeResponse(" + json + ")");
     }
-    private async Task SendLogAsync(string step, string line)
-    {
-        if(lifetime.IsCancellationRequested||browser.CoreWebView2==null)return;
-        try{await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeNativeLog?.("+JsonSerializer.Serialize(step)+","+JsonSerializer.Serialize(line)+")");}catch{}
-    }
     private async Task RunAcceptanceAsync(string configPath, string output)
     {
         try

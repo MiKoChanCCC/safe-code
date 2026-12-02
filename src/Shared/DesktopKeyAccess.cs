@@ -1270,20 +1270,6 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return profile;
     }
 
-    private static void MigrateClassifier(string path)
-    {
-        if(!File.Exists(path))return;
-        var profile=JsonNode.Parse(File.ReadAllBytes(path))?.AsObject();
-        if(profile?["autoModeClassifierModel"] is not JsonValue legacy ||
-            !legacy.TryGetValue<string>(out var classifier) || profile["inferenceModels"] is not JsonArray models)return;
-        var matches=models.Where(m=>(string?)m?["name"]==classifier).ToArray();
-        if(models.Count==matches.Length)throw new InvalidDataException("此配置缺少可用的聊天模型，请重新启用接入。");
-        foreach(var match in matches)models.Remove(match);
-        SetClassifier(profile,classifier);
-        profile.Remove("autoModeClassifierModel");
-        WriteProfileFile(path,JsonSerializer.SerializeToUtf8Bytes(profile));
-    }
-
     internal async Task<DeviceSetup?> ReadAuthorizedDeviceAsync(CancellationToken ct)
     {
         await gate.WaitAsync(ct);
