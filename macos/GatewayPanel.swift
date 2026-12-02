@@ -24,7 +24,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private let requestCaption = NSTextField(labelWithString: "")
     private var searchBox: NSView!
     private let empty = NSTextField(labelWithString: "")
-    private let totals = NSStackView()
     private var analysis: GatewayAnalysis!
     private var listToolbar: NSView!
     private var listFrame: NSView!
@@ -57,6 +56,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var busy = false
     private var currentColumns: [String] = []
     var ready: Bool { !snapshot.isEmpty && quotaAvailable }
+    var metricColumnOrigins: [CGFloat] { metricTitles.map { $0.convert(.zero, to: view).x } }
 
     init(openDirectory: @escaping () -> Void = {}, manage: @escaping Manage) {
         self.openDirectory = openDirectory
@@ -82,7 +82,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 10
+        root.spacing = 12
         root.translatesAutoresizingMaskIntoConstraints = false
         page.addSubview(root)
         NSLayoutConstraint.activate([
@@ -119,20 +119,21 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         updateDot.isHidden = true
         let version = row([versionLabel, updateDot], spacing: 2)
         version.alignment = .top
-        let title = NSStackView(views: [heading, version])
-        title.orientation = .vertical
-        title.alignment = .leading
-        title.spacing = 1
+        let title = row([heading, version], spacing: 10)
         let directory = button("多网关", #selector(showDirectory))
-        let toolbar = row([title, NSView(), directory, refresh, reviewButton, slots, quotaButton, update, create])
-        append(toolbar, to: root)
-        root.setCustomSpacing(19, after: toolbar)
+        let header = row([title, directory, NSView(), refresh, update, create])
+        header.setCustomSpacing(16, after: title)
+        append(header, to: root)
+        append(GatewayStyle.rule(), to: root)
+        let policies = row([reviewButton, slots, NSView(), quotaButton])
+        append(policies, to: root)
 
-        totals.alignment = .top
-        totals.distribution = .fillEqually
-        totals.spacing = 11
+        let totals = NSView()
+        totals.wantsLayer = true
+        totals.layer?.backgroundColor = GatewayStyle.line.cgColor
+        var previousCard: NSView?
         let titles = ["启用密钥", "累计请求", "累计 Token", "累计估算费用", "执行中 / 排队"]
-        for (index, title) in titles.enumerated() {
+        for title in titles {
             let label = GatewayStyle.label(title, color: GatewayStyle.muted, size: SafeCodeType.small, weight: .medium)
             let value = GatewayStyle.label("—", size: SafeCodeType.large, weight: .bold)
             value.font = .monospacedDigitSystemFont(ofSize: SafeCodeType.large, weight: .bold)
@@ -142,14 +143,25 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             stack.alignment = .leading
             stack.spacing = 4
             let card = GatewayStyle.surface(stack, inset: NSEdgeInsets(top: 13, left: 15, bottom: 12, right: 15),
-                                            fill: index == titles.count-1 ? GatewayStyle.wash : GatewayStyle.surface)
-            totals.addArrangedSubview(card)
+                                            radius: 0, border: false)
+            card.translatesAutoresizingMaskIntoConstraints = false
+            totals.addSubview(card)
+            NSLayoutConstraint.activate([
+                card.topAnchor.constraint(equalTo: totals.topAnchor),
+                card.bottomAnchor.constraint(equalTo: totals.bottomAnchor)
+            ])
+            if let previousCard {
+                card.leadingAnchor.constraint(equalTo: previousCard.trailingAnchor, constant: 1).isActive = true
+                card.widthAnchor.constraint(equalTo: previousCard.widthAnchor).isActive = true
+            } else {
+                card.leadingAnchor.constraint(equalTo: totals.leadingAnchor).isActive = true
+            }
+            previousCard = card
             metricTitles.append(label)
             totalLabels.append(value)
             metricDetails.append(detail)
         }
-        append(totals, to: root)
-
+        previousCard?.trailingAnchor.constraint(equalTo: totals.trailingAnchor).isActive = true
         queueNow.font = .systemFont(ofSize: SafeCodeType.small, weight: .semibold)
         queueNow.textColor = GatewayStyle.ink
         queueWaiting.font = .systemFont(ofSize: SafeCodeType.small)
@@ -158,10 +170,21 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         queueCapacity.style = .bar
         queueCapacity.controlSize = .small
         queueCapacity.widthAnchor.constraint(equalToConstant: 132).isActive = true
-        queue = GatewayStyle.surface(row([queueNow, NSView(), queueCapacity, queueWaiting], spacing: 12),
-              inset: NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 14), radius: 8)
+        let queueContents = GatewayStyle.surface(row([queueNow, NSView(), queueCapacity, queueWaiting], spacing: 12),
+              inset: NSEdgeInsets(top: 8, left: 15, bottom: 8, right: 15), radius: 0, border: false)
+        let queueStrip = NSStackView(views: [GatewayStyle.rule(), queueContents])
+        queueStrip.orientation = .vertical
+        queueStrip.alignment = .width
+        queueStrip.spacing = 0
+        queue = queueStrip
         queue.isHidden = true
-        append(queue, to: root)
+        let overview = NSStackView()
+        overview.orientation = .vertical
+        overview.alignment = .width
+        overview.spacing = 0
+        append(totals, to: overview)
+        append(queueStrip, to: overview)
+        append(GatewayStyle.surface(overview, radius: 8), to: root)
 
         notice.font = .systemFont(ofSize: SafeCodeType.small)
         notice.textColor = GatewayStyle.muted
@@ -202,7 +225,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         clearKeyFilter = button("显示所有密钥", #selector(clearHistory))
         requestCaption.font = .systemFont(ofSize: SafeCodeType.small)
         requestCaption.textColor = GatewayStyle.muted
-        listToolbar = row([searchBox, filter, sort, requestFilter, clearKeyFilter, NSView(), requestCaption])
+        listToolbar = row([searchBox, requestFilter, clearKeyFilter, NSView(), filter, sort, requestCaption])
         append(listToolbar, to: root)
         analysis = GatewayAnalysis(changePeriod: { [weak self] in self?.loadSnapshot(background: false) },
                                    showRequests: { [weak self] in self?.selectTab(2) })
@@ -474,8 +497,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             return
         }
         if section == 0 {
-            columns([("note","备注 / 密钥 ID",121),("status","状态",66),("policy","模型 / 失效时间",129),("rpm","限频",66),("requests","请求",56),
-                     ("tokens","Token",86),("cost","已用 / 余额",92),("last","最近使用",104),("actions","操作",205)])
+            columns([("note","备注 / 密钥 ID",152),("status","状态",72),("policy","模型 / 失效时间",129),("rpm","限频",78),("requests","请求",65),
+                     ("tokens","Token",86),("cost","已用 / 余额",96),("last","最近使用",118),("actions","操作",202)])
             let keyword = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             var matching = keys.filter { key in
                 let statusMatches = filter.indexOfSelectedItem == 0 || keyState(key) == filter.titleOfSelectedItem
@@ -526,7 +549,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
             column.headerCell = GatewayColumnHeader(textCell: title)
             column.width = width
-            column.minWidth = min(width, 60)
+            column.minWidth = width
             table.addTableColumn(column)
         }
     }
@@ -628,7 +651,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         } else if snapshot["can_delete_revoked_keys"] as? Bool == true {
             buttons.append(rowAction("彻底删除", #selector(removeRowKey(_:)), key: key, danger: true))
         }
-        return cell(row(buttons + [NSView()], spacing: 3))
+        return cell(row([NSView()] + buttons, spacing: 3))
     }
 
     private func rowAction(_ title: String, _ action: Selector, key: [String: Any], danger: Bool = false) -> GatewayButton {

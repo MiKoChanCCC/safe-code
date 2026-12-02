@@ -715,8 +715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
     private func presentGateway(context:String?) {
         let visible=dialogHost.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1100,height:730)
-        let width=min(1100,visible.width-24)
-        let size=NSSize(width:width,height:min(670,visible.height-36,width * 0.72))
+        let width=min(1180,visible.width-24)
+        let size=NSSize(width:width,height:min(730,visible.height-36,width * 0.72))
         let panel=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.title="Safe Code API · 网关管理"
         panel.contentMinSize=NSSize(width:min(805,size.width),height:min(400,size.height))
@@ -727,6 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             self.manageGateway(action,args,reply:reply)
         }
         panel.contentViewController=content
+        panel.setContentSize(size)
         gatewayContext=context
         gatewayPanel=content
         gatewayWindow=panel
@@ -811,8 +812,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if args["cancelKey"] as? Bool == true,let sheet=panel.attachedSheet {panel.endSheet(sheet,returnCode:.alertSecondButtonReturn)}
         let previous=dialogHost.frame
         let gatewayOrigin=panel.frame.origin
+        if let width=args["width"] as? CGFloat {
+            panel.setContentSize(NSSize(width:width,height:panel.contentRect(forFrameRect:panel.frame).height))
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let contentSize=panel.contentRect(forFrameRect:panel.frame).size
+        let workArea=dialogHost.screen?.visibleFrame.size ?? contentSize
         if args["move"] as? Bool == true {panel.setFrameOrigin(NSPoint(x:panel.frame.minX+20,y:panel.frame.minY))}
         answer(id,["visible":panel.isVisible,"ready":content.ready,"keyEditor":panel.attachedSheet != nil,
+                   "width":contentSize.width,"height":contentSize.height,"workWidth":workArea.width,"workHeight":workArea.height,
+                   "metricColumns":content.metricColumnOrigins,
                    "native":panel.styleMask.contains(.titled)&&panel.isMovable&&panel.contentViewController===content,
                    "landscape":panel.frame.width>panel.frame.height,"moved":panel.frame.origin != gatewayOrigin,
                    "parentUnmoved":dialogHost.frame==previous])
@@ -1018,9 +1027,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
         } else if name.hasPrefix("gateway"),let window=gatewayWindow,let content=window.contentView {
-            let original = window.frame
-            defer {window.setFrame(original,display:true)}
-            window.setContentSize(NSSize(width:1100,height:name=="gateway-analysis" ? 1040:670))
             content.layoutSubtreeIfNeeded()
             let bitmap=content.bitmapImageRepForCachingDisplay(in:content.bounds)
             if let bitmap {content.cacheDisplay(in:content.bounds,to:bitmap)}
@@ -1204,6 +1210,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.gateway.open');
         await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.ready&&state.visible;},'gateway window');
+        const openedGateway=await rpc('window.smoke.gateway');
+        const availableWidth=Math.min(1180,openedGateway.workWidth-24);
+        const availableHeight=Math.min(730,openedGateway.workHeight-36,availableWidth*.72);
+        if(Math.abs(openedGateway.width-availableWidth)>1||Math.abs(openedGateway.height-availableHeight)>1)throw Error('Unexpected gateway opening size '+openedGateway.width+' × '+openedGateway.height);
+        const checkMetrics=state=>{
+          const columns=state.metricColumns, step=columns[1]-columns[0];
+          if(columns.length!==5||columns[0]<24||columns[0]>50||Math.abs(step-(state.width-52)/5)>5||
+            columns.slice(1).some((x,i)=>Math.abs(x-columns[i]-step)>2))throw Error('Misaligned gateway metrics '+JSON.stringify(columns));
+        };
+        checkMetrics(openedGateway);
+        const narrowWidth=Math.min(openedGateway.width,805);
+        const narrowGateway=await rpc('window.smoke.gateway',{width:narrowWidth});
+        if(Math.abs(narrowGateway.width-narrowWidth)>1)throw Error('Unable to check narrow gateway');
+        checkMetrics(narrowGateway);
+        const restoredGateway=await rpc('window.smoke.gateway',{width:openedGateway.width});
+        if(Math.abs(restoredGateway.width-openedGateway.width)>1)throw Error('Gateway width was not restored');
+        checkMetrics(restoredGateway);
         await rpc('window.smoke.gateway',{createKey:true});
         await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.keyEditor;},'gateway key editor');
         await rpc('window.smoke.gateway',{cancelKey:true});
@@ -1234,7 +1257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
         web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}

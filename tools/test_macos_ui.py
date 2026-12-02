@@ -230,6 +230,22 @@ with sync_playwright() as p:
  assert '排队 1' in gateway.locator('.key-activity').inner_text()
  assert gateway.locator('#key-rows tr').count()==1
  assert gateway.evaluate('document.documentElement.scrollWidth===innerWidth')
+ for width in (360, 520, 740, 820, 1100):
+  gateway.set_viewport_size({'width':width,'height':670})
+  assert gateway.evaluate("""() => {
+    const rect=s=>document.querySelector(s).getBoundingClientRect();
+    const target=rect('.gateway-header'), policies=rect('.gateway-controls'), grid=rect('.metrics');
+    const controls=[...document.querySelectorAll('.gateway-header button,.gateway-controls button,#view-keys .toolbar > *')].filter(e=>e.getClientRects().length);
+    const inside=controls.every(e=>{const r=e.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.width>0});
+    const table=rect('#view-keys .table-frame');
+    const neutral=getComputedStyle(document.documentElement).backgroundColor==='rgb(246, 246, 246)'&&
+      getComputedStyle(document.querySelector('.metrics')).borderTopColor==='rgb(220, 220, 220)';
+    return neutral&&inside&&target.bottom<=policies.top&&policies.bottom<=grid.top&&Math.abs(grid.left-table.left)<1&&
+      Math.abs(grid.right-table.right)<1&&document.documentElement.scrollWidth===innerWidth;
+  }"""), width
+  gateway.locator('[data-view=requests]').click()
+  assert gateway.evaluate("document.documentElement.scrollWidth===innerWidth")
+  gateway.locator('[data-view=keys]').click()
  gateway.locator('#key-search').fill('不存在')
  assert gateway.locator('#key-empty').is_visible()
  gateway.locator('#key-search').fill('')

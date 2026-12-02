@@ -69,6 +69,9 @@ def check_workspace_layout(page, platform, widths):
           const near = (a,b) => Math.abs(a-b) <= 1;
           const centerX = r => (r.left+r.right)/2;
           const centerY = r => (r.top+r.bottom)/2;
+          const workspaceStyle = getComputedStyle(document.querySelector('#workspace-screen'));
+          if (workspaceStyle.backgroundColor !== 'rgb(246, 246, 246)' ||
+              getComputedStyle(document.querySelector('.connected-header')).borderTopColor !== 'rgb(220, 220, 220)') problems.push('neutral workspace surfaces');
           if (innerWidth>540) {
             for (const [left,right] of [['.ip-addresses','.network-top'],['.server-resources','.ip-intel'],['.connection-details-row','.environment-rating']]) {
               const a=rect(left), b=rect(right);

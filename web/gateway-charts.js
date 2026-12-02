@@ -34,8 +34,8 @@ function createGatewayLineChart(container) {
     const y = value => bottom - (bottom - top) * value / maximum;
     plot = {left, right};
     context.font = colors.getPropertyValue('--type-small').trim() + ' system-ui, sans-serif';
-    context.fillStyle = '#586d64';
-    context.strokeStyle = '#e6ece8';
+    context.fillStyle = '#686868';
+    context.strokeStyle = '#e8e8e8';
     context.lineWidth = 1;
     context.textAlign = 'right';
     context.textBaseline = 'middle';
@@ -74,7 +74,7 @@ function createGatewayLineChart(container) {
       context.stroke(path);
     }
     if (selected == null) return;
-    context.strokeStyle = '#a2b0a8';
+    context.strokeStyle = '#b1b1b1';
     context.lineWidth = 1;
     context.beginPath();
     context.moveTo(x(selected), top);

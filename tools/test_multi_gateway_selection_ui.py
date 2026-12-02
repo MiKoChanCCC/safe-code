@@ -48,6 +48,10 @@ def check(browser, name, chosen):
         expect(selector).to_have_value(name)
         expect(selector.locator("option:checked")).to_contain_text({
             REMOTE:"远端测试", "local":"本机网关", "all":"全部网关"}[name])
+        if name == "all":
+            expect(page.locator('.gateway-primary-actions')).to_be_hidden()
+            expect(page.locator('.gateway-controls')).to_be_hidden()
+            expect(page.locator('.mg-gear')).to_be_visible()
         assert page.evaluate("calls.some(row => row.action === 'list')") == (name != "all")
         if name == REMOTE:
             assert page.evaluate("id => calls.filter(row => row.action === 'list').every(row => row.target === id)", REMOTE)
