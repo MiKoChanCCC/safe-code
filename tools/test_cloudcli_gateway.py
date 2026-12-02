@@ -3489,7 +3489,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 status, problem = self.request(conversation('unused', messages=[{'role':'user','content':content}]))
                 self.assertEqual(status, 400, problem)
                 self.assertIn('CloudCLI 网页账户', problem['error']['message'])
-                self.assertIn('网关设置', problem['error']['message'])
+                self.assertIn('补录 CloudCLI 网页授权', problem['error']['message'])
+                self.assertNotIn('改发普通文本', problem['error']['message'])
         self.assertFalse(self.cloud.requests)
 
     def test_api_key_only_native_stop_retains_checkpoint_and_never_replays(self):

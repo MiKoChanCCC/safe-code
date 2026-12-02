@@ -51,6 +51,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         private readonly SemaphoreSlim historyWake = new(0,1);
         private Task? probeTask;
         private Task? historyTask;
+        internal volatile bool MissingWebAccount;
 
         internal void StartProbing(Ticket ticket) => probeTask = MonitorGatewayAsync(ticket, Connection, WakeHistory, probeLifetime.Token);
 
@@ -127,13 +128,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             Interlocked.Exchange(ref lastMessageCheck,now);
         }
     }
-    internal sealed record ConnectionState(long? StartedAt,bool GatewayConnected);
+    internal sealed record ConnectionState(long? StartedAt,bool GatewayConnected,bool MissingWebAccount);
     internal ConnectionState ConnectionStatus
     {
         get
         {
             var active=Volatile.Read(ref relay);
-            return new(active?.StartedAt,active?.Connection.GatewayConnected==true);
+            return new(active?.StartedAt,active?.Connection.GatewayConnected==true,active?.MissingWebAccount==true);
         }
     }
     private readonly SemaphoreSlim gate=new(1);
@@ -1155,7 +1156,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         var saved=Configured?Load():null;
         bool unbindPending=saved?.UnbindPending==true;
         return new{configured=saved!=null,running=relay!=null&&!unbindPending,
-            deviceAlias=saved?.Device?.Alias,connection.StartedAt,connection.GatewayConnected,unbindPending,
+            deviceAlias=saved?.Device?.Alias,connection.StartedAt,connection.GatewayConnected,connection.MissingWebAccount,unbindPending,
             error=error??(unbindPending?UnbindPendingMessage:null)};
     }
     // The classifier accepts permission checks only. Publishing it as a chat model
@@ -1183,7 +1184,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var organization=DeviceHistoryOrganization(library,source);
             var profile=PrepareProfile(library,saved.Profile,saved.Port,saved.Local,organization);
             await relay.Connection.CheckDeviceAsync(true,ct);
-            var (models,classifier)=await ReadLaunchCatalogAsync(saved.Port,saved.Local,ct);
+            var (models,classifier,missingWebAccount)=await ReadLaunchCatalogAsync(saved.Port,saved.Local,ct);
+            relay.MissingWebAccount=missingWebAccount;
             saved=UpdateModelCatalog(saved,profile,models,classifier);
             if(syncHistory)
             {
@@ -1211,7 +1213,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal static async Task<JsonArray> CheckLaunchRouteAsync(int port,string bearer,CancellationToken ct)
         =>(await ReadLaunchCatalogAsync(port,bearer,ct)).Models;
 
-    private static async Task<(JsonArray Models,string? Classifier)> ReadLaunchCatalogAsync(int port,string bearer,CancellationToken ct)
+    private static async Task<(JsonArray Models,string? Classifier,bool MissingWebAccount)> ReadLaunchCatalogAsync(int port,string bearer,CancellationToken ct)
     {
         using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false})
             {Timeout=TimeSpan.FromSeconds(45),MaxResponseContentBufferSize=1024*1024};
@@ -1225,9 +1227,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(!response.IsSuccessStatusCode)
                 throw new InvalidOperationException($"本机转发器查询网关模型时收到 HTTP {(int)response.StatusCode}。请检查 SafeCode 接入后重试。");
             var body=JsonNode.Parse(await response.Content.ReadAsStringAsync(ct));
-            if(body is not JsonObject root || root["data"] is not JsonArray rows)
-                throw new JsonException();
-            try{return ReadModelCatalog(rows);}
+            try{return ReadWebCatalog(body);}
             catch(IOException e){throw new InvalidOperationException("网关没有返回可用的聊天模型，请检查 Key 的模型权限。",e);}
             catch(Exception e) when(e is InvalidOperationException or FormatException or InvalidCastException){throw new JsonException("Invalid model",e);}
         }
@@ -1350,7 +1350,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 throw new InvalidOperationException("接入配置已变更，请重新验证设备。");
             using var client=Remote(t);using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
-            var (models,classifier)=await FetchModelCatalogAsync(client,timeout.Token);
+            var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
             if(checkDevice)
             {
                 var priorDevice=previous?.Remote==t?previous.Device:null;
@@ -1442,6 +1442,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 }
                 throw;
             }
+            next.MissingWebAccount=missingWebAccount;
             var oldRelay=relay;relay=next;
             if(oldRelay!=null)await oldRelay.DisposeAsync();
             if(device!=null)
@@ -1463,7 +1464,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             using var client=Remote(saved.Remote);
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            var (models,classifier)=await FetchModelCatalogAsync(client,timeout.Token);
+            var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
+            relay.MissingWebAccount=missingWebAccount;
 
             var profile=PrepareProfile(Library(saved),saved.Profile,saved.Port,saved.Local);
             UpdateModelCatalog(saved,profile,models,classifier);
@@ -1510,16 +1512,23 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
     }
 
-    private static async Task<(JsonArray Models,string? Classifier)> FetchModelCatalogAsync(HttpClient client,CancellationToken ct)
+    private static (JsonArray Models,string? Classifier,bool MissingWebAccount) ReadWebCatalog(JsonNode? body)
+    {
+        if(body is not JsonObject root || root["data"] is not JsonArray rows)throw new JsonException();
+        var (models,classifier)=ReadModelCatalog(rows);
+        bool missing=root["cloudcliWebAccountConfigured"] is JsonValue value &&
+            value.TryGetValue<bool>(out bool configured) && !configured;
+        return (models,classifier,missing);
+    }
+
+    private static async Task<(JsonArray Models,string? Classifier,bool MissingWebAccount)> FetchModelCatalogAsync(HttpClient client,CancellationToken ct)
     {
         using var response=await VerifyRemoteAsync(client,ct);
         if(!response.IsSuccessStatusCode)
             throw await ModelCatalogErrorAsync(response,ct);
         try
         {
-            var catalog=JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))?["data"]?.AsArray()
-                ??throw new IOException("网关返回了无效的模型列表，请核对网关版本和 CloudCLI 状态。");
-            return ReadModelCatalog(catalog);
+            return ReadWebCatalog(JsonNode.Parse(await response.Content.ReadAsStringAsync(ct)));
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException)
         {

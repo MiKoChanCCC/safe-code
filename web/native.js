@@ -1291,6 +1291,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#api-state-label').textContent=connectionLabel();
       $('#api-state').classList.toggle('connected',!!(keyState.running&&keyState.gatewayConnected));
       $('#api-device').textContent=keyState.deviceAlias||'';
+      $('#api-web-account-warning').hidden=!keyState.running||keyState.missingWebAccount!==true;
       $('#api-manage-key').textContent=keyState.running?'接入设置':'恢复接入';
       setLaunchAvailability('api-open-claude',!!keyState.running&&!keyBusy);
       $('#api-usage-refresh').disabled=!keyState.running||apiFetching;
@@ -1571,7 +1572,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const target=keyState.deviceAlias?'\n工具目标：已授权的本机设备 '+keyState.deviceAlias:'';
       if(keyState.unbindPending)return keyState.error;
       if(keyState.error)return (keyState.configured?'已保存 Key，暂未恢复接入。\n':'')+keyState.error;
-      if(keyState.running)return connectionLabel()+'。'+target+'\n'+(args?.replace||args?.useSaved?'请完全退出并重新打开 Claude Desktop 以应用更改。':'首次接入请完全退出并重新打开 Claude Desktop。');
+      if(keyState.running){
+        const authorization=keyState.missingWebAccount===true?'\n'+$('#api-web-account-warning').textContent:'';
+        if(op==='refreshModels')return '模型列表已更新。'+authorization+'\n请完全退出并重新打开 Claude Desktop。';
+        return connectionLabel()+'。'+target+authorization+'\n'+(args?.replace||args?.useSaved?'请完全退出并重新打开 Claude Desktop 以应用更改。':'首次接入请完全退出并重新打开 Claude Desktop。');
+      }
       if(keyState.configured)return '已保存 Key，当前 Claude 配置未启用此接入。';
       return op==='disable'?'已停用。\n请重新打开 Claude Desktop 以应用更改。':'尚未启用。';
     }
@@ -1616,7 +1621,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         }
         keyState=result;
         if(op==='enable'&&keyState.running)keyReplacing=false;
-        keyProgress.textContent=op==='refreshModels'?'模型列表已更新。请完全退出并重新打开 Claude Desktop。':describeKey(op,args);
+        keyProgress.textContent=describeKey(op,args);
         if(op==='enable'&&keyState.running)showApiAccess();
         if(op==='disable'&&!keyState.unbindPending&&!apiScreen.hidden){keyDialog.close();closeApiAccess();}
       }catch(error){

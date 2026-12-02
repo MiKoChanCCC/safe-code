@@ -189,6 +189,22 @@ class SafeCodeApiTest(unittest.TestCase):
                 method(handler)
                 self.assertEqual(handler.device_error.call_args.args[::2], (503,'device_offline'))
 
+    def test_web_model_catalog_reports_only_the_web_authorization_flag(self):
+        handler = Mock(path='/v1/cloudcli/models?catalog=web', headers={})
+        handler.server.config = {'cloudcli': {}}
+        handler.authorized.return_value = handler.safecode_client.return_value = True
+        cloud = handler.manager.cloudcli
+        catalog = {'data': [{'id': 'example-model'}]}
+        cloud.catalog.return_value = catalog
+        for account in (None, {'username': 'fixture-private', 'password': 'fixture-only'}):
+            cloud.config = {'desktopQuestions': account}
+            server.PublicHandler.do_GET(handler)
+            handler.reply.assert_called_with(200, {**catalog, 'cloudcliWebAccountConfigured': bool(account)})
+            self.assertEqual(catalog, {'data': [{'id': 'example-model'}]})
+        handler.authorized.return_value = False
+        server.PublicHandler.do_GET(handler)
+        self.assertEqual(handler.device_error.call_args.args[0],401)
+
     def test_desktop_history_stays_with_the_original_key_and_verified_machine(self):
         first, second, _ = self.digests
         self.assertEqual(self.registry.desktop_history_device(first, 'macos', 'machine-a', 'pair-a'), 'pair-a')

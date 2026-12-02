@@ -4881,7 +4881,7 @@ class CloudCliBackend:
                                       manager.default_cloudcli_auto and bool(scope))
         tool_approvals = self.config.get('desktopToolApprovals', False)
         if chat_mode and not self.config.get('desktopQuestions'):
-            raise CloudCliError('此网关尚未加载 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请管理员在 Safe Code「网关设置」授权 CloudCLI 网页账号，或改发普通文本。', 400)
+            raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
         if not dispatch_task and not attachments:
             raise CloudCliError('CloudCLI requires text for the user task', 400)
         # Model checks can carry the current Desktop conversation ID. Reply

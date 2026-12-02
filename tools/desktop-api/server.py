@@ -41,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 74
+GATEWAY_REVISION = 75
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -251,7 +251,9 @@ class PublicHandler(Handler):
             if self.path.partition('?')[2] == 'catalog=web':
                 if self.headers.get('X-SafeCode-Key-Check') == '1':
                     verify_cloudcli_agent(manager.cloudcli.config)
-                return self.reply(200, manager.cloudcli.catalog(allowed, web_desktop=True))
+                catalog = manager.cloudcli.catalog(allowed, web_desktop=True)
+                return self.reply(200, {**catalog, 'cloudcliWebAccountConfigured':
+                                        bool(manager.cloudcli.config.get('desktopQuestions'))})
             return self.reply(200, manager.catalog() if allowed is None else manager.cloudcli.catalog(allowed))
         except CloudCliKeyRejected as error:
             return self.device_error(error.status, str(error), 'cloudcli_backend_key_rejected')
