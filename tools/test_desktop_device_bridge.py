@@ -1,9 +1,10 @@
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('device_bridge_fixture', ROOT/'tools/desktop-api/device_bridge.py')
@@ -12,6 +13,30 @@ spec.loader.exec_module(bridge)
 
 
 class DevicePairingTests(unittest.TestCase):
+    def test_device_liveness_reads_a_fragmented_ssh_prefix_with_a_deadline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            devices = bridge.Devices(Path(folder), home=Path(folder))
+            row = dict(ready=True, expires=bridge.time.time()+60, port=1234, id='a'*20,
+                       platform='macos', hostname='fixture', username='fixture', alias='fixture', hostkey=None)
+            for chunks, online in [([b'S', b'S', b'H-'], True), ([b'SSH-'], True),
+                                   ([b'S', b''], False), ([b'S', b'X'], False),
+                                   ([b'S', socket.timeout()], False)]:
+                with self.subTest(chunks=chunks):
+                    stream = MagicMock()
+                    stream.__enter__.return_value = stream
+                    stream.recv.side_effect = chunks
+                    with patch.object(devices, 'enrolled', return_value=row), \
+                         patch.object(bridge.socket, 'create_connection', return_value=stream):
+                        if online:
+                            self.assertEqual(devices.chat_binding('owner','macos',row['id'],'proof')['id'], row['id'])
+                        else:
+                            with self.assertRaises(bridge.DeviceOffline):
+                                devices.chat_binding('owner','macos',row['id'],'proof')
+                    timeouts = [args[0] for args, _ in stream.settimeout.call_args_list]
+                    self.assertEqual(len(timeouts), len(chunks))
+                    self.assertTrue(all(0 < value <= 2 for value in timeouts))
+                    self.assertEqual(timeouts, sorted(timeouts,reverse=True))
+
     def test_key_can_use_only_its_verified_ssh_device_and_stops_when_identity_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

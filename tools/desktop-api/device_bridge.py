@@ -425,8 +425,18 @@ class Devices:
             raise DeviceOffline('SafeCode device control is offline')
         try:
             with socket.create_connection(('127.0.0.1', row['port']), timeout=2) as connection:
-                if not connection.recv(64).startswith(b'SSH-'):
-                    raise OSError()
+                prefix = b'SSH-'
+                received = b''
+                deadline = time.monotonic() + 2
+                while len(received) < len(prefix):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    connection.settimeout(remaining)
+                    chunk = connection.recv(len(prefix) - len(received))
+                    received += chunk
+                    if not chunk or not prefix.startswith(received):
+                        raise OSError()
         except OSError:
             raise DeviceOffline('SafeCode device control is offline') from None
         return {'id': row['id'], 'platform': row['platform'], 'hostname': row['hostname'],

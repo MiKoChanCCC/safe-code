@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -40,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 72
+GATEWAY_REVISION = 73
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -396,7 +397,18 @@ class PublicHandler(Handler):
         except (DeviceError,OSError,sqlite3.Error):
             return False
 
+    def diagnostic_result(self, status, error_type):
+        report = super().diagnostic_result(status, error_type)
+        if report and status == 503 and self.digest:
+            endpoint = 'count_tokens' if self.path.partition('?')[0] == COUNT_TOKENS_PATH else 'messages'
+            logging.getLogger(__name__).warning(
+                'SafeCode Desktop 503 request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
+                report['id'], endpoint, report['stage'], self.device_failure or report['errorType'], report['gatewayMs'])
+        return report
+
     def do_POST(self):
+        self.digest = None
+        self.device_failure = None
         self.device = None
         if self.path.partition('?')[0] in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
@@ -469,6 +481,8 @@ class PublicHandler(Handler):
             raise GatewayError('设备授权已失效，请在 Safe Code 重新验证设备。', 403) from None
 
     def reject_device_message(self, status, message, code=None):
+        if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):
+            self.device_failure = code
         # Read a bounded request before closing TLS so the rejection body reaches the relay.
         try:
             remaining = int(self.headers.get('Content-Length', '0'))

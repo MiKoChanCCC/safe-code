@@ -1137,6 +1137,26 @@ if sys.stdin.buffer.read(1) == b'\r':
             self.assertFalse(public.manage({'action':'list'})['activation_required'])
             self.assertIsNotNone(free_issue())
 
+    def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.headers = {'X-SafeCode-Diagnostics': '1'}
+        handler.path = '/v1/messages'
+        handler.digest = self.digests[0]
+        handler.device_failure = None
+        handler.sse_started = True
+        handler.wfile = io.BytesIO()
+        with handler.request_diagnostic('cloudcli'):
+            server.diagnostic(stage='cloudcli_response')
+            with self.assertLogs(server.__name__, level='WARNING') as logs:
+                handler.message_error(object(), 503, 'api_error', 'private error detail')
+        event = handler.wfile.getvalue().decode().splitlines()
+        self.assertEqual(event[0], 'event: error')
+        report = json.loads(event[1].removeprefix('data: '))['safeCodeDiagnostic']
+        self.assertEqual(report['gatewayStatus'], 503)
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            f"SafeCode Desktop 503 request={report['id']} endpoint=messages "
+            f"stage=cloudcli_response reason=api_error elapsed_ms={report['gatewayMs']}"])
+
     @patch.object(server, 'device_service_problem', return_value=None)
     @patch.object(server, 'load_cloudcli_config', return_value={'fixture': True})
     def test_local_admin_and_public_api_boundary(self, _config, _device_service):
@@ -1180,13 +1200,15 @@ if sys.stdin.buffer.read(1) == b'\r':
                         args.setdefault('activation_code', 'Fixture-activation')
                     return admin_request(action, **args)['value']
 
-                def request(method, path, key=None, body=None, extra_headers=None):
+                def request(method, path, key=None, body=None, extra_headers=None, response_headers=None):
                     conn=http.client.HTTPSConnection('127.0.0.1',public.server_port,
                                                      context=ssl._create_unverified_context(),timeout=3)
                     try:
                         headers = {'Authorization': 'Bearer '+key} if key else {}
                         conn.request(method, path, body, {**headers, **(extra_headers or {})})
                         response=conn.getresponse()
+                        if response_headers is not None:
+                            response_headers.update(response.headers)
                         return response.status,response.read()
                     finally:
                         conn.close()
@@ -1293,6 +1315,20 @@ if sys.stdin.buffer.read(1) == b'\r':
                     error = json.loads(body)['error']
                     self.assertEqual((status, error['type'], error['code']), (status_code, kind, code))
                     self.assertNotIn('private', error['message'])
+                with patch.object(public.owner_hosts, 'chat_binding', side_effect=server.DeviceOffline('private address')):
+                    opted_in = {**device_headers, 'X-SafeCode-Diagnostics': '1'}
+                    for path, endpoint in [(counter_path, 'count_tokens'), ('/v1/cloudcli/messages', 'messages')]:
+                        headers = {}
+                        with self.assertLogs(server.__name__, level='WARNING') as logs:
+                            status, _ = request('POST', path, key, '{}', opted_in, headers)
+                        report = json.loads(headers['X-SafeCode-Gateway-Diagnostic'])
+                        self.assertEqual((status, report['stage']), (503, 'device_check'))
+                        self.assertEqual([row.getMessage() for row in logs.records], [
+                            f"SafeCode Desktop 503 request={report['id']} endpoint={endpoint} "
+                            f"stage=device_check reason=device_offline elapsed_ms={report['gatewayMs']}"])
+                    with self.assertNoLogs(server.__name__, level='WARNING'):
+                        self.assertEqual(request('POST', counter_path, key, '{}', device_headers)[0], 503)
+                        self.assertEqual(request('POST', counter_path, None, '{}', opted_in)[0], 401)
                 self.assertEqual(post('/admin',key,False)[0],404)
                 self.assertEqual(request('GET','/v1/key/balance')[0],401)
                 self.assertEqual(request('GET','/v1/key/balance',key)[0],403)
