@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.36"
+private let safeCodeVersion = "0.4.37"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
