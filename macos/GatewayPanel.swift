@@ -51,6 +51,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var keyHistory: [String: Any]?
     private var timer: Timer?
     private var fetching = false
+    private var initialQuotaTimer: Timer?
+    private var initialQuotaHandled = false
     private var checkingQuota = false
     private var quotaAvailable = false
     private var busy = false
@@ -289,7 +291,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
 
     func start() {
         refresh(nil)
-        queryQuota()
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.view.window?.isVisible == true, self.view.window?.attachedSheet == nil else { return }
@@ -303,6 +304,9 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     func stop() {
         timer?.invalidate()
         timer = nil
+        initialQuotaTimer?.invalidate()
+        initialQuotaTimer = nil
+        initialQuotaHandled = true
     }
 
     private func button(_ title: String, _ action: Selector, kind: GatewayButton.Kind = .standard) -> GatewayButton {
@@ -340,6 +344,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             case .success(let response):
                 self.snapshot = response as? [String: Any] ?? [:]
                 self.showGatewayVersion(self.snapshot)
+                self.scheduleInitialQuota()
                 if !background { self.notice.stringValue = "" }
                 self.notice.isHidden = self.notice.stringValue.isEmpty
                 self.updateTotals()
@@ -355,8 +360,43 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         }
     }
 
+    private func scheduleInitialQuota() {
+        guard !initialQuotaHandled, initialQuotaTimer == nil else { return }
+        if let sample = snapshot["subscription"] as? [String: Any] {
+            displayQuota(sample, showError: false)
+            if quotaAvailable, let at = sample["sampled_at"] as? NSNumber,
+               Date().timeIntervalSince1970 - at.doubleValue < 60 {
+                initialQuotaHandled = true
+                return
+            }
+        }
+        initialQuotaTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.initialQuotaHandled else { return }
+                self.initialQuotaTimer = nil
+                if self.view.window?.isVisible == true && self.view.window?.attachedSheet == nil { self.queryQuota() }
+            }
+        }
+    }
+
+    private func displayQuota(_ value: [String: Any], showError: Bool) {
+        let windows = value["windows"] as? [String: [String: Any]] ?? [:]
+        let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
+            guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
+            let remaining = max(0, min(100, 100-used))
+            return label + "剩余 " + Display.percent(remaining)
+        }
+        quotaAvailable = value["state"] as? String == "available"
+        quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
+        quotaButton.toolTip = value["reason"] as? String ?? quotaButton.title
+        if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
+    }
+
     @objc private func queryQuota() {
         guard !checkingQuota, !busy else { return }
+        initialQuotaTimer?.invalidate()
+        initialQuotaTimer = nil
+        initialQuotaHandled = true
         checkingQuota = true
         quotaButton.isEnabled = false
         quotaButton.title = "查询中…"
@@ -366,16 +406,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             switch response {
             case .success(let result):
                 let value = result as? [String: Any] ?? [:]
-                let windows = value["windows"] as? [String: [String: Any]] ?? [:]
-                let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
-                    guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
-                    let remaining = max(0, min(100, 100-used))
-                    return label + "剩余 " + Display.percent(remaining)
-                }
-                self.quotaAvailable = value["state"] as? String == "available"
-                self.quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-                self.quotaButton.toolTip = value["reason"] as? String ?? self.quotaButton.title
-                if !self.quotaAvailable { self.showNotice(self.quotaButton.toolTip ?? "用量暂不可用") }
+                self.displayQuota(value, showError: true)
             case .failure(let error):
                 self.quotaButton.title = "Claude 用量"
                 self.quotaButton.toolTip = error.localizedDescription

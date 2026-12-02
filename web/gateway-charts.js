@@ -1,6 +1,6 @@
 'use strict';
 
-function createGatewayLineChart(container) {
+function createGatewayLineChart(container, signal) {
   const canvas = container.querySelector('canvas');
   const readout = container.querySelector('.chart-readout');
   const context = canvas.getContext('2d');
@@ -112,7 +112,9 @@ function createGatewayLineChart(container) {
     const index = {ArrowLeft: Math.max(0, current - 1), ArrowRight: Math.min(last, current + 1), Home: 0, End: last}[event.key];
     inspect(index);
   });
-  new ResizeObserver(draw).observe(canvas);
+  const observer = new ResizeObserver(draw);
+  observer.observe(canvas);
+  signal?.addEventListener('abort', () => observer.disconnect(), {once: true});
 
   return (nextLabels, nextSeries) => {
     labels = nextLabels;

@@ -739,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private func isGatewayPage(_ url:URL) -> Bool {
         guard url.isFileURL,url.standardizedFileURL.path==gatewayPage.standardizedFileURL.path,url.query==nil else{return false}
         guard let fragment=url.fragment else{return true}
-        return fragment=="directory" || fragment=="gateways" || fragment.range(of:"^gateway=[a-f0-9]{32}$",options:.regularExpression) != nil
+        return fragment.isEmpty || fragment=="directory" || fragment=="gateways" || fragment.range(of:"^gateway=[a-f0-9]{32}$",options:.regularExpression) != nil
     }
     private func showGatewayDirectory() {
         guard let panel=gatewayWindow,!gatewayMutationPending else{return}
@@ -758,9 +758,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if smokeOutput != nil {
             switch action {
             case "multi.list":
-                reply(.success(["value":["self":["id":String(repeating:"a",count:32),"address":"192.0.2.1"],"children":[]]]))
+                let child = ["id":String(repeating:"b",count:32),"name":"子网关","scope":"manage","address":"192.0.2.2"]
+                reply(.success(["value":["self":["id":String(repeating:"a",count:32),"address":"192.0.2.1"],"children":[child]]]))
             case "list":
-                let key: [String: Any] = ["id":String(repeating:"a",count:64),"note":"工作笔记本","enabled":true,"rpm":0,
+                let remote = args["gateway_target"] as? String == String(repeating:"b",count:32)
+                let key: [String: Any] = ["id":String(repeating:"a",count:64),"note":remote ? "子网关工作站" : "工作笔记本","enabled":true,"rpm":0,
                     "requests":42,"tokens":243810,"cost_nanos":104_300_000,"last_used":1795225500]
                 let event: [String: Any] = ["key_id":key["id"] ?? "", "model":"claude-example", "at":1795225500,
                     "outcome":"success", "status":200, "wait_ms":82, "duration_ms":1600, "tokens":18]
@@ -805,6 +807,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if args["bindingChoices"] as? Bool == true, let view=gatewayWeb {
             let check = "document.querySelector('dialog.mg-dialog[open] [data-step=home]:not([hidden])')?.querySelectorAll('[data-next]').length === 2"
             view.evaluateJavaScript(check) { [weak self] value,_ in self?.answer(id,value as? Bool ?? false) }
+            return
+        }
+        if let target = args["switchTarget"] as? String, let view = gatewayWeb, smokeOutput != nil {
+            let script = """
+            document.querySelector('dialog.mg-dialog[open]')?.close();
+            const selector = document.querySelector('#gateway-selector');
+            const initial = performance.timeOrigin;
+            const start = performance.now();
+            selector.value = target;
+            selector.dispatchEvent(new Event('change'));
+            while (performance.now() - start < 8000) {
+              await new Promise(resolve => setTimeout(resolve, 25));
+              if (document.querySelector('#key-rows tr')?.textContent.includes(expected)) {
+                return {sameDocument: performance.timeOrigin === initial, selected: selector.value, milliseconds: Math.round(performance.now()-start)};
+              }
+            }
+            throw new Error('网关切换后未收到所选目标的数据。');
+            """
+            let child = target == "child"
+            let selected = child ? String(repeating:"b",count:32) : "local"
+            view.callAsyncJavaScript(script, arguments:["target":selected,"expected":child ? "子网关工作站" : "工作笔记本"], in:nil, in:.page) { [weak self] result in
+                switch result {
+                case .success(let value): self?.answer(id, value)
+                case .failure(let error): self?.answer(id, error:error.localizedDescription)
+                }
+            }
             return
         }
         guard let content=gatewayPanel else{answer(id,["visible":panel.isVisible]);return}
@@ -1244,6 +1272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await rpc('window.smoke.gateway',{directory:true});
         await waitFor(()=>rpc('window.smoke.gateway',{bindingChoices:true}),'both gateway binding actions');
         if(capture)await rpc('window.smoke.screenshot',{name:'gateway-binding'});
+        const child=await rpc('window.smoke.gateway',{switchTarget:'child'});
+        if(!child.sameDocument||child.selected!=='b'.repeat(32))throw Error('Child gateway selection failed');
+        if(capture)await rpc('window.smoke.screenshot',{name:'gateway-child'});
+        const parent=await rpc('window.smoke.gateway',{switchTarget:'local'});
+        if(!parent.sameDocument||parent.selected!=='local')throw Error('Return to main gateway failed');
         if(!await rpc('window.smoke.gateway',{close:true}))throw Error('Gateway window did not close');
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.smoke.closeDialog');
@@ -1257,7 +1290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
         web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}

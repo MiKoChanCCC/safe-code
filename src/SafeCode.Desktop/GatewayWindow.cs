@@ -15,7 +15,7 @@ internal sealed class GatewayWindow : Window
     private readonly WebView2 browser = new();
     private readonly Func<JsonElement, Task<JsonElement>> manage;
     private bool closed;
-    private static bool GatewayPage(string uri) => uri == Page ||
+    private static bool GatewayPage(string uri) => uri == Page || uri == Page+"#" ||
         (uri.StartsWith(Page+"#", StringComparison.Ordinal) &&
          Regex.IsMatch(uri.AsSpan(Page.Length+1), "\\A(?:gateways|gateway=[a-f0-9]{32})\\z"));
     public bool Busy { get; private set; }

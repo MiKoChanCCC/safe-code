@@ -66,9 +66,64 @@ def check(browser, name, chosen):
         page.close()
 
 
+def check_switching(browser):
+    page = browser.new_page()
+    other, summary = "2" * 32, "3" * 32
+    directory = {"self": {"id": "self", "name": "主网关"}, "children": [
+        {"id": REMOTE, "name": "甲", "scope": "manage"},
+        {"id": other, "name": "乙", "scope": "manage"},
+        {"id": summary, "name": "只读", "scope": "summary", "online": True},
+    ]}
+    try:
+        page.route(ORIGIN + "/**", lambda route: route.fulfill(path=WEB / route.request.url.split("/")[-1]))
+        page.add_init_script("""
+          window.jobs = [];
+          window.chrome = {webview: {postMessage({id,args}) {
+            jobs.push({...args, answer: result => safeCodeNativeResponse({id,result})});
+          }}};
+          window.answerList = (target,note,details) => {
+            const job = jobs.find(j => j.action === 'list' && j.gateway_target === target && j.details === details);
+            job.answer({keys:[{id:'a'.repeat(64),enabled:true,note,requests:0,tokens:0}],waiting:0,concurrency:1,recent:[]});
+          };
+        """)
+        page.goto(ORIGIN + "/gateway.html")
+        page.evaluate("d => jobs.find(j=>j.action==='multi.list').answer({value:d})", directory)
+        token = page.evaluate("performance.timeOrigin")
+        select, rows = page.locator('#gateway-selector'), page.locator('#key-rows')
+        select.select_option(REMOTE)
+        page.wait_for_function("jobs.some(j=>j.gateway_target==='1'.repeat(32) && j.details===false)")
+        select.select_option(other)
+        page.wait_for_function("jobs.some(j=>j.gateway_target==='2'.repeat(32) && j.details===false)")
+        page.evaluate("answerList('2'.repeat(32),'乙的密钥',false)")
+        expect(rows).to_contain_text("乙的密钥")
+        page.evaluate("answerList('1'.repeat(32),'迟到的甲',false);answerList(undefined,'迟到的主网关',true)")
+        expect(rows).to_contain_text("乙的密钥")
+        expect(rows).not_to_contain_text("迟到")
+        assert page.evaluate("performance.timeOrigin") == token
+        assert page.evaluate("jobs.filter(j=>j.action==='multi.list').length") == 1
+        page.locator('[data-view=requests]').click()
+        page.wait_for_function("jobs.some(j=>j.gateway_target==='2'.repeat(32) && j.details===true)")
+        page.evaluate("answerList('2'.repeat(32),'乙的密钥',true)")
+        expect(page.locator('#request-empty')).to_contain_text("暂无")
+        select.select_option(summary)
+        expect(page.locator('.mg-panel')).to_contain_text('只读')
+        expect(page.locator('.gateway-primary-actions')).to_be_hidden()
+        assert not page.evaluate("jobs.some(j=>j.gateway_target==='3'.repeat(32))")
+        expect(rows).not_to_contain_text("乙的密钥")
+        page.go_back()
+        expect(select).to_have_value(other)
+        expect(page.locator('.gateway-primary-actions')).to_be_visible()
+        expect(rows).not_to_contain_text("乙的密钥")
+        expect(page.locator('#create-key')).to_be_disabled()
+        print('Switch, late replies, on-demand details, summary grants and back navigation passed')
+    finally:
+        page.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as p:
         with p.chromium.launch(executable_path=BROWSER) as browser:
             for selected, fragment in [(REMOTE, "#gateway=" + REMOTE), ("all", "#gateways"), ("local", "")]:
                 check(browser, selected, fragment)
                 print(selected, "directory recovery passed")
+            check_switching(browser)
