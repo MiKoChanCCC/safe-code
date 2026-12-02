@@ -3830,6 +3830,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(gateway.CloudCliError,'verified Desktop prefix'):
                 backend.fork_desktop_branch(branch)
 
+    def test_latest_fork_waits_for_its_known_earlier_user_rows(self):
+        backend = self.manager.cloudcli
+        source = [cloud_user(text) for text in ('First prompt.', 'Second prompt.', 'Latest prompt.')]
+        fork = 'partially-indexed-fork'
+        copied = [{**row, 'sessionId':fork, 'transcriptAnchorId':str(uuid.uuid4())} for row in source]
+        for anchor in (None, source[-1]['transcriptAnchorId']):
+            with self.subTest(anchor=anchor):
+                published = iter([copied[:-1],copied])
+                def history(session, **options):
+                    return source if session == CLOUD_SESSION else next(published)
+                branch = ('source-scope',CLOUD_SESSION,'/project','','model',source[-1]['transcriptAnchorId'],anchor)
+                with patch.object(backend,'running_sessions',return_value=[]), \
+                        patch.object(backend,'history_users',side_effect=history), \
+                        patch.object(backend,'web_request',return_value={'data':{'sessionId':fork}}) as native:
+                    route, _ = backend.fork_desktop_branch(branch)
+                    self.assertEqual(route[0],fork)
+                    self.assertEqual(route[-1],copied[-1]['transcriptAnchorId'])
+                    native.assert_called_once()
+
     def test_repeated_desktop_rewinds_choose_the_verified_common_source(self):
         backend = self.manager.cloudcli
         fork_ids = ('first-desktop-rewind', 'second-desktop-rewind')

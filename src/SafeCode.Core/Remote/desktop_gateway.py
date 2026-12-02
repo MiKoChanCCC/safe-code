@@ -4445,8 +4445,10 @@ class CloudCliBackend:
                 index = matches[0]
                 original = users[index]
                 previous = users[index-1] if index else None
+                preceding = users[:index]
             else:
                 original = users[-1]
+                preceding = users[:-1]
             options = {'upToAnchorId':anchor} if anchor else {}
             result = self.web_request('POST', f'/api/providers/sessions/{source}/fork',
                                       json.dumps(options).encode())
@@ -4454,12 +4456,11 @@ class CloudCliBackend:
             if not isinstance(fork,str) or fork == source or not CLOUDCLI_SESSION_ID.fullmatch(fork):
                 raise CloudCliError('CloudCLI did not return a valid Desktop branch')
             minimum = 2 if previous is not None else 1
-            fork_users = []
             deadline = time.monotonic() + 12
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
                 try:
                     fork_users = self.history_users(fork,minimum=minimum,timeout=remaining)
                 except CloudCliError as error:
@@ -4467,24 +4468,25 @@ class CloudCliBackend:
                         raise
                     fork_users = []
                 if len(fork_users) >= minimum:
-                    break
-                # The fork already exists. Poll only its own read endpoint until indexed.
+                    head = fork_users[-1]
+                    fork_anchor = head.get('transcriptAnchorId')
+                    timestamp = self.history_timestamp(head)
+                    if previous is not None:
+                        # Native bounded forks recreate the target prompt with a new timestamp.
+                        prior = fork_users[-2]
+                        preserved = (prior.get('content') == previous.get('content')
+                                     and self.history_timestamp(prior) == self.history_timestamp(previous))
+                    else:
+                        preserved = bool(anchor) or timestamp == self.history_timestamp(original)
+                    if (preserved and head.get('content') == original.get('content')
+                            and isinstance(fork_anchor,str) and CLOUDCLI_SESSION_ID.fullmatch(fork_anchor)):
+                        break
+                    # A populated index can still end at a known earlier prompt. Wait for
+                    # the same fork to catch up. Reject unrelated history immediately.
+                    if timestamp is None or not any(row.get('content') == head.get('content')
+                                                    and self.history_timestamp(row) == timestamp for row in preceding):
+                        raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
                 time.sleep(min(.25,max(0,deadline-time.monotonic())))
-            if len(fork_users) < minimum:
-                raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
-            head = fork_users[-1]
-            fork_anchor = head.get('transcriptAnchorId')
-            if (not isinstance(fork_anchor,str) or not CLOUDCLI_SESSION_ID.fullmatch(fork_anchor)
-                    or head.get('content') != original.get('content')):
-                raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
-            # Native forks at a user anchor recreate that prompt with a new
-            # timestamp. Check the untouched preceding prompt in that case.
-            if previous is not None:
-                if (len(fork_users) < 2 or fork_users[-2].get('content') != previous.get('content')
-                        or self.history_timestamp(fork_users[-2]) != self.history_timestamp(previous)):
-                    raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
-            elif not anchor and self.history_timestamp(head) != self.history_timestamp(original):
-                raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
         return (fork,project,workspace,model,fork_anchor), (fork_anchor,fork_anchor) if anchor else None
 
     def compact_checkpoint(self, db, namespace, history, model):
