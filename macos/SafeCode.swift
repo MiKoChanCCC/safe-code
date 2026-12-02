@@ -1063,6 +1063,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         },id||'main window');
         showScreen('login');
         await waitFor(()=>innerWidth===360,'login window width');
+        const homeLinks=[...document.querySelectorAll('#login-screen .resource-link')];
+        if(homeLinks.length!==3||homeLinks.some(a=>!a.href||a.getBoundingClientRect().height<24||a.getBoundingClientRect().right>innerWidth))throw Error('Login resource links missing or clipped');
         if(capture)await rpc('window.smoke.screenshot',{name:'login'});
         document.querySelector('#desktop-key-login').click();
         await waitPanel('desktop-key-dialog',1);

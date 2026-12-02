@@ -2133,6 +2133,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(config.previewOnly){
         try{
           await startupReady;
+          if(!$('#notice-screen').hidden)await $('#accept').onclick();
+          await sizeRequest;
+          const homeLinks=$$('#login-screen .resource-link');
+          if($('#login-screen').hidden||homeLinks.length!==3||homeLinks.some(link=>!link.href||link.getBoundingClientRect().height<24||link.getBoundingClientRect().right>innerWidth))throw new Error('登录首页的项目与社区链接未完整显示');
+          await native('acceptance.capture',{tag:'login'});
           setWorkspacePhase('connecting');showScreen('workspace');await sizeRequest;
           await new Promise(r=>setTimeout(r,180));
           const progress=$('#connection-progress').getBoundingClientRect();

@@ -78,9 +78,10 @@ with sync_playwright() as p:
     assert page.locator('#resource-disk').inner_text() == '12.0 / 60.0 G'
     page.wait_for_function("document.querySelector('#environment-rating-result').textContent==='低风险 · 22/100'")
     assert 'VPS用户：workspace' in page.locator('.environment-rating').get_attribute('title')
-    labels = page.locator('.ip-address-label')
-    assert abs(labels.nth(0).bounding_box()['x'] - labels.nth(1).bounding_box()['x']) < 1
-    assert abs(labels.nth(0).bounding_box()['x'] - page.locator('.server-resources dt').first.bounding_box()['x']) < 1
+    # Sample one animation frame so the overview's entrance cannot move between reads.
+    edges = page.locator('.ip-address-label, .server-resources > div:first-child dt').evaluate_all(
+        'labels => labels.map(label => label.getBoundingClientRect().left)')
+    assert len(edges) == 3 and max(edges) - min(edges) < 1, edges
     page.screenshot(path=str(evidence / 'workspace.png'))
     page.evaluate("environmentMode='fail'")
     page.clock.fast_forward(60100)

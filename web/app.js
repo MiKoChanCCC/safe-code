@@ -492,15 +492,9 @@ $('#ip-policy-form').onsubmit=e=>{
   if(oldExit!==serverConnection.egressIp)queryIpInfo(serverConnection.egressIp);
 };
 
-// 项目与社区链接。VPS 推广入口单独标注 sponsored。
-const resourceLinks = {
-  vps: 'https://www.rainyun.com/Agentom_',
-  qq: 'https://qm.qq.com/q/Bzd5aqxW36',
-  github: 'https://github.com/Muchuaner/safe-code'
-};
-for(const link of document.querySelectorAll('[data-resource]')){
-  const url=resourceLinks[link.dataset.resource];
-  if(url){link.href=url;link.target='_blank';link.rel='noopener noreferrer'+(link.dataset.resource==='vps'?' sponsored':'');link.referrerPolicy='no-referrer';link.removeAttribute('aria-disabled');link.title=link.textContent.trim();}
+const resourceLinkItems = $('#resource-link-items').content;
+for (const nav of document.querySelectorAll('nav.resource-links')) {
+  nav.append(resourceLinkItems.cloneNode(true));
 }
 
 function setEye(button,visible){button.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'+(visible?'':'<path d="m3 3 18 18"/>')+'</svg>';button.setAttribute('aria-pressed',String(visible));}

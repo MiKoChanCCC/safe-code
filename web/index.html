@@ -16,7 +16,9 @@
 
   </section>
   <section class="screen" id="login-screen" hidden>
-    <div class="login-heading"><div class="login-methods"><button type="button" class="text-button" id="desktop-key-login" hidden>API Key 接入</button></div><h1>登录服务器</h1><p>填写 VPS 控制台提供的服务器登录信息。</p></div>
+    <div class="login-heading"><div class="login-methods"><button type="button" class="text-button" id="desktop-key-login" hidden>API Key 接入</button></div><h1>登录服务器</h1><p>填写 VPS 控制台提供的服务器登录信息。</p>
+      <nav class="resource-links" aria-label="项目与社区"></nav>
+    </div>
     <form id="login-form" autocomplete="off">
       <label for="ip">IP 地址</label><input id="ip" name="ip" placeholder="例如 203.0.113.10" required spellcheck="false" autocomplete="off">
       <label for="username">用户名</label><input id="username" name="username" placeholder="例如 root" required spellcheck="false" autocomplete="off">
@@ -25,8 +27,10 @@
       <button class="primary" id="connect" type="submit">连接服务器</button>
       <div class="login-help-actions"><button class="primary" id="advanced-connect" type="button">高级连接</button><button class="login-help-button" id="login-help" type="button">这些信息在哪？</button></div>
     </form>
-    <button class="text-button" id="restore-saved-login" type="button" hidden>读取已保存的登录信息</button>
-    <button class="plain back" id="back">返回使用声明</button>
+    <div class="login-footer">
+      <button class="text-button" id="restore-saved-login" type="button" hidden>读取已保存的登录信息</button>
+      <button class="plain back" id="back">返回使用声明</button>
+    </div>
   </section>
   <section class="screen api-access" id="api-screen" aria-labelledby="api-title" hidden>
     <header class="api-heading">
@@ -61,7 +65,7 @@
     </div>
     <header class="workspace-heading">
       <div class="workspace-identity"><h1 id="workspace-hostname" tabindex="-1">服务器工作台</h1><span id="workspace-connection-state">已连接</span></div>
-      <nav class="resource-links" aria-label="相关链接"><a class="resource-link" data-resource="vps"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18M5 7h14M5 17h14"/></svg><span>VPS 推荐</span></a><a class="resource-link" data-resource="qq"><svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C8.7 2 6.8 4.6 7 8c-1 1.3-1.3 3-1.4 4.4L3.8 16c-.4 1 .2 1.7 1 1.2l1.4-1c.5 1.8 1.5 3.1 2.6 3.8l-2 1c-.9.5-.5 1 1 1h3l1.2-1 1.2 1h3c1.5 0 1.9-.5 1-1l-2-1c1.1-.7 2.1-2 2.6-3.8l1.4 1c.8.5 1.4-.2 1-1.2l-1.8-3.6C18.3 11 18 9.3 17 8c.2-3.4-1.7-6-5-6Z"/><ellipse class="icon-cutout" cx="12" cy="14.8" rx="4" ry="4.2"/><ellipse class="icon-cutout" cx="10.1" cy="6.8" rx="1" ry="1.5"/><ellipse class="icon-cutout" cx="13.9" cy="6.8" rx="1" ry="1.5"/><path class="icon-cutout" d="m10 9 2-1 2 1-2 1Z"/></svg><span>QQ 群</span></a><a class="resource-link" data-resource="github"><svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12c0 4.42 2.87 8.17 6.84 9.49.5.09.68-.22.68-.48v-1.86c-2.78.6-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.64-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.03A9.58 9.58 0 0 1 12 6.82c.85 0 1.71.11 2.51.34 1.91-1.3 2.75-1.03 2.75-1.03.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.84-2.34 4.69-4.58 4.94.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 22 12c0-5.52-4.48-10-10-10Z"/></svg><span>GitHub</span></a></nav>
+      <nav class="resource-links" aria-label="项目与社区"></nav>
     </header>
     <div class="connected-header">
       <section class="connection-card" aria-label="服务器连接和资源">
@@ -137,6 +141,20 @@
     </footer>
   </section>
 </main>
+<template id="resource-link-items">
+  <a class="resource-link" data-resource="vps" href="https://www.rainyun.com/Agentom_" target="_blank" rel="noopener noreferrer sponsored" referrerpolicy="no-referrer" title="VPS 推荐">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18M5 7h14M5 17h14"/></svg>
+    <span>VPS 推荐</span>
+  </a>
+  <a class="resource-link" data-resource="qq" href="https://qm.qq.com/q/Bzd5aqxW36" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="QQ 群">
+    <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C8.7 2 6.8 4.6 7 8c-1 1.3-1.3 3-1.4 4.4L3.8 16c-.4 1 .2 1.7 1 1.2l1.4-1c.5 1.8 1.5 3.1 2.6 3.8l-2 1c-.9.5-.5 1 1 1h3l1.2-1 1.2 1h3c1.5 0 1.9-.5 1-1l-2-1c1.1-.7 2.1-2 2.6-3.8l1.4 1c.8.5 1.4-.2 1-1.2l-1.8-3.6C18.3 11 18 9.3 17 8c.2-3.4-1.7-6-5-6Z"/><ellipse class="icon-cutout" cx="12" cy="14.8" rx="4" ry="4.2"/><ellipse class="icon-cutout" cx="10.1" cy="6.8" rx="1" ry="1.5"/><ellipse class="icon-cutout" cx="13.9" cy="6.8" rx="1" ry="1.5"/><path class="icon-cutout" d="m10 9 2-1 2 1-2 1Z"/></svg>
+    <span>QQ 群</span>
+  </a>
+  <a class="resource-link" data-resource="github" href="https://github.com/Muchuaner/safe-code" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="GitHub">
+    <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12c0 4.42 2.87 8.17 6.84 9.49.5.09.68-.22.68-.48v-1.86c-2.78.6-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.64-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.03A9.58 9.58 0 0 1 12 6.82c.85 0 1.71.11 2.51.34 1.91-1.3 2.75-1.03 2.75-1.03.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.84-2.34 4.69-4.58 4.94.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 22 12c0-5.52-4.48-10-10-10Z"/></svg>
+    <span>GitHub</span>
+  </a>
+</template>
 <dialog class="account-window" id="maintenance-result" aria-labelledby="result-title"><header class="titlebar"><span class="app-name" id="result-title">工作账户</span><button class="close" id="close-result" aria-label="关闭账户窗口"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header><div class="account-body"><h2>工作账户</h2><p class="account-description">用于登录远程桌面和日常开发。</p><div id="result-body"></div><button class="primary" id="account-done">关闭</button></div></dialog>
 <dialog id="key-list-dialog" class="config-dialog" aria-labelledby="key-list-title">
   <header class="titlebar"><span class="app-name" id="key-list-title">更换 Key</span><button class="close" type="button" id="key-list-close" aria-label="关闭"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header>

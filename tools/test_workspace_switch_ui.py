@@ -6,6 +6,11 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+PROJECT_LINKS = {
+    'VPS 推荐': 'https://www.rainyun.com/Agentom_',
+    'QQ 群': 'https://qm.qq.com/q/Bzd5aqxW36',
+    'GitHub': 'https://github.com/Muchuaner/safe-code',
+}
 BRIDGE = """
 window.__safeCodeDesktop = true;
 window.__safeCodeAcceptance = true;
@@ -105,6 +110,8 @@ def run(evidence=None):
                 path = ROOT / route.request.url.removeprefix(prefix).split('?')[0]
                 if route.request.url.startswith(prefix) and path.is_file():
                     route.fulfill(path=path)
+                elif route.request.url in PROJECT_LINKS.values():
+                    route.fulfill(content_type='text/html', body='<title>Test destination</title>')
                 else:
                     route.abort()
 
@@ -113,10 +120,33 @@ def run(evidence=None):
                     evidence.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=evidence / (platform+'-'+name+'.png'))
 
-            page.route('**/*', files)
+            page.context.route('**/*', files)
             page.add_init_script('window.__safeCodePlatform="'+platform+'";'+BRIDGE)
             page.goto('https://safe-code.local/web/index.html')
             page.wait_for_function('window.safeCodeNativeReady')
+            page.set_viewport_size({'width':360,'height':536})
+            home=page.locator('#login-screen').get_by_role('navigation',name='项目与社区')
+            expect(home.get_by_role('link')).to_have_count(3)
+            capture('home')
+            for name,url in PROJECT_LINKS.items():
+                link=home.get_by_role('link',name=name,exact=True)
+                expect(link).to_have_attribute('href',url)
+                expect(page.locator('#workspace-screen .resource-link').filter(has_text=name)).to_have_attribute('href',url)
+                with page.expect_popup() as opened:
+                    if name=='GitHub':
+                        link.focus()
+                        link.press('Enter')
+                    else:
+                        link.click()
+                popup=opened.value
+                popup.wait_for_url(url)
+                popup.close()
+            assert not page.evaluate("calls.some(m=>m.op==='connect')")
+            page.evaluate("document.querySelector('#restore-saved-login').hidden=false")
+            page.set_viewport_size({'width':360,'height':500})
+            assert page.locator('#back').bounding_box()['y']+page.locator('#back').bounding_box()['height']<=500
+            page.evaluate("document.querySelector('#restore-saved-login').hidden=true")
+            page.set_viewport_size({'width':820,'height':700})
             page.locator('#ip').fill('192.0.2.18')
             page.locator('#username').fill('dev')
             page.locator('#password').fill('fixture')
