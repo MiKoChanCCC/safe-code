@@ -12,9 +12,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6b4a3a?style=for-the-badge" alt="MIT License"></a>
 </p>
 
-<h2 align="center">
+<p align="center">
   <a href="https://qm.qq.com/q/1gvPmq8Vps"><img src="assets/qq-logo.png" width="24" height="24" align="absmiddle" alt=""> 加入QQ群(2000人)进群免费使用</a>
-</h2>
+</p>
 
 <p align="center">
   macOS 版支持 <strong>Apple Silicon（arm64）</strong> · <a href="docs/MACOS.md">Mac 使用说明</a>
@@ -44,5 +44,5 @@
 ---
 
 <p align="center">
-  <a href="docs/WINDOWS.md">使用说明</a> · <strong><a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（2000人）</a></strong> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
+  <a href="docs/WINDOWS.md">使用说明</a> · <a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（2000人）</a> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
 </p>
