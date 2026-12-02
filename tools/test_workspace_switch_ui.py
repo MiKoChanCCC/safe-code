@@ -77,8 +77,20 @@ def check_workspace_layout(page, platform, widths):
             for (const child of [1,2]) {
               if (!near(centerY(rect('.ip-address-row:nth-child('+child+')')),centerY(rect('.network-top > div:nth-child('+child+')')))) problems.push('address reading '+child);
             }
-            if (!near(rect('.server-resources dd').top,rect('#ip-location').top)) problems.push('resource values');
           } else if (rect('.connection-card').bottom>rect('.network-card').top) problems.push('stacked overview');
+          const readings=[...document.querySelectorAll('.server-resources > div')];
+          const actions=[...document.querySelectorAll('.connection-details-row button')];
+          for (const [i,cell] of readings.entries()) {
+            const label=cell.querySelector('dt').getBoundingClientRect(), meter=cell.querySelector('meter').getBoundingClientRect();
+            if (!near(label.left,meter.left)||!near(label.left,actions[i].getBoundingClientRect().left)||
+                !near(meter.width,rect('.server-resources meter').width)||!near(meter.bottom,rect('.server-resources meter').bottom)) problems.push('resource column '+i);
+          }
+          if (!near(rect('#server-ingress').left,readings[1].getBoundingClientRect().left)) problems.push('address value column');
+          const network=document.querySelectorAll('.network-top > div,.ip-intel > div,.environment-rating');
+          for (const row of network) {
+            if (!near(row.firstElementChild.getBoundingClientRect().left,rect('.network-top .metric-label').left)||
+                !near(row.lastElementChild.getBoundingClientRect().right,rect('.network-top strong').right)) problems.push('network value column');
+          }
           if (!near(centerX(rect('.connection-details-row')),centerX(rect('#switch-server')))) problems.push('switch position');
           const rail=rect('.workspace-bottom');
           const entries=[...document.querySelectorAll('.gateway-statuses .gateway-status,#mount-guard-status,#services-entry')].map(e=>e.getBoundingClientRect()).filter(r=>r.height);

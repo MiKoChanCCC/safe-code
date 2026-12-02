@@ -74,9 +74,9 @@
           <div class="ip-address-row"><span class="ip-address-label">出口 IP</span><span class="ip-address-value" id="server-address"></span></div>
         </div>
         <dl id="server-resources" class="server-resources" aria-label="服务器实时资源监控">
-          <div><dt>CPU</dt><dd id="resource-cpu">—</dd></div>
-          <div><dt>内存</dt><dd id="resource-memory">— / — G</dd></div>
-          <div><dt>硬盘</dt><dd id="resource-disk">— / — G</dd></div>
+          <div><dt>CPU</dt><dd><span id="resource-cpu">—</span><meter min="0" max="100" aria-label="CPU 使用率"></meter></dd></div>
+          <div><dt>内存</dt><dd><span id="resource-memory">— / — G</span><meter min="0" max="100" aria-label="内存使用率"></meter></dd></div>
+          <div><dt>硬盘</dt><dd><span id="resource-disk">— / — G</span><meter min="0" max="100" aria-label="硬盘使用率"></meter></dd></div>
         </dl>
         <div class="connection-details-row">
           <button type="button" id="update-login-password" class="text-button credential-entry" hidden>更新登录密码</button>

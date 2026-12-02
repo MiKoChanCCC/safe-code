@@ -192,7 +192,34 @@ function returnToServerLogin(){
 }
 $('#disconnect-server').onclick=returnToServerLogin;
 function isDeveloperHost(host){return ['127.0.0.1','localhost','::1','[::1]'].includes(host.toLowerCase());}
+function setResourceReading(id, text, percent) {
+  const reading = document.getElementById(id);
+  const meter = reading.parentElement.querySelector('meter');
+  reading.textContent = text;
+  if (Number.isFinite(percent)) {
+    meter.value = Math.max(0, Math.min(100, percent));
+    reading.parentElement.title = meter.getAttribute('aria-label') + ' ' + meter.value.toFixed(1) + '%';
+  } else {
+    meter.removeAttribute('value');
+    reading.parentElement.removeAttribute('title');
+  }
+}
+function setResources(stats, message) {
+  const cpu = stats?.cpuPercent;
+  const gib = bytes => (bytes / 1024 ** 3).toFixed(1);
+  const validCpu = Number.isFinite(cpu) && cpu >= 0 && cpu <= 100;
+  setResourceReading('resource-cpu', validCpu ? cpu.toFixed(1) + ' %' : '—', validCpu ? cpu : null);
+  for (const resource of ['memory', 'disk']) {
+    const used = stats?.[resource + 'UsedBytes'];
+    const total = stats?.[resource + 'TotalBytes'];
+    const known = Number.isFinite(used) && used >= 0 && Number.isFinite(total) && total > 0;
+    const text = known ? gib(used) + ' / ' + gib(total) + ' G' : '— / — G';
+    setResourceReading('resource-' + resource, text, known ? 100 * (used / total) : null);
+  }
+  $('#server-resources').title = message || '服务器实时监控，每5秒更新；内存按已用量显示（扣除可回收缓存），硬盘为根分区；容量按 GiB 显示。';
+}
 function enterDeveloperPreview(){
+  setResources(null,'预览模式未连接服务器，不显示模拟的监控数值。');
   setWorkspacePhase('preview');$('#workspace-hostname').textContent='服务器工作台';$('#switch-server').hidden=true;
   stopWork();serverConnection={ingressIp:'127.0.0.1',egressIp:'127.0.0.1'};
   $('#password').value='';$('#server-ingress').textContent='127.0.0.1';$('#server-address').textContent='127.0.0.1';$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;

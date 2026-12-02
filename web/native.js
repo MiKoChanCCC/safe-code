@@ -211,7 +211,6 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       resetHostControl();
       $('#advanced-dialog').close();enterDeveloperPreview();lockWorkspace(false);$('#connection-progress').hidden=true;
       setMetrics(null);for(const value of $$('.network-top strong'))value.textContent='—';
-      setResources(null,'预览模式未连接服务器，不显示模拟的监控数值。');
       setEnvironmentAssessment(null,'未连接');
     }
     $('#enter-preview').onclick=async()=>{try{await beginPreview();}catch(error){await showAppMessage(error.message);}};
@@ -242,13 +241,6 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       values[0].textContent=stats?(stats.latencyMs===null?'未响应':Math.round(stats.latencyMs)+' ms'):'检测中';
       values[1].textContent=stats?stats.lossPercent+' %':'—';
       $('.network-top').title='每 5 秒探测一次；丢包率为最近 20 次 ICMP 探测统计。ICMP 未响应不代表 SSH 不可达。';
-    }
-    function setResources(stats,message){
-      const gib=bytes=>(bytes/1024**3).toFixed(1);
-      $('#resource-cpu').textContent=stats?stats.cpuPercent.toFixed(1)+' %':'—';
-      $('#resource-memory').textContent=stats?gib(stats.memoryUsedBytes)+' / '+gib(stats.memoryTotalBytes)+' G':'— / — G';
-      $('#resource-disk').textContent=stats?gib(stats.diskUsedBytes)+' / '+gib(stats.diskTotalBytes)+' G':'— / — G';
-      $('#server-resources').title=message||'服务器实时监控，每5秒更新；内存按已用量显示（扣除可回收缓存），硬盘为根分区；容量按 GiB 显示。';
     }
     function startResourceMonitor(attempt){
       let resourceBusy=false;
@@ -2148,6 +2140,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if($('#workspace-screen').hidden||!$('#developer-preview'))throw new Error('开发预览没有正常进入');
           await sizeRequest;await new Promise(r=>setTimeout(r,460));
           if(innerWidth<660 || $('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台未展开');
+          const meters=$$('#server-resources meter');
+          if(meters.length!==3||meters.some(m=>m.hasAttribute('value')))throw new Error('离线预览的资源读数未清空');
+          if(config.resourceSample)setResources(config.resourceSample);
+          const resourcePercentages=meters.map(m=>m.hasAttribute('value')?m.value:null);
           // The offline preview has no work account. Show its unavailable gateway reading for the status-bar check.
           renderPublicGatewayStatus(null);
           $('#public-gateway-footer').hidden=false;
@@ -2168,7 +2164,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(selected?.port!==2222)throw new Error('未选中不同端口的服务器');
           switchMode('maintenance');if($('#maintenance-panel').hidden)throw new Error('维护模式不可见');
           await new Promise(r=>setTimeout(r,460));await native('acceptance.capture',{tag:'maintenance'});
-          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,dividerOffsets,footerHeight});
+          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,dividerOffsets,footerHeight,resourcePercentages});
         }catch(error){await native('acceptance.done',{success:false,error:error.message});}return;
       }
 

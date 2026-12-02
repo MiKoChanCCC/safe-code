@@ -1124,9 +1124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           setWorkspacePhase('ready');showScreen('workspace');switchMode('maintenance');
           document.querySelector('#server-ingress').textContent='192.0.2.42';
           document.querySelector('#server-address').textContent='198.51.100.27';
-          document.querySelector('#resource-cpu').textContent='2.6 %';
-          document.querySelector('#resource-memory').textContent='1.2 / 1.9 G';
-          document.querySelector('#resource-disk').textContent='18.3 / 29.4 G';
+          setResources({cpuPercent:2.6,memoryUsedBytes:1.2*1024**3,memoryTotalBytes:1.9*1024**3,diskUsedBytes:18.3*1024**3,diskTotalBytes:29.4*1024**3});
+          const resourcePercents=[...document.querySelectorAll('#server-resources meter')].map(m=>Math.round(m.value));
+          if(resourcePercents.join()!=='3,63,62')throw Error('Unexpected resource meter readings');
           document.querySelector('#update-login-password').hidden=false;
           document.querySelector('#disconnect-server').hidden=false;
           document.querySelector('#switch-server').hidden=false;
