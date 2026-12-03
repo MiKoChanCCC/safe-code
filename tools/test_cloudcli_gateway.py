@@ -2934,6 +2934,45 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertFalse(self.cloud.requests)
         self.assertNoNativeFallback()
 
+    def test_followup_waits_for_the_same_closed_question_to_finish(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        namespace = backend.identity + ':' + self.session
+        question = {'type':'tool_use', 'name':'AskUserQuestion', 'id':'toolu_wait_fixture', 'input':{}}
+        old = [{'role':'user','content':'Choose a color.'}, {'role':'assistant','content':[question]}]
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO question_receipts VALUES (?,?,?,?,?,?,?,?)',
+                       (namespace, gateway.history_signature(old, 'cloudcli'), question['id'], CLOUD_SESSION,
+                        MODEL, str(self.project), None, time.time()))
+
+        resume = {'role':'user','content':[{'type':'text','text':'Continue with the old question.'},
+                   {'type':'text','text':'[Request interrupted by user]'},
+                   {'type':'text','text':'Use green and go on.'}]}
+        payload = conversation('unused', messages=[*old,resume], tools=[
+            {'name':'AskUserQuestion','input_schema':{'type':'object'}},
+        ])
+        actions = []
+        events = [{'kind':'text','role':'assistant','content':'Continuing in green.','sessionId':CLOUD_SESSION},
+                  {'kind':'complete','sessionId':CLOUD_SESSION,'exitCode':0}]
+        pending = iter([[{'sessionId':CLOUD_SESSION}]])
+
+        def sent(action):
+            if action['type'] == 'chat.send':
+                self.assertGreaterEqual(running.call_count, 2)
+            actions.append(action)
+
+        with (patch.object(backend, 'running_sessions', side_effect=lambda: next(pending, [])) as running,
+              patch.object(gateway, 'cloudcli_websocket', return_value=(
+                  lambda *a, **kw: ChatSocketFixture(sent, events), OSError))):
+            status, reply = self.request(payload)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(self.request(payload), (status, reply))
+        self.assertIn('Continuing in green.', reply['content'][0]['text'])
+        action, = [row for row in actions if row['type'] == 'chat.send']
+        self.assertEqual(action['sessionId'], CLOUD_SESSION)
+        self.assertTrue(action['content'].startswith('Use green and go on.'))
+        self.assertNoNativeFallback()
+
     def test_native_desktop_question_returns_answer_to_the_same_cloudcli_run(self):
         self.assert_desktop_question_flow()
 

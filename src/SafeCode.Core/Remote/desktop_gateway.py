@@ -5497,25 +5497,26 @@ class CloudCliBackend:
                 if desktop_mode in ('default', 'acceptEdits', 'dontAsk') and not web_account:
                     raise CloudCliError('此权限模式需要 CloudCLI 网页授权。请让管理员在「网关设置」中补录授权，再回到原会话重试。', 400)
                 compact_context = desktop_compact_context(messages[:-1]) if scope else None
-                if skipped_card:
-                    # Supersede only this exact pending form. Do not route an old or foreign card through
-                    # generic history recovery. A bare dismissal that already finished has its own checkpoint.
+                saved = None
+                question_histories = interrupted_prefixes or ([before] if skipped_card else [])
+                if question_histories:
+                    # CloudCLI can still report the dismissed question as running when the next message arrives.
                     end = time.monotonic()+5
                     while True:
                         try:
-                            saved = self.closed_question_binding(db, namespace, interrupted_prefixes or [before], skipped_card)
+                            saved = self.closed_question_binding(db, namespace, question_histories, skipped_card)
                             break
                         except CloudCliError as error:
                             if error.route_reason != 'question_closing' or time.monotonic() >= end:
                                 raise
                             time.sleep(.15)
-                    if saved is None:
-                        if not db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
-                                          (namespace,skip_checkpoint)).fetchone():
-                            raise CloudCliError('No matching skipped MCP form for this Desktop conversation', 409)
-                        saved, _ = self.session_binding(db, namespace, skip_checkpoint, position, None)
-                else:
-                    saved = self.closed_question_binding(db, namespace, interrupted_prefixes) if interrupted_prefixes else None
+                if skipped_card and saved is None:
+                    # A bare dismissal that already finished has its own checkpoint. Do not pass
+                    # an old or foreign card through generic history recovery.
+                    if not db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
+                                      (namespace,skip_checkpoint)).fetchone():
+                        raise CloudCliError('No matching skipped MCP form for this Desktop conversation', 409)
+                    saved, _ = self.session_binding(db, namespace, skip_checkpoint, position, None)
                 edit = None
                 restore_from = None
                 imported = self.imported_session(db, namespace, scope, developer) if not portable or developer else None
