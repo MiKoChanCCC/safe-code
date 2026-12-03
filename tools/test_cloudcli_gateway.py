@@ -4466,6 +4466,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as conflict:
                 manager.run(turn, session_header=scope, permission_mode='acceptEdits')
             self.assertEqual(conflict.exception.status, 409)
+            self.assertEqual(conflict.exception.route_reason, 'permission_mode_mismatch')
             turn['safeguards'][0]['classifier_context']['permission_mode'] = 'unsupported'
             with self.assertRaises(gateway.CloudCliError) as invalid:
                 manager.run(turn, session_header=scope)
@@ -4475,6 +4476,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as missing:
                 manager.run(turn, session_header=scope, permission_mode='native')
             self.assertEqual(missing.exception.status, 409)
+            self.assertEqual(missing.exception.route_reason, 'permission_mode_missing')
             probe = {'model':turn['model'], 'max_tokens':1, 'messages':[{'role':'user','content':'.'}]}
             for mode in ('native','plan'):
                 self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')

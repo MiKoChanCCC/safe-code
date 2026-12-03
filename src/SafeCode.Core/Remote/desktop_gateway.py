@@ -726,7 +726,8 @@ def desktop_permission_mode(data, selected=None):
             if wire is not None and wire not in DESKTOP_PERMISSION_MODES:
                 raise CloudCliError('当前网关不支持所选权限模式，请在会话中切换模式。', 400)
             if selected is not None and wire is not None and selected != wire:
-                raise CloudCliError('本次请求与桌面会话的权限模式不一致，请确认当前模式后重试。', 409)
+                raise CloudCliError('本次请求与桌面会话的权限模式不一致，请确认当前模式后重试。', 409,
+                                    route_reason='permission_mode_mismatch')
             return selected or wire
     return selected
 
@@ -5086,7 +5087,8 @@ class CloudCliBackend:
             return None
         mode = desktop_permission_mode(data, permission_mode)
         if mode is not None and mode != turn.progress.permission_mode:
-            raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409)
+            raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409,
+                                route_reason='permission_mode_in_flight')
         if authorize is not None:
             authorize(turn.progress.model)
         diagnostic(stage='session_route')
@@ -5175,7 +5177,8 @@ class CloudCliBackend:
                     return None
                 mode = desktop_permission_mode(data, permission_mode)
                 if (mode is None and permission_mode == 'native') or (mode is not None and mode != progress.permission_mode):
-                    raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409)
+                    raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409,
+                                        route_reason='permission_mode_in_flight')
                 if authorize is not None:
                     authorize(progress.model)
                 _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False, False)
@@ -5398,7 +5401,8 @@ class CloudCliBackend:
                     excerpt = portable_history(transcript, 24000).replace('<',r'\u003c')
                     return self.local_reply(data['model'], '<summary>'+excerpt+'</summary>')
         if permission_mode == 'native' and desktop_mode is None:
-            raise CloudCliError('暂时无法确认这条桌面会话当前的权限模式，请重新选择模式后再发送。', 409)
+            raise CloudCliError('暂时无法确认这条桌面会话当前的权限模式，请重新选择模式后再发送。', 409,
+                                route_reason='permission_mode_missing')
         if chat_mode and not web_account:
             raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
         forwarded_task = (manager.review_prompt(dispatch_task)

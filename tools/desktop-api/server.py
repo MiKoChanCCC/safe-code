@@ -41,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 83
+GATEWAY_REVISION = 84
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -401,16 +401,28 @@ class PublicHandler(Handler):
 
     def diagnostic_result(self, status, error_type):
         report = super().diagnostic_result(status, error_type)
-        if report and (status == 503 or (status == 409 and report['stage'] == 'session_route')) and self.digest:
-            endpoint = 'count_tokens' if self.path.partition('?')[0] == COUNT_TOKENS_PATH else 'messages'
+        if not report or not self.digest:
+            return report
+        stage = report['stage']
+        if status == 503:
             reason = self.device_failure or report['errorType']
-            if status == 409:
+        elif status == 409 and stage == 'session_route':
+            reasons = ('question_closing', 'session_unmatched', 'previous_unconfirmed')
+            reason = self.route_conflict if self.route_conflict in reasons else 'session_conflict'
+        elif status == 409 and stage in ('gateway_validation', 'gateway_queue'):
+            reasons = ('permission_mode_missing', 'permission_mode_in_flight', 'permission_mode_mismatch')
+            if self.route_conflict in reasons:
                 reason = self.route_conflict
-                if reason not in ('question_closing', 'session_unmatched', 'previous_unconfirmed'):
-                    reason = 'session_conflict'
-            logging.getLogger(__name__).warning(
-                'SafeCode Desktop %d request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
-                status, report['id'], endpoint, report['stage'], reason, report['gatewayMs'])
+            elif stage == 'gateway_validation':
+                reason = 'validation_conflict'
+            else:
+                return report
+        else:
+            return report
+        endpoint = 'count_tokens' if self.path.partition('?')[0] == COUNT_TOKENS_PATH else 'messages'
+        logging.getLogger(__name__).warning(
+            'SafeCode Desktop %d request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
+            status, report['id'], endpoint, stage, reason, report['gatewayMs'])
         return report
 
     def do_POST(self):
