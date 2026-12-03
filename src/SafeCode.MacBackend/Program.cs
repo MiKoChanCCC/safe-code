@@ -70,7 +70,7 @@ internal sealed class MacBackend : IDisposable
             if(trace!=null)traces[trace.Operation]=trace;
             object? result=await HandleAsync(operation,args,error=>failure=error);await EmitAsync(new{id,result,error=(string?)null});
         }
-        catch(Exception error){failure=error;string? issue=trace==null?null:services.RecordFailure(trace,error);await EmitAsync(new{id,result=(object?)null,error=ConnectionErrors.DescribeOperation(error)+(issue==null?"":"\n问题编号："+issue)});}
+        catch(Exception error){KeyEnableDiagnosis.MarkRpcFailure(operation,error);failure=error;string? issue=trace==null?null:services.RecordFailure(trace,error);await EmitAsync(new{id,result=(object?)null,error=ConnectionErrors.DescribeOperation(error)+(issue==null?"":"\n问题编号："+issue)});}
         finally
         {
             if(gate){step="";Interlocked.Decrement(ref activeMutations);mutation.Release();}
@@ -107,9 +107,17 @@ internal sealed class MacBackend : IDisposable
         var setup=pendingKeyDevice??throw new InvalidOperationException("请重新验证接入 Key。");
         if(setup.Switching)
         {
-            try{await KeyAccess().DisableAsync(ct);}
-            finally{await StopKeyDeviceAsync();}
-            if(KeyAccess().Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+            try
+            {
+                try{await KeyAccess().DisableAsync(ct);}
+                finally{await StopKeyDeviceAsync();}
+                if(KeyAccess().Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+            }
+            catch(Exception error)
+            {
+                KeyEnableDiagnosis.Mark(error,KeyEnablePhase.PreviousBinding);
+                throw;
+            }
             setup=setup with {Switching=false};
             pendingKeyDevice=setup;
         }
@@ -156,15 +164,19 @@ internal sealed class MacBackend : IDisposable
         DesktopKeyAccess.DeviceBinding? device=setup.Existing;
         MacDeviceTunnel? tunnel=null;
         bool startedLocal=false;
+        var phase=KeyEnablePhase.DeviceRegistration;
         try
         {
             device??=await MacDeviceTunnel.PrepareAsync(setup.Remote,ct);
             // A rejected or expired binding must not reauthorize the local SSH key.
             await DesktopKeyAccess.DeviceControlAsync(setup.Remote,
                 new{action="renew",device.DeviceId,device.DeviceProof},ct);
+            phase=KeyEnablePhase.LocalSsh;
             var ssh=await control.EnableDeviceAsync(device.PublicKey,ct);
             startedLocal=true;
+            phase=KeyEnablePhase.Tunnel;
             tunnel=await MacDeviceTunnel.ConnectAsync(setup.Remote,device,ssh.Port,directory,ct);
+            phase=KeyEnablePhase.SshVerification;
             await tunnel.VerifyAsync(ssh,ct);
             var activeTunnel=tunnel;
             var path=new DesktopKeyAccess.DevicePath(()=>activeTunnel.ConnectionProblem(control.Enabled),
@@ -173,8 +185,9 @@ internal sealed class MacBackend : IDisposable
             keyDeviceTunnel=tunnel;tunnel=null;
             return result;
         }
-        catch
+        catch(Exception failure)
         {
+            KeyEnableDiagnosis.Mark(failure,phase);
             if(tunnel!=null)await tunnel.DisposeAsync();
             if(startedLocal)await control.DisableAsync(CancellationToken.None);
             if(setup.Existing==null&&device!=null)
@@ -195,14 +208,17 @@ internal sealed class MacBackend : IDisposable
         if(control.Enabled&&!control.IsEnabledFor(target))throw new InvalidOperationException("现有本机远程控制属于另一台 VPS。请先在本机远程控制中停用它。");
         step="host_enable";
         bool startedHere=false;
+        var phase=KeyEnablePhase.DeviceCapability;
         try
         {
             if(!await target.CanReuseHostControlForKeyAsync(setup.Remote,ct))throw new InvalidOperationException("该 Key 或网关的设备授权已变更，请重新验证接入 Key。");
+            phase=KeyEnablePhase.LocalSsh;
             if(!control.Enabled){await control.EnableAsync(target,control.DefaultAlias,ct);startedHere=true;}
             else if(target.HostControlStatus.State!="connected")await target.MaintainHostControlForChatAsync(ct);
             var leaseReady=target.CaptureVerifiedHostControl();
             bool HostReady()=>ReferenceEquals(session,target)&&control.IsEnabledFor(target)&&leaseReady();
             string hostname=Environment.MachineName.Length<=48?Environment.MachineName:Environment.MachineName[..48];
+            phase=KeyEnablePhase.DeviceRegistration;
             var binding=await target.BindPublicGatewayHostAsync(setup.Remote,hostname,ct);
             var device=new DesktopKeyAccess.DeviceBinding(binding.GetProperty("deviceId").GetString()!,
                 binding.GetProperty("deviceProof").GetString()!,binding.GetProperty("alias").GetString()!,0,"");
@@ -213,7 +229,12 @@ internal sealed class MacBackend : IDisposable
             pendingKeyDevice=null;
             return result;
         }
-        catch{if(startedHere)await control.DisableAsync(CancellationToken.None);throw;}
+        catch(Exception failure)
+        {
+            KeyEnableDiagnosis.Mark(failure,phase);
+            if(startedHere)await control.DisableAsync(CancellationToken.None);
+            throw;
+        }
         finally{step="";}
     }
 
@@ -300,8 +321,12 @@ internal sealed class MacBackend : IDisposable
                 return true;
             case "desktopKey.savedBalance": return await KeyAccess().SavedBalanceAsync(Read("id"),ct);
             case "desktopKey.enable":
-                _=LocalSecrets.RequireKey();
-                if(Read("savedId")==""&&keyDeviceTunnel!=null&&hostControl?.Enabled==true)throw new InvalidOperationException("请先停用当前 Key 接入，再更换 Key。");
+                try{_=LocalSecrets.RequireKey();}
+                catch(InvalidOperationException error)
+                {
+                    KeyEnableDiagnosis.Mark(error,KeyEnablePhase.LocalState);
+                    throw;
+                }
                 pendingKeyDevice=null;
                 var keyResult=await KeyAccess().EnableAsync(Read("key"),ct,replace:Flag("replace"),useSaved:Flag("useSaved"),
                     savedId:Read("savedId"),checkDevice:true,deviceSession:connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:null);
@@ -395,6 +420,7 @@ internal sealed class MacBackend : IDisposable
                 var nativeTrace=services.BeginDiagnostic(nativeOperation,false);
                 if(nativeTrace==null)return null;
                 Exception nativeFailure=Flag("cancelled")?new OperationCanceledException():nativeOperation=="desktop_launch"?new InvalidOperationException():new UnauthorizedAccessException();
+                if(nativeOperation=="desktop_key_enable")KeyEnableDiagnosis.Mark(nativeFailure,KeyEnablePhase.LocalState);
                 string? nativeIssue=services.RecordFailure(nativeTrace,nativeFailure);
                 _=services.SendDiagnosticAsync(nativeTrace,nativeFailure,ct);
                 return nativeIssue;

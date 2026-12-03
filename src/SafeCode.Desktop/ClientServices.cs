@@ -2,6 +2,7 @@ using System.IO;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -204,11 +205,17 @@ internal sealed class ClientServices : IDisposable
                 deadline.CancelAfter(TimeSpan.FromSeconds(12));
             }
             var body=new{schema=report.Gateway==null?2:3,eventId=trace.Id,version=Version,context,report};
+            var uri=new Uri(endpoint!,"v1/diagnostics");
             await diagnosticSlots.WaitAsync(deadline.Token);acquired=true;
             for(int attempt=0;attempt<2;attempt++)
             {
                 if(!DiagnosticsAllowed||trace.Generation!=diagnosticGeneration||deadline.IsCancellationRequested)return;
-                try{using var response=await http.PostAsJsonAsync(new Uri(endpoint!,"v1/diagnostics"),body,JsonDefaults.Options,deadline.Token);if(response.IsSuccessStatusCode||(int)response.StatusCode<500)return;}
+                try
+                {
+                    using var response=await PostWithKeyStageFallbackAsync(uri,body,report,deadline.Token,
+                        legacy=>body with{report=legacy});
+                    if(response.IsSuccessStatusCode||(int)response.StatusCode<500)return;
+                }
                 catch(HttpRequestException){}
                 if(attempt==0)await Task.Delay(1000,deadline.Token);
             }
@@ -240,8 +247,28 @@ internal sealed class ClientServices : IDisposable
         message=message.Trim();if(message.Length<5||message.Length>4000)throw new ArgumentException("反馈内容须为 5–4000 字。");
         FeedbackContext? context;
         lock(diagnosticGate)context=RecentFailure;
-        using var response=await http.PostAsJsonAsync(new Uri(endpoint,"v1/feedback"),new{schema=context?.Report.Gateway==null?2:3,eventId=Guid.NewGuid().ToString(),version=Version,message,context},JsonDefaults.Options,ct);
+        var body=new{schema=context?.Report.Gateway==null?2:3,eventId=Guid.NewGuid().ToString(),version=Version,message,context};
+        using var response=await PostWithKeyStageFallbackAsync(new Uri(endpoint,"v1/feedback"),body,context?.Report,ct,
+            legacy=>body with{context=context! with{Report=legacy}});
         if(!response.IsSuccessStatusCode)throw new IOException(response.StatusCode==HttpStatusCode.TooManyRequests?"提交较频繁，请稍后重试。":"反馈暂未送达，请稍后重试。");
+    }
+    private async Task<HttpResponseMessage> PostWithKeyStageFallbackAsync<T>(Uri uri,T body,DiagnosticReport? report,
+        CancellationToken ct,Func<DiagnosticReport,T> withoutKeyStage)
+    {
+        var response=await PostAsync(body);
+        if(response.StatusCode!=HttpStatusCode.BadRequest||report==null||!KeyEnableDiagnosis.IsKeyStage(report.Stage))
+            return response;
+        // Older feedback receivers reject unfamiliar stages. Reuse the event ID with the legacy stage.
+        response.Dispose();
+        return await PostAsync(withoutKeyStage(report with{Stage="started"}));
+
+        async Task<HttpResponseMessage> PostAsync(T payload)
+        {
+            // The receiver requires a Content-Length even when a reverse proxy is absent.
+            using var content=new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload,JsonDefaults.Options));
+            content.Headers.ContentType=new MediaTypeHeaderValue("application/json");
+            return await http.PostAsync(uri,content,ct);
+        }
     }
     public async Task<UpdateInfo> CheckUpdateAsync(bool force,CancellationToken ct)
     {

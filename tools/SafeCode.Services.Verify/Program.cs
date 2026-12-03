@@ -433,6 +433,22 @@ try{
   using var optedOut=JsonDocument.Parse(priorityHandler.Bodies[6]);Assert(optedOut.RootElement.GetProperty("context").ValueKind==JsonValueKind.Null,"optout feedback leaked correlation");
   using var cleared=JsonDocument.Parse(File.ReadAllText(Path.Combine(priorityDirectory,"usage-preferences.json")));Assert(cleared.RootElement.GetProperty("diagnosticInstallationId").GetString()=="","optout retained diagnostic identifier");
  }
+ var legacyKeyReceiver=new LegacyKeyStageHandler();
+ using(var keyDiagnostics=new ClientServices(Path.Combine(directory,"key-stages"),legacyKeyReceiver))
+ {
+  await keyDiagnostics.SetConsentAsync(false,true);
+  keyDiagnostics.SetDiagnosticConsent(true);
+  var failure=new IOException("fixture secret and gateway URL");
+  KeyEnableDiagnosis.Mark(failure,KeyEnablePhase.Tunnel);
+  var trace=keyDiagnostics.BeginDiagnostic("desktop_key_enable")!;
+  await keyDiagnostics.SendDiagnosticAsync(trace,failure,default);
+  await keyDiagnostics.SendFeedbackAsync("Device authorization failed",default);
+  Assert(legacyKeyReceiver.Attempts.SequenceEqual(new[]{"key_tunnel","started","key_tunnel","started"}),
+         "legacy receiver did not get a compatible retry for both paths");
+  Assert(legacyKeyReceiver.Ids[0]==legacyKeyReceiver.Ids[1]&&legacyKeyReceiver.Ids[2]==legacyKeyReceiver.Ids[3],
+         "fallback created a different feedback or diagnostic event");
+  Assert(!legacyKeyReceiver.ContainsPrivateError,"exception text escaped into the report");
+ }
  var migratedDirectory=Path.Combine(directory,"diagnostic-migration");Directory.CreateDirectory(migratedDirectory);
  File.WriteAllText(Path.Combine(migratedDirectory,"usage-preferences.json"),"{\"enabled\":true,\"diagnosticsEnabled\":true,\"confirmed\":true,\"diagnosticNoticeVersion\":2}");
  var legacyHandler=new FakeHandler();
@@ -561,4 +577,25 @@ sealed class SlowReadStream(TaskCompletionSource started):Stream
  public override int Read(byte[] buffer,int offset,int count)=>ReadAsync(buffer.AsMemory(offset,count),default).AsTask().GetAwaiter().GetResult();
  public override async ValueTask<int> ReadAsync(Memory<byte> buffer,CancellationToken ct){if(reads++==0){started.TrySetResult();buffer.Span[0]=0x4d;return 1;}await Task.Delay(Timeout.Infinite,ct);return 0;}
  public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();public override void SetLength(long value)=>throw new NotSupportedException();public override void Write(byte[] buffer,int offset,int count)=>throw new NotSupportedException();
+}
+
+
+sealed class LegacyKeyStageHandler : HttpMessageHandler
+{
+ public List<string> Attempts {get;}=[];
+ public List<string> Ids {get;}=[];
+ public bool ContainsPrivateError {get;private set;}
+
+ protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+ {
+  var body=await request.Content!.ReadAsStringAsync(ct);
+  ContainsPrivateError|=body.Contains("fixture secret");
+  using var doc=JsonDocument.Parse(body);
+  var root=doc.RootElement;
+  var report=root.TryGetProperty("report",out var diagnostic)?diagnostic:root.GetProperty("context").GetProperty("report");
+  string stage=report.GetProperty("stage").GetString()!;
+  Attempts.Add(stage);
+  Ids.Add(root.GetProperty("eventId").GetString()!);
+  return new HttpResponseMessage(stage=="started"?HttpStatusCode.OK:HttpStatusCode.BadRequest);
+ }
 }

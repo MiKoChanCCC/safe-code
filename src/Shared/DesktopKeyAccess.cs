@@ -1368,22 +1368,32 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         bool checkDevice=false,SshSession? deviceSession=null,string savedId="",DevicePath? devicePath=null)
     {
         await gate.WaitAsync(ct);
+        var phase=KeyEnablePhase.LocalState;
         try
         {
             var previous=Configured?Load():null;
             if(previous?.UnbindPending==true&&(savedId==""||FindEntry(ReadEntries(),savedId).Remote==previous.Remote))throw new InvalidOperationException(UnbindPendingMessage);
             if(useSaved&&previous==null)throw new InvalidOperationException("没有保存的接入 Key，请输入新的 Key。");
             if(previous!=null&&!replace&&!useSaved)throw new InvalidOperationException("请使用「更换 Key」切换已保存的接入。");
+            if(verified==null&&savedId.Length==0&&!useSaved)phase=KeyEnablePhase.Ticket;
             var t=verified?.Remote??(savedId.Length>0?FindEntry(ReadEntries(),savedId).Remote:useSaved?previous!.Remote:Ticket.Parse(code.Trim()));
             bool controlReady=verified?.HostSession==null?device!=null:device!=null&&hostReady?.Invoke()==true;
             if(verified!=null&&(!controlReady||replace!=verified.Replace||useSaved!=verified.UseSaved||
                useSaved&&t!=previous!.Remote))
                 throw new InvalidOperationException("接入配置已变更，请重新验证设备。");
+            phase=KeyEnablePhase.ModelCatalog;
             using var client=Remote(t);using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
             if(checkDevice)
             {
+                phase=KeyEnablePhase.DeviceCapability;
+                if(previous?.Remote==t&&previous.Device!=null&&relay is {} current)
+                {
+                    await current.Connection.CheckDeviceAsync(true,timeout.Token);
+                    current.MissingWebAccount=missingWebAccount;
+                    return Status();
+                }
                 var priorDevice=previous?.Remote==t?previous.Device:null;
                 if(priorDevice?.DeviceId.StartsWith("ssh-",StringComparison.Ordinal)==true)
                 {
@@ -1398,10 +1408,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 {
                     if(!available.TryGetProperty("httpsTunnel",out var tunnel)||tunnel.ValueKind!=JsonValueKind.True)
                         throw new InvalidOperationException("此网关尚未支持通过 HTTPS 建立本机远程控制。");
-                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:savedId.Length>0&&previous!=null&&previous.Remote!=t);
+                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:previous!=null&&previous.Remote!=t);
                 }
                 if(priorDevice!=null)throw new InvalidOperationException("该 Key 的设备授权已不可用，请联系网关管理员。");
+                if(previous?.Device!=null)
+                    throw new InvalidOperationException("新网关未提供设备授权。请核对新网关版本后再切换 Key。");
             }
+            phase=KeyEnablePhase.Profile;
             string lib=Library(previous),profileId=previous?.Profile??Guid.NewGuid().ToString();
             string metaPath=Path.Combine(lib,"_meta.json"),profilePath=Path.Combine(lib,profileId+".json");
             byte[]? originalMeta=ReadOptionalFile(metaPath),originalProfile=ReadOptionalFile(profilePath);
@@ -1481,7 +1494,23 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     dataDirectory,historyOrganization,protect,token,historySource));
             return Status();
         }
-        catch(Exception error)when(IsProfileAccessError(error)){throw ProfileError(error);}
+        catch(OperationCanceledException error) when(!ct.IsCancellationRequested)
+        {
+            var timeout=new TimeoutException("等待 Key 验证或设备检查超时，请重试。",error);
+            KeyEnableDiagnosis.Mark(timeout,phase);
+            throw timeout;
+        }
+        catch(Exception error)when(IsProfileAccessError(error))
+        {
+            var failure=ProfileError(error);
+            KeyEnableDiagnosis.Mark(failure,phase);
+            throw failure;
+        }
+        catch(Exception error)
+        {
+            KeyEnableDiagnosis.Mark(error,phase);
+            throw;
+        }
         finally{gate.Release();}
     }
 

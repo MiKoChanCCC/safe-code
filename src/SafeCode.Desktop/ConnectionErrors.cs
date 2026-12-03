@@ -14,7 +14,8 @@ internal static class ConnectionErrors
             error is (SocketException or SshConnectionException or SshOperationTimeoutException or TimeoutException or OperationCanceledException or ProxyException)
             && !HostKeyRejected(error);
 
-    public static string DescribeOperation(Exception error)=>HostKeyRejected(error)?"服务器主机密钥校验失败。请返回登录并重新连接；若提示指纹变化，请先在 VPS 控制台核对，确认后再继续。":error.Message;
+    public static string DescribeOperation(Exception error)=>KeyEnableDiagnosis.Describe(error,
+        HostKeyRejected(error)?"服务器主机密钥校验失败。请返回登录并重新连接；若提示指纹变化，请先在 VPS 控制台核对，确认后再继续。":error.Message);
     public static string Describe(Exception error)
     {
         if(HostKeyRejected(error))return DescribeOperation(error);

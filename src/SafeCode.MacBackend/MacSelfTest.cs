@@ -772,11 +772,15 @@ internal static class MacSelfTest
             return mode=="dontAsk" ? Results.NotFound(new {error=new {message="Unknown endpoint"}}) : Results.Ok();
         });
         bool confirmRevoke=false;
+        int? deviceCapabilityError=null;
         int revokeAttempts=0;
         gateway.MapPost("/v1/device-control",async (HttpRequest request) =>
         {
             using var body=await JsonDocument.ParseAsync(request.Body);
-            if (body.RootElement.GetProperty("action").GetString()!="revoke") return Results.NotFound();
+            var action=body.RootElement.GetProperty("action").GetString();
+            if (action=="capability")
+                return deviceCapabilityError is int status ? Results.StatusCode(status) : Results.Json(new {httpsTunnel=true});
+            if (action!="revoke") return Results.NotFound();
             if (body.RootElement.GetProperty("deviceProof").GetString()!="fixture-binding-proof") return Results.Forbid();
             revokeAttempts++;
             return Results.Json(new {revoked=confirmRevoke});
@@ -837,6 +841,71 @@ internal static class MacSelfTest
                 return (string)profile["deploymentOrganizationUuid"]!;
             }
             await access.EnableAsync("",deadline.Token,useSaved:true);
+            string activeBinding=Path.Combine(directory,"desktop-key.state");
+            var originalBinding=File.ReadAllBytes(activeBinding);
+            var replacement=await access.EnableAsync(Encode(second),deadline.Token,replace:true,checkDevice:true);
+            if (replacement is not DesktopKeyAccess.DeviceSetup {Switching:true} setup || setup.Remote!=second)
+                throw new Exception("手动更换 Key 没有进入按原绑定解绑的切换流程。");
+            if (!access.Running || revokeAttempts!=0 || !File.ReadAllBytes(activeBinding).SequenceEqual(originalBinding))
+                throw new Exception("候选 Key 验证期间改变了当前接入。");
+            Console.WriteLine("DESKTOP_MANUAL_KEY_REPLACEMENT_VALIDATES_BEFORE_SWITCH_OK");
+            if (DiagnosticTrace.OperationFor("desktopKey.authorizeDevice",default)!="desktop_key_enable")
+                throw new Exception("手动设备授权未接入 Key 启用诊断。");
+            async Task CheckEnableFailure(string code,string phase,string errorKind)
+            {
+                try
+                {
+                    await access.EnableAsync(code,deadline.Token,replace:true,checkDevice:true);
+                }
+                catch (Exception error) when (DiagnosticTrace.ErrorKind(error)==errorKind)
+                {
+                    var report=new DiagnosticTrace("desktop_key_enable",0).Finish(error);
+                    if(report.Stage!=phase || report.ErrorKind!=errorKind ||
+                       !access.Running || revokeAttempts!=0 || !File.ReadAllBytes(activeBinding).SequenceEqual(originalBinding))
+                        throw new Exception("诊断标错阶段或失败时改变了当前接入。");
+                    if(ConnectionErrors.DescribeOperation(error)==error.Message)
+                        throw new Exception("原生错误提示没有显示失败步骤。");
+                    return;
+                }
+                throw new Exception("启用步骤没有产生预期失败。");
+            }
+            await CheckEnableFailure(Encode(second with {Pin=new string('0',64)}),"key_model_catalog","crypto_error");
+            deviceCapabilityError=403;
+            await CheckEnableFailure(Encode(second),"key_device_capability","operation_failed");
+            var unboundState=originalBinding;
+            var boundState=JsonNode.Parse(LocalSecrets.Unprotect(unboundState))!.AsObject();
+            boundState["device"]=JsonSerializer.SerializeToNode(new DesktopKeyAccess.DeviceBinding(
+                "0123456789abcdef0123","fixture-device-proof","mac-0123456789abcdef0123",19000,"fixture-public-key"),json);
+            originalBinding=LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(boundState,json));
+            File.WriteAllBytes(activeBinding,originalBinding);
+            try
+            {
+                deviceCapabilityError=404;
+                await CheckEnableFailure(Encode(second),"key_device_capability","operation_failed");
+            }
+            finally
+            {
+                deviceCapabilityError=null;
+                originalBinding=unboundState;
+                File.WriteAllBytes(activeBinding,unboundState);
+            }
+            Console.WriteLine("DESKTOP_KEY_SWITCH_PRESERVES_DEVICE_WHEN_NEW_GATEWAY_HAS_NO_PAIRING_OK");
+            var corruptState=originalBinding.ToArray();
+            corruptState[^1]^=1;
+            File.WriteAllBytes(activeBinding,corruptState);
+            try
+            {
+                await access.EnableAsync(Encode(second),deadline.Token,replace:true,checkDevice:true);
+                throw new Exception("接入设置不完整时仍尝试启用。");
+            }
+            catch(CryptographicException error)
+            {
+                var report=new DiagnosticTrace("desktop_key_enable",0).Finish(error);
+                if(report.Stage!="key_local_state" || report.ErrorKind!="crypto_error" || !access.Running)
+                    throw new Exception("本机解密失败与 TLS 阶段未区分。");
+            }
+            finally { File.WriteAllBytes(activeBinding,originalBinding); }
+            Console.WriteLine("DESKTOP_KEY_ENABLE_CLASSIFIES_LOCAL_TLS_AND_DEVICE_FAILURES_OK");
             async Task WaitForConnectivity(bool expected)
             {
                 using var wait = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
