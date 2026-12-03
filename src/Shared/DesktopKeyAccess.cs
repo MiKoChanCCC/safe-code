@@ -118,15 +118,15 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         {
             if(device!=null)await device.Check(force,ct);
             if(DeviceProblem is {} reason)throw new InvalidOperationException(reason);
+            if(force)Interlocked.Exchange(ref lastForcedMessageCheck,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
         internal bool CanRenewDevice => device != null;
         internal volatile bool GatewayConnected;
-        private long lastMessageCheck;
-        internal async Task CheckMessageAsync(CancellationToken ct)
+        private long lastForcedMessageCheck;
+        internal Task CheckMessageAsync(CancellationToken ct)
         {
-            long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),age=now-Interlocked.Read(ref lastMessageCheck);
-            await CheckDeviceAsync(age<0 || age>=45000,ct);
-            Interlocked.Exchange(ref lastMessageCheck,now);
+            long age=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-Interlocked.Read(ref lastForcedMessageCheck);
+            return CheckDeviceAsync(age<0 || age>=45000,ct);
         }
     }
     internal sealed record ConnectionState(long? StartedAt,bool GatewayConnected,bool MissingWebAccount);

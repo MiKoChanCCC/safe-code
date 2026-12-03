@@ -304,6 +304,7 @@ internal static class MacSelfTest
         await CheckSelectedLegacyHistory();
         CheckColdLaunchRecoveredTurn();
         await CheckDeviceRecoveryAsync();
+        await CheckDeviceReturnPathAsync();
         await CheckHistoryPrefetchAsync();
         await CheckPartialHistoryAsync();
         await CheckKeyHistoryAsync();
@@ -516,6 +517,53 @@ internal static class MacSelfTest
                 throw new Exception("设备回连后错误地重发了请求或丢失了网关结果。");
         }
         Console.WriteLine("DEVICE_OFFLINE_EXACT_RETRY_OK");
+    }
+
+    private static async Task CheckDeviceReturnPathAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var lease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var verification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int connected = 0, checks = 0;
+        var returnPath = new DeviceReturnPath(_ =>
+        {
+            lease.TrySetResult();
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ready = true }));
+        }, async token =>
+        {
+            if(Volatile.Read(ref connected)==0)throw new Exception("续租前就开始验证 SSH。");
+            Interlocked.Increment(ref checks);
+            verification.TrySetResult();
+            await finish.Task.WaitAsync(token);
+            return "verified";
+        }, () => Volatile.Read(ref connected)==1, () => false, deadline.Token);
+
+        var first = returnPath.EnsureAsync(true,deadline.Token);
+        await lease.Task.WaitAsync(deadline.Token);
+        await Task.Delay(300,deadline.Token);
+        returnPath.Invalidate();
+        Volatile.Write(ref connected,1);
+        await verification.Task.WaitAsync(deadline.Token);
+        var next = returnPath.EnsureAsync(true,deadline.Token);
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var waiting = returnPath.EnsureAsync(true,canceled.Token);
+        int generation = returnPath.Generation;
+        canceled.Cancel();
+        try
+        {
+            await waiting;
+            throw new Exception("取消的验证等待仍然成功。");
+        }
+        catch(OperationCanceledException) when(canceled.IsCancellationRequested) { }
+
+        finish.SetResult();
+        await Task.WhenAll(first,next);
+        if(checks!=1 || generation!=returnPath.Generation || returnPath.Problem!=null)
+            throw new Exception("并发请求没有共用已恢复的 SSH 回连验证。");
+        await returnPath.EnsureAsync(true,deadline.Token);
+        if(checks!=2)throw new Exception("后续的强制验证没有重新检查 SSH。");
+        Console.WriteLine("DEVICE_RETURN_RENEWS_BEFORE_TRANSPORT_AND_SHARES_VERIFICATION_OK");
     }
 
     private sealed class HistoryRetryFixture : HttpMessageHandler
