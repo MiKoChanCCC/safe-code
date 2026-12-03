@@ -735,7 +735,7 @@ public sealed class MainWindow : Window
                 if(connectionPending||deploying||maintenanceOperations>0||session?.HasMounts==true||hostControl?.Enabled==true||claudeBridge?.Running==true)throw new InvalidOperationException("请先结束当前操作并卸载目录，再进入开发预览。");
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
-                connecting?.Cancel();pendingHostTrust=null;clients.Dispose();session?.Dispose();session=null;return true;
+                connecting?.Cancel();pendingHostTrust=null;clients.CloseServerClients();session?.Dispose();session=null;return true;
             case "window.resize":
                 ResizeForScreen(Read("layout"), args.GetProperty("wide").GetBoolean());
                 return true;
@@ -825,7 +825,7 @@ public sealed class MainWindow : Window
                     if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
                     if(hostControl?.Enabled==true)await hostControl.DisableAsync(lifetime.Token);
                     gatewayWindow?.Close();
-                    clients.Dispose();
+                    clients.CloseServerClients();
                     if(session is {} disconnected)await Task.Run(disconnected.Dispose);
                     session=null;pendingHostTrust=null;gatewayObservation=null;keyStartedHost=null;
                     return true;
@@ -843,7 +843,12 @@ public sealed class MainWindow : Window
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
                 connectionPending=true;try{connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                session?.Dispose(); session = new SshSession(dataDirectory);
+                if (session is not null)
+                {
+                    clients.CloseServerClients();
+                    session.Dispose();
+                }
+                session = new SshSession(dataDirectory);
                 session.Log += text => {if(IsAcceptance)File.AppendAllText(arguments[2]+".stage.log","SSH "+text+"\n");QueueLog(activeStep,text);};
                 session.DirectoryLog+=text=>QueueLog("folder",text);
                     var loginHost = Read("host");

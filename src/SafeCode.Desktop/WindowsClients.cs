@@ -10,15 +10,18 @@ public sealed class WindowsClients : IDisposable
     private readonly List<RdpDesktop> desktops=[];
     // Accessed on the UI thread. Share the pending open as well as the live window.
     private readonly Dictionary<SshSession, Task<RdpDesktop>> desktopOpens = [];
+    private CancellationTokenSource serverLifetime = new();
     private bool disposed;
     internal RdpResizePreferences? ResizePreferences { get; set; }
     internal Action<Exception?>? DisplayOperationCompleted { get; set; }
     public async Task OpenDesktopAsync(SshSession session, CancellationToken ct, DesktopResolution? resolution = null)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        using var operation = BeginServerOperation(ct);
+        ct = operation.Token;
         while (desktopOpens.TryGetValue(session, out var pending))
         {
             var existing = await pending.WaitAsync(ct);
+            ct.ThrowIfCancellationRequested();
             if (existing.CanActivateDesktop)
             {
                 if (existing.WindowState == System.Windows.Forms.FormWindowState.Minimized)
@@ -32,7 +35,6 @@ public sealed class WindowsClients : IDisposable
         }
 
         ct.ThrowIfCancellationRequested();
-        ObjectDisposedException.ThrowIf(disposed, this);
         var opening = LaunchDesktopAsync(session, ct, resolution);
         desktopOpens[session] = opening;
         try
@@ -54,10 +56,12 @@ public sealed class WindowsClients : IDisposable
     }
     private async Task<RdpDesktop> LaunchDesktopAsync(SshSession session,CancellationToken ct,DesktopResolution? resolution=null)
     {
+        ct.ThrowIfCancellationRequested();
         if(session.Server?.DesktopReady!=true)throw new DesktopNotReadyException();
         var account=await session.RequestAsync<AccountInfo>("desktop_account",null,ct);
+        ct.ThrowIfCancellationRequested();
         var connection=await session.PrepareRemoteDesktopAsync(account.Username,false,ct);
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ct.ThrowIfCancellationRequested();
         var window=new RdpDesktop(resolution,ResizePreferences,DisplayOperationCompleted,session.BindDesktopImagePaste(account.Username,connection.Port));desktops.Add(window);
         window.FormClosed+=(_,_)=>desktops.Remove(window);
         try{window.Show();window.Connect("127.0.0.1",connection.Port,account.Username,account.Password,resolution);return window;}catch{window.Close();window.Dispose();throw;}
@@ -69,11 +73,13 @@ public sealed class WindowsClients : IDisposable
     }
     public async Task<bool> VerifyDesktopLoginAsync(SshSession session,CancellationToken ct)
     {
+        using var operation = BeginServerOperation(ct);
+        ct = operation.Token;
         var before=await session.RequestAsync<System.Text.Json.JsonElement>("desktop_login_probe",null,ct);
         long offset=before.GetProperty("offset").GetInt64();
         using var desktop=await LaunchDesktopAsync(session,ct);
         try{for(int i=0;i<30;i++){await Task.Delay(1000,ct);var state=await session.RequestAsync<System.Text.Json.JsonElement>("desktop_login_probe",new{offset},ct);if(state.GetProperty("loggedIn").GetBoolean())return true;}throw new IOException("远程桌面未在 30 秒内完成自动登录。");}
-        finally{desktop.Close();}
+        finally{if(!desktop.IsDisposed)desktop.Close();}
     }
     private static string NativeSshPath()
     {
@@ -88,7 +94,11 @@ public sealed class WindowsClients : IDisposable
     }
     public async Task<bool> VerifyNativeSshAsync(SshSession session,CancellationToken ct)
     {
-        var account=await session.RequestAsync<AccountInfo>("account_info",null,ct);session.CreateWorkspaceKey();
+        using var operation = BeginServerOperation(ct);
+        ct = operation.Token;
+        var account=await session.RequestAsync<AccountInfo>("account_info",null,ct);
+        ct.ThrowIfCancellationRequested();
+        session.CreateWorkspaceKey();
         var start=new ProcessStartInfo(NativeSshPath()){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
         foreach(string arg in SshOptions(session,account.Username,false))start.ArgumentList.Add(arg);
         start.ArgumentList.Add("test -x .local/bin/safe-code-terminal && printf SAFE_CODE_NATIVE_SSH_OK");
@@ -101,9 +111,12 @@ public sealed class WindowsClients : IDisposable
     }
     public async Task OpenTerminalAsync(SshSession session, CancellationToken ct)
     {
+        using var operation = BeginServerOperation(ct);
+        ct = operation.Token;
         if (session.Server?.Statuses.GetValueOrDefault("account") != true) throw new InvalidOperationException("请先部署工作用户。");
         await session.DeployAsync("ssh", null, ct: ct); await session.VerifyWorkspaceKeyAsync(ct);
         var account = await session.RequestAsync<AccountInfo>("account_info", null, ct);
+        ct.ThrowIfCancellationRequested();
         string ssh=NativeSshPath();
         string[] args=[..SshOptions(session,account.Username,true),".local/bin/safe-code-terminal"];
         var start=new ProcessStartInfo(ssh){UseShellExecute=true};
@@ -138,11 +151,35 @@ public sealed class WindowsClients : IDisposable
             throw new InvalidOperationException("拒绝打开不受支持的地址。");
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
     }
-    public void Dispose()
+    private CancellationTokenSource BeginServerOperation(CancellationToken ct)
     {
-        disposed = true;
+        ObjectDisposedException.ThrowIf(disposed, this);
+        return CancellationTokenSource.CreateLinkedTokenSource(ct, serverLifetime.Token);
+    }
+
+    internal void CloseServerClients()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var previous = serverLifetime;
+        serverLifetime = new();
+        CloseClients(previous);
+    }
+
+    private void CloseClients(CancellationTokenSource closing)
+    {
+        closing.Cancel();
+        closing.Dispose();
         desktopOpens.Clear();
         foreach(var desktop in desktops.ToArray()){try{desktop.Close();desktop.Dispose();}catch{}}
         foreach(var terminal in terminals){try{if(!terminal.HasExited)terminal.Kill();terminal.Dispose();}catch{}}
+        desktops.Clear();
+        terminals.Clear();
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        CloseClients(serverLifetime);
     }
 }
