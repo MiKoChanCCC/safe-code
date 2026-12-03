@@ -3858,20 +3858,29 @@ class CloudCliBackend:
         except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
             return None
 
-    def resolve_turn_anchor(self, session, fingerprint, dispatched, ended, *, timeout=12, require_tip=True):
-        try:
-            users = self.history_users(session, since=dispatched, timeout=timeout)
-        except CloudCliError:
-            return None
-        matching = {row['transcriptAnchorId'] for row in users
-                    if isinstance(row.get('content'),str)
-                    and hashlib.sha256(row['content'].encode()).hexdigest() == fingerprint
-                    and isinstance(row.get('transcriptAnchorId'),str)
-                    and CLOUDCLI_SESSION_ID.fullmatch(row['transcriptAnchorId'])
-                    and (seen := self.history_timestamp(row)) is not None and dispatched <= seen <= ended}
-        if len(matching) != 1 or (require_tip and users[-1].get('transcriptAnchorId') not in matching):
-            return None
-        return next(iter(matching))
+    def resolve_turn_anchor(self, session, fingerprint, dispatched, ended, *, timeout=12, require_tip=True,
+                            wait_for_index=False):
+        deadline = time.monotonic()+timeout
+        while (remaining := deadline-time.monotonic()) > 0:
+            try:
+                users = self.history_users(session, since=dispatched, timeout=remaining)
+            except CloudCliError:
+                return None
+            matching = {row['transcriptAnchorId'] for row in users
+                        if isinstance(row.get('content'),str)
+                        and hashlib.sha256(row['content'].encode()).hexdigest() == fingerprint
+                        and isinstance(row.get('transcriptAnchorId'),str)
+                        and CLOUDCLI_SESSION_ID.fullmatch(row['transcriptAnchorId'])
+                        and (seen := self.history_timestamp(row)) is not None and dispatched <= seen <= ended}
+            if matching:
+                if len(matching) != 1 or (require_tip and users[-1].get('transcriptAnchorId') not in matching):
+                    return None
+                return next(iter(matching))
+            if not wait_for_index:
+                return None
+            # A completed reply can be visible before the user row is indexed.
+            time.sleep(min(.2,max(0,deadline-time.monotonic())))
+        return None
 
     def turn_anchor(self, progress, session):
         if not self.config.get('desktopQuestions') or not progress.forwarded_text or progress.dispatch_ms is None:
@@ -4680,7 +4689,8 @@ class CloudCliBackend:
                                              'WHERE scope=? AND session=? AND prefix=? AND position=?',
                                              (namespace,binding[0],prefix,position)).fetchone()
                         if receipt:
-                            anchor = self.resolve_turn_anchor(binding[0], *receipt, timeout=5, require_tip=False)
+                            anchor = self.resolve_turn_anchor(binding[0], *receipt, timeout=5, require_tip=False,
+                                                              wait_for_index=True)
                     if anchor:
                         tip = binding[4] or self.recover_tip(db,namespace,binding[0])
                         if tip:

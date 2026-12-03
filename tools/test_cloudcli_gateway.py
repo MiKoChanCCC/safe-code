@@ -4289,7 +4289,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(self.request(changed)[0], 409)
             self.cloud.history.pop()
             self.assertFalse(actions)
-            status, edited = self.request(changed)
+            read_history = self.manager.cloudcli.history_users
+            opened = False
+
+            def index_first_message(session, **kwargs):
+                nonlocal opened
+                rows = read_history(session, **kwargs)
+                if not opened and kwargs.get('since') is not None:
+                    opened = True
+                    return [row for row in rows if row.get('transcriptAnchorId') != original['transcriptAnchorId']]
+                return rows
+
+            with patch.object(self.manager.cloudcli, 'history_users', side_effect=index_first_message):
+                status, edited = self.request(changed)
+            self.assertTrue(opened)
             self.assertEqual(status, 200, edited.get('error'))
             self.assertEqual(self.request(changed), (200, edited))
 
