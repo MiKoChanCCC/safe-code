@@ -4184,8 +4184,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         new_scope = backend.identity+':'+str(uuid.uuid4())
         prefix = 'verified-desktop-prefix'
 
+        source_reads = 0
+
         def pages(method, path, **kwargs):
-            return {'data': {'messages': history[path.split('/')[4]], 'hasMore': False}}
+            nonlocal source_reads
+            session = path.split('/')[4]
+            rows = history[session]
+            if session == CLOUD_SESSION:
+                source_reads += 1
+                if source_reads == 1:
+                    rows = rows[:-1]
+            return {'data': {'messages': rows, 'hasMore': False}}
 
         with closing(sqlite3.connect(backend.path)) as db, db:
             for i, session in enumerate((*fork_ids, CLOUD_SESSION)):
@@ -4196,6 +4205,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with patch.object(backend, 'web_request', side_effect=pages):
                 source = backend.desktop_branch_source(db, new_scope, prefix, ())
                 self.assertEqual((source[1], source[6]), (CLOUD_SESSION, old_prompt['transcriptAnchorId']))
+                self.assertEqual(source_reads, 2)
                 history[fork_ids[0]][1]['content'] = 'A different assistant reply.'
                 with self.assertRaisesRegex(gateway.CloudCliError, 'More than one CloudCLI conversation'):
                     backend.desktop_branch_source(db, new_scope, prefix, ())

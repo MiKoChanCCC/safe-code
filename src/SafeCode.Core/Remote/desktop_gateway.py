@@ -3831,24 +3831,29 @@ class CloudCliBackend:
                 return users
 
     def history_before_edit(self, session, anchor, timeout):
-        history = []
-        target = None
-        for rows, _ in self.history_pages(session, timeout):
-            if not all(isinstance(row, dict) and row.get('sessionId') == session for row in rows):
-                raise CloudCliError('CloudCLI did not return verified Desktop history', 409)
-            for index, row in enumerate(rows):
-                if row.get('transcriptAnchorId') == anchor:
-                    if target is not None or row.get('kind') != 'text' or row.get('role') != 'user':
-                        raise CloudCliError('CloudCLI did not return a unique Desktop edit anchor', 409)
-                    target = row
-                    rows = rows[:index]
+        deadline = time.monotonic() + timeout
+        while True:
+            history = []
+            target = None
+            for rows, _ in self.history_pages(session, deadline-time.monotonic()):
+                if not all(isinstance(row, dict) and row.get('sessionId') == session for row in rows):
+                    raise CloudCliError('CloudCLI did not return verified Desktop history', 409)
+                for index, row in enumerate(rows):
+                    if row.get('transcriptAnchorId') == anchor:
+                        if target is not None or row.get('kind') != 'text' or row.get('role') != 'user':
+                            raise CloudCliError('CloudCLI did not return a unique Desktop edit anchor', 409)
+                        target = row
+                        rows = rows[:index]
+                if target is not None:
+                    # Native forks assign new identifiers to copied transcript rows.
+                    history[:0] = [{k: v for k, v in row.items()
+                                    if k not in ('id', 'sessionId', 'transcriptAnchorId')} for row in rows]
             if target is not None:
-                # Native forks assign new identifiers to copied transcript rows.
-                history[:0] = [{k: v for k, v in row.items()
-                                if k not in ('id', 'sessionId', 'transcriptAnchorId')} for row in rows]
-        if target is None:
-            raise CloudCliError('CloudCLI did not return a verified Desktop edit anchor', 409)
-        return history, target.get('content')
+                return history, target.get('content')
+            if deadline-time.monotonic() <= .25:
+                raise CloudCliError('CloudCLI did not return a verified Desktop edit anchor', 409)
+            # A branch can read an earlier view of the transcript before the saved edit is visible.
+            time.sleep(.25)
 
     @staticmethod
     def history_timestamp(row):
