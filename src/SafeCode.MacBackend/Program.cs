@@ -240,7 +240,7 @@ internal sealed class MacBackend : IDisposable
         if(offline){
             if(op=="login.load")return null;
             if(op=="updates.check")return new UpdateInfo(ClientServices.Version,null,"隔离预览，不连接网络",null);
-            if(op is not ("app.state" or "app.shutdown" or "preview.begin" or "services.preferences" or "services.consent" or "services.confirm" or "diagnostics.consent" or "login.load" or "notice.state" or "notice.accept" or "mount.status" or "host.status" or "bridge.status" or "folder.cancel"))throw new InvalidOperationException("隔离预览不允许连接服务器或执行网络操作。");
+            if(op is not ("app.state" or "app.shutdown" or "preview.begin" or "services.preferences" or "services.consent" or "services.confirm" or "diagnostics.consent" or "login.load" or "notice.state" or "notice.accept" or "mount.status" or "host.status" or "bridge.status" or "folder.cancel" or "claudeDesktop.language"))throw new InvalidOperationException("隔离预览不允许连接服务器或执行网络操作。");
         }
         switch(op)
         {
@@ -266,6 +266,12 @@ internal sealed class MacBackend : IDisposable
             case "bridge.stop":return new{running=false,connected=false,cleanupPending=false,message="未启动"};
             case "secrets.initialize":
                 LocalSecrets.Initialize(Convert.FromBase64String(Read("key")));return true;
+            case "claudeDesktop.language":
+                var localeResources = Read("resources");
+                var localeProfile = offline ? Path.Combine(directory, "Claude-3p") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Library", "Application Support", "Claude-3p");
+                return new ClaudeDesktopLanguage(localeProfile, directory, localeResources.Length == 0 ? null : localeResources,
+                    allowLooseCatalog: false).Run(Read("action"), () => !offline && Flag("running"));
             case "desktopKey.invalidate":keyDeviceTunnel?.Invalidate();session?.InvalidateHostVerification();return true;
             case "desktopKey.connection":return keyAccess?.ConnectionStatus;
             case "desktopKey.prefetchHistory":keyAccess?.WakeHistory();return true;

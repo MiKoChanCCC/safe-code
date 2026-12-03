@@ -417,6 +417,7 @@ dialog :is(.config-footer,.mount-footer){align-items:center}
 
 /* API access is a main-window mode shared by both desktop shells. */
 .window.api-window{width:660px;height:495px}
+html.native-client .window.api-window{width:100%;height:100vh}
 .api-access{gap:18px;padding:26px 28px 19px;background:#fff}
 .api-heading,.api-usage-heading,.api-actions{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .api-heading h1:focus{outline:none}
@@ -448,8 +449,10 @@ dialog :is(.config-footer,.mount-footer){align-items:center}
 .api-usage-table thead th{font-weight:500;color:#737373;background:#f9f9f9}
 .api-usage-table tbody th{font-weight:550}
 #api-usage-message{margin:0;padding:14px;color:#737373;font-size:var(--type-small);border-top:1px solid #e8e8e8}
-.api-actions{flex-shrink:0;border-top:1px solid #e8e8e8;padding-top:13px}
+.api-actions{flex-shrink:0;flex-wrap:wrap;border-top:1px solid #e8e8e8;padding-top:13px}
 .api-actions>div{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.api-actions>div:last-child{margin-inline-start:auto}
+.api-actions .text-button{white-space:nowrap}
 .api-actions .primary{width:auto;margin:0;height:36px;padding:0 16px;font-size:var(--type-small);white-space:nowrap}
 @media(min-width:491px){
  .native-client:not(.macos-client) .api-access{padding-top:20px;gap:14px}

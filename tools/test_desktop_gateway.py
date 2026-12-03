@@ -46,6 +46,10 @@ class FakeChannel:
 class Tests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        # Native-channel fixtures must never discover the user's installed CloudCLI gateway.
+        home = patch.object(g.Path, 'home', return_value=Path(self.temp.name))
+        home.start()
+        self.addCleanup(home.stop)
         self.patch=patch.object(g,'Channel',FakeChannel);self.patch.start();self.addCleanup(self.patch.stop)
         FakeChannel.instances=[];self.manager=g.Manager(self.temp.name,{'token':'local','instance':'instance'})
         self.addCleanup(self.manager.close)

@@ -1441,6 +1441,43 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     $('#api-server-mode').onclick=closeApiAccess;
     $('#api-usage-refresh').onclick=refreshApiUsage;
     $('#api-open-claude').onclick=()=>openLocalClient($('#api-open-claude'),'claudeDesktop.open',renderApi);
+    const languageButton = $('#api-client-language');
+    languageButton.onclick = async () => {
+      if (languageButton.disabled) return;
+      languageButton.disabled = true;
+      const title = '客户端汉化';
+      try {
+        const state = await native('claudeDesktop.language', {action:'status'});
+        if (!state.managed && !state.menuAvailable && !state.catalogAvailable) {
+          await showAppMessage(state.unavailableReason || '当前 Claude Desktop 版本没有可用的简体中文资源。请确认已安装客户端，更新后再试。', {title});
+          return;
+        }
+        if (!state.managed && state.chineseMenus && !state.catalogAvailable) {
+          await showAppMessage('Claude Desktop 已在使用简体中文菜单。当前版本的 Code 页面使用独立的签名资源，部分内容仍会显示英文。', {title});
+          return;
+        }
+        const scope = state.catalogAvailable
+          ? '将使用 GitHub 项目 javaht/claude-desktop-zh-cn 1.4.28 的词库翻译可匹配的界面文字。'
+          : '这个版本支持内置简体中文菜单和原生提示。Code 页面使用独立的签名资源，部分内容仍会显示英文。';
+        const message = state.needsRecovery ? '上次汉化中断。请先恢复原语言，再重新安装。' : state.managed
+          ? '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。'
+          : scope;
+        const confirmed = await showAppMessage(message + '\n\n请先完全退出 Claude Desktop，下次打开时生效。', {
+          title, confirm:state.managed ? '恢复原语言' : state.catalogAvailable ? '安装简体中文' : '启用中文菜单', cancel:'取消'
+        });
+        if (!confirmed) return;
+        const updated = await native('claudeDesktop.language', {action:state.managed ? 'restore' : 'install'});
+        const result = state.managed ? '本次汉化已撤销。'
+          : updated.translated ? '已安装简体中文词库，匹配到 ' + updated.translated + ' 条界面文字。'
+          : '已启用 Claude Desktop 的简体中文菜单。';
+        await showAppMessage(result + ' 下次打开 Claude Desktop 时生效。', {title});
+      } catch (error) {
+        await showAppMessage(error.message, {title});
+      } finally {
+        languageButton.disabled = false;
+        if (!apiScreen.hidden) languageButton.focus();
+      }
+    };
     const keyListDialog=$('#key-list-dialog'), keyList=$('#key-list'), keyForm=$('#key-add-form');
     const keyMessage=$('#key-list-status');
     let libraryBusy=false, switchPending=false, listGeneration=0;

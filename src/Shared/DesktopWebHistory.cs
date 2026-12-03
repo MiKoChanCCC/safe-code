@@ -25,12 +25,8 @@ internal static class DesktopWebHistory
     internal static async Task SyncFollowupsAsync(HttpClient gateway, string userData, string? organization,
                                                   CancellationToken ct)
     {
-        var configPath = Path.Combine(userData,"config.json");
-        if (!File.Exists(configPath)) return;
-        using var config = JsonDocument.Parse(File.ReadAllBytes(configPath));
-        if (!Guid.TryParse(Text(config.RootElement,"lastKnownAccountUuid"),out var account)) return;
-        var accountRoot = Path.Combine(userData,"claude-code-sessions",account.ToString("D"));
-        if (!Directory.Exists(accountRoot)) return;
+        var accountRoot = AccountRoot(userData);
+        if (accountRoot == null || !Directory.Exists(accountRoot)) return;
         var roots = organization != null
             ? new[]{Path.Combine(accountRoot, Uuid(organization))}
             : Directory.EnumerateDirectories(accountRoot).Where(path => Guid.TryParse(Path.GetFileName(path),out _)).Take(2).ToArray();
@@ -372,7 +368,7 @@ internal static class DesktopWebHistory
                         if (!prior.Stamp.StartsWith(MirrorFormat,StringComparison.Ordinal))
                             MigrateMirror(metadata, staging, scope);
                         else
-                            SetMirrorAuto(metadata);
+                            SetMissingMirrorMode(metadata);
                         if (prior == entry || prior == new Entry(stamp[MirrorFormat.Length..],cwd))
                             continue;
                     }
@@ -453,14 +449,28 @@ internal static class DesktopWebHistory
             HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout ||
          error.StatusCode is null && error.HttpRequestError!=HttpRequestError.SecureConnectionError);
 
-    internal static string? SessionRoot(string userData,string organization)
+    // Windows packaged installations may read managed profiles from the package cache
+    // while the running Desktop keeps its signed-in account and sessions in LocalAppData.
+    private static string? AccountRoot(string userData) => FindAccountRoot(OperatingSystem.IsWindows()
+        ? [userData, DesktopKeyAccess.WindowsUserData(false), DesktopKeyAccess.WindowsUserData(true)]
+        : [userData]);
+
+    internal static string? FindAccountRoot(params string[] userDirectories)
     {
-        var path = Path.Combine(userData,"config.json");
-        if (!File.Exists(path)) return null;
-        using var config = JsonDocument.Parse(File.ReadAllBytes(path));
-        return Guid.TryParse(Text(config.RootElement,"lastKnownAccountUuid"),out var account)
-            ? Path.Combine(userData,"claude-code-sessions",account.ToString("D"),Uuid(organization)) : null;
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        foreach (var directory in userDirectories.Distinct(comparer))
+        {
+            var path = Path.Combine(directory,"config.json");
+            if (!File.Exists(path)) continue;
+            using var config = JsonDocument.Parse(File.ReadAllBytes(path));
+            if (Guid.TryParse(Text(config.RootElement,"lastKnownAccountUuid"),out var account) && account != Guid.Empty)
+                return Path.Combine(directory,"claude-code-sessions",account.ToString("D"));
+        }
+        return null;
     }
+
+    internal static string? SessionRoot(string userData,string organization) =>
+        AccountRoot(userData) is { } account ? Path.Combine(account,Uuid(organization)) : null;
 
     private static string ManifestPath(string root,string? source) => Path.Combine(root,
         source is null?"safecode-web-history.json":$"safecode-web-history-{Uuid(source)}.json");
@@ -502,12 +512,77 @@ internal static class DesktopWebHistory
         catch(Exception error) when(error is IOException or CryptographicException or JsonException) { return null; }
     }
 
-    private static void SetMirrorAuto(string metadataPath)
+    private static void SetMissingMirrorMode(string metadataPath)
     {
         var metadata = JsonNode.Parse(File.ReadAllBytes(metadataPath))!.AsObject();
-        if ((string?)metadata["permissionMode"] == "auto") return;
+        if (metadata["permissionMode"] is not null) return;
         metadata["permissionMode"] = "auto";
         DesktopKeyAccess.WriteProfileFile(metadataPath,JsonSerializer.SerializeToUtf8Bytes(metadata));
+    }
+
+    // Native Desktop sessions may have different UI and CLI UUIDs. Scope the lookup to
+    // the active account and organization, cache only paths, and reread the choice each turn.
+    internal sealed class SessionModes(string userData, string organization)
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,string> files = new();
+
+        internal string? Read(Guid session)
+        {
+            var root = SessionRoot(userData,organization);
+            if (root is null || !Directory.Exists(root)) return null;
+            var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
+            if (files.TryGetValue(session,out var known) && Path.GetDirectoryName(known) == root &&
+                TryRead(known,session,out var mode)) return mode;
+            if (TryRead(direct,session,out mode))
+            {
+                files[session]=direct;
+                return mode;
+            }
+            foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
+            {
+                if (file == direct) continue;
+                try
+                {
+                    if (!TryRead(file,session,out mode)) continue;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    // Desktop may be writing another session while this one sends.
+                    continue;
+                }
+                files[session]=file;
+                return mode;
+            }
+            return null;
+        }
+
+        internal string? PlanWorkspace(Guid session)
+        {
+            if (Read(session) != "plan" || !files.TryGetValue(session,out var path)) return null;
+            using var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            using var record = JsonDocument.Parse(stream);
+            var value = record.RootElement;
+            if (!Guid.TryParse(Text(value,"cliSessionId"),out var cli) || cli != session) return null;
+            return Text(value,"cwd");
+        }
+
+        private static bool TryRead(string file,Guid session,out string? mode)
+        {
+            mode=null;
+            if (!File.Exists(file)) return false;
+            try
+            {
+                using var stream = new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+                using var record = JsonDocument.Parse(stream);
+                var value=record.RootElement;
+                if (value.ValueKind != JsonValueKind.Object ||
+                    !Guid.TryParse(Text(value,"cliSessionId"),out var cli) || cli != session) return false;
+                mode=Text(value,"permissionMode");
+                if (mode == "manual") mode="default";
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+        }
     }
 
     // Full sync runs before Claude Desktop starts. Only migrate scopes owned by this mirror,
@@ -529,9 +604,9 @@ internal static class DesktopWebHistory
         }
         var lastAssistant = (string?)metadata["lastAssistantUuid"];
         var retained = RetainedParent(lastAssistant,removed);
-        if ((string?)metadata["permissionMode"] != "auto" || retained != lastAssistant)
+        if (metadata["permissionMode"] is null || retained != lastAssistant)
         {
-            metadata["permissionMode"] = "auto";
+            metadata["permissionMode"] ??= "auto";
             if (retained != lastAssistant)
             {
                 if (retained == null) metadata.Remove("lastAssistantUuid");
@@ -645,11 +720,18 @@ internal static class DesktopWebHistory
             parent = id;
         }
         DesktopKeyAccess.WriteProfileFile(transcript, output.ToArray());
-        DesktopKeyAccess.WriteProfileFile(Path.Combine(root, sessionId+".json"), JsonSerializer.SerializeToUtf8Bytes(new
+        var metadataPath = Path.Combine(root,sessionId+".json");
+        var mode = "auto";
+        if (File.Exists(metadataPath))
+        {
+            using var previous = JsonDocument.Parse(File.ReadAllBytes(metadataPath));
+            mode = Text(previous.RootElement,"permissionMode") ?? mode;
+        }
+        DesktopKeyAccess.WriteProfileFile(metadataPath, JsonSerializer.SerializeToUtf8Bytes(new
         {
             sessionId, cliSessionId=row.Scope, cwd=row.Entry.Cwd, originCwd=row.Entry.Cwd, title=row.Title,
             createdAt=created == 0 ? updated : created, lastActivityAt=updated, indexedAt=updated, titleSetAtMs=updated,
-            model, isArchived=false, permissionMode="auto", importedFrom="local-1p-code", stagedTranscriptPath=transcript
+            model, isArchived=false, permissionMode=mode, importedFrom="local-1p-code", stagedTranscriptPath=transcript
         }));
     }
 

@@ -13,7 +13,9 @@ internal static class WindowsClaudeDesktop
 
     // Enumerate current-user launch entries. A leftover package data directory is
     // not an installed app, and the installer file name doesn't identify its format.
-    internal static string? RegisteredAppId()
+    private sealed record Registration(string AppId, string? InstallPath);
+
+    private static Registration? RegisteredApp(bool includeInstallPath)
     {
         var shellType = Type.GetTypeFromProgID("Shell.Application", throwOnError: true)!;
         dynamic shell = Activator.CreateInstance(shellType)!;
@@ -23,7 +25,7 @@ internal static class WindowsClaudeDesktop
         {
             string? id = item.Path as string;
             if (id?.StartsWith(PackageFamily + "!", StringComparison.OrdinalIgnoreCase) == true)
-                return id;
+                return new Registration(id, includeInstallPath ? item.ExtendedProperty("System.AppUserModel.PackageInstallPath") as string : null);
         }
         return null;
     }
@@ -115,12 +117,42 @@ internal static class WindowsClaudeDesktop
         catch (Win32Exception error) when (error.NativeErrorCode is 5 or 299) { return false; }
     }
 
+    private static (string? Exe, Registration? Package) Locate(DesktopKeyAccess access, bool includeInstallPath = false)
+    {
+        var exe = ExecutableCandidates().FirstOrDefault(IsDesktopExecutable);
+        Registration? package;
+        try { package = RegisteredApp(includeInstallPath); }
+        catch (COMException) when (exe != null) { package = null; }
+        return package != null && (exe == null || (access.Configured && access.UsesPackagedProfile()))
+            ? (null, package) : (exe, null);
+    }
+
+    internal static async Task<ClaudeDesktopLanguage.Status> LanguageAsync(DesktopKeyAccess access,
+        string dataDirectory, string action, CancellationToken ct)
+    {
+        var (exe, package) = Locate(access, includeInstallPath:true);
+        var resources = package?.InstallPath is string root ? Path.Combine(root, "app", "resources")
+            : exe == null ? null : Path.Combine(Path.GetDirectoryName(exe)!, "resources");
+        var profile = DesktopKeyAccess.WindowsUserData(false);
+        var packageProfile = DesktopKeyAccess.WindowsUserData(true);
+        if (package != null && !File.Exists(Path.Combine(profile, "config.json")) && File.Exists(Path.Combine(packageProfile, "config.json")))
+            profile = packageProfile;
+        // Only a verified standalone installation can have a mutable, loose UI catalog.
+        if (exe != null && action != "status") await VerifyPublisherAsync(exe, ct);
+        bool Running()
+        {
+            using var self = Process.GetCurrentProcess();
+            var apps = Process.GetProcessesByName("Claude");
+            try { return apps.Any(p => IsDesktopProcess(p, self.SessionId)); }
+            finally { foreach (var app in apps) app.Dispose(); }
+        }
+        return new ClaudeDesktopLanguage(profile, dataDirectory, resources, allowLooseCatalog: exe != null, windowsMenus:true).Run(action, Running);
+    }
+
     internal static async Task<object> OpenAsync(DesktopKeyAccess access, bool reopen, CancellationToken ct)
     {
-        string? exe = ExecutableCandidates().FirstOrDefault(IsDesktopExecutable);
-        string? appId;
-        try { appId = RegisteredAppId(); }
-        catch (COMException) when (exe != null) { appId = null; }
+        var (exe, registration) = Locate(access);
+        string? appId = registration?.AppId;
         if (appId == null && exe == null)
         {
             try { using var browser = Process.Start(new ProcessStartInfo(DownloadPage) { UseShellExecute = true }); }
@@ -128,7 +160,7 @@ internal static class WindowsClaudeDesktop
             return new { installationRequired = true, message = "未找到 Claude Desktop，已打开官方下载页。安装后请回到 SafeCode 再次打开。" };
         }
 
-        bool packaged = appId != null && (exe == null || (access.Configured && access.UsesPackagedProfile()));
+        bool packaged = appId != null;
         using var executableLock = !packaged && exe != null ? File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
         if (executableLock != null) await VerifyPublisherAsync(exe!, ct);
         using var self = Process.GetCurrentProcess();

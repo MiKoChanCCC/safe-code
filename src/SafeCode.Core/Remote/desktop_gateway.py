@@ -707,20 +707,56 @@ def conversation_scope(data, header=None):
     return body_id or header_id or ''
 
 
-def desktop_permission_mode(data):
-    """Read the requested mode without forwarding the client's permission rules."""
+DESKTOP_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk')
+
+
+def desktop_permission_mode(data, selected=None):
+    """Use a session selection or a versioned native signal, never client tool rules."""
+    if selected == 'native':
+        selected = None  # Desktop has no saved selection yet. The native request may supply it.
     safeguards = data.get('safeguards')
-    if not isinstance(safeguards, list):
-        return None
     contexts = [item.get('classifier_context') for item in safeguards
-                if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use']
-    if len(contexts) != 1 or not isinstance(contexts[0], dict):
+                if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use'] if isinstance(safeguards, list) else []
+    if len(contexts) == 1 and isinstance(contexts[0], dict):
+        context = contexts[0]
+        if type(context.get('v')) is int and context['v'] == 1:
+            wire = context.get('permission_mode')
+            if wire == 'manual':
+                wire = 'default'
+            if wire is not None and wire not in DESKTOP_PERMISSION_MODES:
+                raise CloudCliError('当前网关不支持所选权限模式，请在会话中切换模式。', 400)
+            if selected is not None and wire is not None and selected != wire:
+                raise CloudCliError('本次请求与桌面会话的权限模式不一致，请确认当前模式后重试。', 409)
+            return selected or wire
+    return selected
+
+
+SIDE_QUESTION_PREFIX = '<system-reminder>This is a side question from the user.'
+
+
+def desktop_side_question(data):
+    # Desktop can merge the original prompt, the SDK's control marker and the new
+    # question into one user message, with a separate system message at the end.
+    messages = data.get('messages') if isinstance(data, dict) else None
+    if not isinstance(messages, list):
         return None
-    context = contexts[0]
-    version = context.get('v')
-    mode = context.get('permission_mode')
-    if type(version) is int and version == 1 and mode in ('auto', 'plan'):
-        return mode
+    last = next((m for m in reversed(messages) if isinstance(m, dict) and m.get('role') != 'system'), None)
+    if not last or last.get('role') != 'user' or not isinstance(last.get('content'), list):
+        return None
+    parts = last['content']
+    for index, part in enumerate(parts):
+        if not isinstance(part, dict) or part.get('type') != 'text':
+            continue
+        marker = part.get('text')
+        if not isinstance(marker, str) or not marker.startswith(SIDE_QUESTION_PREFIX):
+            continue
+        if (not marker.rstrip().endswith('</system-reminder>') or 'You have NO tools available' not in marker
+                or index + 2 != len(parts) or not isinstance(parts[-1], dict) or parts[-1].get('type') != 'text'):
+            raise CloudCliError('无法识别这次桌面侧问的格式，请在侧问窗口重新发送。', 400)
+        question = parts[-1].get('text')
+        if not isinstance(question, str) or not question.strip() or len(question) > 100000:
+            raise CloudCliError('侧问内容为空或超出长度限制。', 400)
+        return index, question.strip()
     return None
 
 
@@ -1350,6 +1386,106 @@ def cloudcli_failure(event, progress=None):
 
 
 @dataclass
+class CloudCliForm:
+    server: str
+    message: str
+    fields: dict
+    consent: str = '要将这些选项提交给此 MCP 服务吗？'
+
+    @staticmethod
+    def label(value):
+        # The native answer envelope uses quoted question and option labels.
+        return (isinstance(value, str) and 0 < len(value.strip()) <= 100 and value == value.strip()
+                and not any(not c.isprintable() or c in '"<>' for c in value))
+
+    @classmethod
+    def read(cls, original):
+        schema, server, message = (original.get(k) for k in ('requestedSchema','serverName','message'))
+        if (original.get('mode','form') != 'form' or not cls.label(server) or not isinstance(message,str)
+                or not message.strip() or len(message) > 3600 or not isinstance(schema, dict)
+                or schema.get('type') != 'object' or set(schema)-{'type','properties','required','additionalProperties',
+                                                                   'title','description','$schema'}
+                or schema.get('additionalProperties',False) is not False):
+            return None
+        props, required = schema.get('properties'), schema.get('required',[])
+        if (not isinstance(props,dict) or not 1 <= len(props) <= 3 or not isinstance(required,list)
+                or not all(isinstance(key,str) and key in props for key in required)):
+            return None
+        form = cls(server,message,{})
+        questions = []
+        for key, field in props.items():
+            if (not cls.label(key) or not isinstance(field,dict) or
+                    set(field)-{'type','enum','oneOf','enumNames','title','description','default'}):
+                return None
+            title = field.get('title',key)
+            if not cls.label(title):
+                return None
+            if field.get('type') == 'boolean' and not any(k in field for k in ('enum','oneOf','enumNames')):
+                choices = {'是':True, '否':False}
+            elif field.get('type') == 'string':
+                if 'oneOf' in field and 'enum' not in field and 'enumNames' not in field:
+                    rows = field['oneOf']
+                    if not isinstance(rows,list) or not all(isinstance(x,dict) and set(x)=={'title','const'} for x in rows):
+                        return None
+                    values, labels = [x['const'] for x in rows], [x['title'] for x in rows]
+                elif 'enum' in field and 'oneOf' not in field:
+                    values = field['enum']
+                    labels = field.get('enumNames',values)
+                else:
+                    return None
+                if (not isinstance(values,list) or not isinstance(labels,list) or not 1 <= len(values) <= 4
+                        or len(values) != len(labels) or not all(cls.label(x) for x in values+labels)
+                        or len(set(labels)) != len(labels) or len(set(values)) != len(values)):
+                    return None
+                choices = dict(zip(labels,values))
+            else:
+                return None
+            if key not in required:
+                if '不填写' in choices:
+                    return None
+                choices['不填写'] = None
+            if not 2 <= len(choices) <= 4:
+                return None
+            # Unique, stable even when two different fields have the same display title.
+            name = title if title == key else f'{title} ({key})'
+            if name in form.fields or name == form.consent:
+                return None
+            form.fields[name] = (key,choices)
+            description=field.get('description')
+            if description is not None and (not isinstance(description,str) or len(description)>400):
+                return None
+            questions.append({'question':name,'header':title[:12],'multiSelect':False,
+                              'options':[{'label':label,'description':description or label} for label in choices]})
+        questions.append({'question':form.consent,'header':'提交表单','multiSelect':False,'options':[
+            {'label':'提交','description':'将选中的字段交给发起此请求的服务'},
+            {'label':'拒绝','description':'结束这次请求，不提交字段'}]})
+        return form, questions
+
+    SKIPPED = '[User did not answer this question — they sent a message instead. Treat that message as their response; do not re-ask.]'
+    SKIP_REASON = 'The user skipped this MCP form without submitting any fields.'
+
+    def decision(self, answers, response):
+        if answers.get(self.consent) == self.SKIPPED:
+            return {**response, 'message': self.SKIP_REASON}
+        if answers.get(self.consent) == '拒绝':
+            return {**response,'message':'The user declined this MCP form.'}
+        if not self.fields:
+            if answers.get(self.consent) == '等待网页处理':
+                return None
+            raise CloudCliError('请在原网页处理这份表单，或明确选择拒绝。', 400)
+        if answers.get(self.consent) != '提交':
+            raise CloudCliError('请明确选择提交或拒绝此表单。',400)
+        values = {}
+        for question,(key,choices) in self.fields.items():
+            label = answers.get(question)
+            if label not in choices:
+                raise CloudCliError('所选值不在这份 MCP 表单的选项中。',400)
+            if choices[label] is not None:
+                values[key] = choices[label]
+        return {**response,'allow':True,'updatedInput':{'content':values}}
+
+
+@dataclass
 class CloudCliApproval:
     session: str
     request_id: str
@@ -1357,6 +1493,7 @@ class CloudCliApproval:
     block: dict
     plan: Optional[str] = None
     upstream_tool: Optional[str] = None
+    form: Optional[CloudCliForm] = None
 
     @property
     def tool_name(self):
@@ -1370,7 +1507,25 @@ class CloudCliApproval:
                 or not isinstance(request_id, str) or not CLOUDCLI_SESSION_ID.fullmatch(request_id)
                 or not isinstance(original, dict)):
             return None
-        if tool not in ('AskUserQuestion', 'ExitPlanMode', 'McpElicitation'):
+        if tool == 'McpElicitation':
+            if 'AskUserQuestion' not in native_tools:
+                return None
+            parsed = CloudCliForm.read(original)
+            if parsed is None:
+                # Preserve schemas and external authorization flows the picker cannot express.
+                # Desktop can decline or wait for the original web form without sending consent.
+                server = original.get('serverName')
+                form = CloudCliForm(server if CloudCliForm.label(server) else 'MCP',
+                                    '', {}, consent='这份表单需要在 CloudCLI 原会话中处理。')
+                questions = [{'question':form.consent,'header':'网页表单','multiSelect':False,'options':[
+                    {'label':'等待网页处理','description':'在 CloudCLI 填写，完成后此对话会继续'},
+                    {'label':'拒绝','description':'拒绝此次请求，不向服务提供数据'}]}]
+            else:
+                form, questions = parsed
+            card = {'type':'tool_use','id':'toolu_'+uuid.uuid4().hex,'name':'AskUserQuestion',
+                    'input':{'questions':questions}}
+            return cls(session,request_id,original,card,upstream_tool=tool,form=form)
+        if tool not in ('AskUserQuestion', 'ExitPlanMode'):
             if (not tool_approvals or 'AskUserQuestion' not in native_tools
                     or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', tool)
                     or len(json.dumps(original, ensure_ascii=False).encode()) > 24000):
@@ -1444,31 +1599,9 @@ class CloudCliApproval:
             if not found or local_plan.strip() != self.plan.strip():
                 raise CloudCliError('The plan approved in Desktop differs from the CloudCLI plan', 409)
             return {**decision, 'allow': True, 'updatedInput': self.original}
-        # Desktop can render a different answer envelope for free-text input.
-        prefix = 'Your questions have been answered: '
-        suffix = '. You can now continue with these answers in mind.'
-        if self.upstream_tool is None and content.startswith('The user answered: '):
-            prefix = 'The user answered: '
-            suffix = ('. Read the answers carefully — they may request clarification, '
-                      'changes, or that you not proceed — and follow what they actually say.')
-        end = content.rfind(suffix)
-        tail = content[end+len(suffix):]
-        if not content.startswith(prefix) or end < len(prefix) or not self.only_context(tail):
-            raise CloudCliError('Claude Desktop did not return a supported answer', 400)
-        body = content[len(prefix):end]
-        questions = [item['question'] for item in self.block['input']['questions']]
-        names = '|'.join(re.escape(question) for question in questions)
-        pattern = f'(?:^|", )"({names})"="'
-        matches = list(re.finditer(pattern, body))
-        if (not matches or matches[0].start() != 0 or not body.endswith('"')
-                or {match[1] for match in matches} != set(questions) or len(matches) != len(questions)):
-            raise CloudCliError('Claude Desktop answer does not match the original questions', 400)
-        answers = {match[1]: body[match.end():matches[index+1].start() if index+1 < len(matches) else -1]
-                   for index, match in enumerate(matches)}
-        if any(re.search(r'", "[^"\n]*"="', answer) for answer in answers.values()):
-            raise CloudCliError('Claude Desktop answer contains an unrecognized question', 400)
-        if any(not answer.strip() or len(answer) > 4096 for answer in answers.values()):
-            raise CloudCliError('Claude Desktop returned an empty or oversized answer', 400)
+        answers, questions = self.question_answers(self.block, content)
+        if self.form is not None:
+            return self.form.decision(answers, decision)
         if self.upstream_tool is not None:
             selected = answers[questions[0]]
             if selected == '允许一次':
@@ -1488,6 +1621,35 @@ class CloudCliApproval:
             notes = '\n\n'.join(filter(None, (previous.get('notes'), text)))
             updated['annotations'] = {**annotations, last: {**previous, 'notes': notes}}
         return {**decision, 'allow': True, 'updatedInput': updated}
+
+    @staticmethod
+    def question_answers(block, content):
+        # Desktop can render a different answer envelope for free-text input.
+        prefix = 'Your questions have been answered: '
+        suffix = '. You can now continue with these answers in mind.'
+        if content.startswith('The user answered: '):
+            prefix = 'The user answered: '
+            suffix = ('. Read the answers carefully — they may request clarification, '
+                      'changes, or that you not proceed — and follow what they actually say.')
+        end = content.rfind(suffix)
+        tail = content[end+len(suffix):]
+        if not content.startswith(prefix) or end < len(prefix) or not CloudCliApproval.only_context(tail):
+            raise CloudCliError('Claude Desktop did not return a supported answer', 400)
+        body = content[len(prefix):end]
+        questions = [item['question'] for item in block['input']['questions']]
+        names = '|'.join(re.escape(question) for question in questions)
+        pattern = f'(?:^|", )"({names})"="'
+        matches = list(re.finditer(pattern, body))
+        if (not matches or matches[0].start() != 0 or not body.endswith('"')
+                or {match[1] for match in matches} != set(questions) or len(matches) != len(questions)):
+            raise CloudCliError('Claude Desktop answer does not match the original questions', 400)
+        answers = {match[1]: body[match.end():matches[index+1].start() if index+1 < len(matches) else -1]
+                   for index, match in enumerate(matches)}
+        if any(re.search(r'", "[^"\n]*"="', answer) for answer in answers.values()):
+            raise CloudCliError('Claude Desktop answer contains an unrecognized question', 400)
+        if any(not answer.strip() or len(answer) > 4096 for answer in answers.values()):
+            raise CloudCliError('Claude Desktop returned an empty or oversized answer', 400)
+        return answers, questions
 
     @staticmethod
     def only_context(text):
@@ -1530,6 +1692,7 @@ class CloudCliProgress:
         self.web_origin = web_origin
         self.native_tools = native_tools
         self.tool_approvals = tool_approvals
+        self.permission_mode = None
         self.plan_candidate = None
         self.deferred_questions = []
         self.awaiting_decision = None
@@ -1559,6 +1722,10 @@ class CloudCliProgress:
         self.notice_chars = {False: 0, True: 0}
         self.thinking_chars = 0
         self.tools = {}
+        self.tool_parents = {}
+        self.agent_labels = {}
+        self.task_labels = {}
+        self.task_page_shown = False
         self.tool_failures = set()
         self.reported_results = set()
         self.activity_detail_bytes = 0
@@ -1717,6 +1884,10 @@ class CloudCliProgress:
             tool = self.tool_name(event.get('toolName'))
             self.permissions[request] = tool
             data = event.get('input')
+            if tool == 'McpElicitation':
+                source = self.fields(data, {'serverName':'MCP 服务', 'message':'请求'})
+                self.notice('这份 MCP 表单请在 CloudCLI 填写', source, action=self.open_session()+'处理此请求。')
+                return
             if tool == 'AskUserQuestion':
                 self.question(data, kind)
             detail = self.fields(data, {'description': '说明', 'command': '命令', 'plan': '计划',
@@ -1737,16 +1908,33 @@ class CloudCliProgress:
         event_type = event.get('event')
         if not status and (event_type == 'started' or event_type == 'progress' and previous is None):
             status = 'running'
-        if status == 'running' and event_type == 'progress' and previous in ('completed', 'failed', 'stopped'):
-            return
         labels = {'running': '运行中', 'completed': '已完成', 'failed': '失败', 'stopped': '已停止'}
-        if not isinstance(status, str) or status not in labels or status == previous:
+        if not isinstance(status, str) or status not in labels or previous in ('completed', 'failed', 'stopped') or status == previous:
             return
         self.tasks[task] = status
         self.activity()
-        if not event.get('parentToolUseId'):
-            detail = event.get('summary') or event.get('description')
-            self.activity_detail('后台任务' + labels[status], self.preview(detail, 800) if isinstance(detail, str) else None)
+        description = event.get('description')
+        if task not in self.task_labels:
+            self.task_labels[task] = self.preview(description.strip(), 160) if isinstance(description, str) and description.strip() else ''
+        # Keep the stable task identifier alongside the name when parallel tasks share a title.
+        rows = [self.task_labels[task], '任务 ID  '+self.preview(task, 100)]
+        parent = event.get('parentToolUseId')
+        if isinstance(parent, str) and parent in self.tools:
+            rows.append('所属工具  '+self.agent_labels.get(parent,self.tools[parent]))
+        summary = event.get('summary')
+        if isinstance(summary, str) and summary.strip():
+            rows.append(self.preview(summary, 900))
+        agents = event.get('agents')
+        if isinstance(agents, list):
+            for agent in agents[:6]:
+                if isinstance(agent, dict) and isinstance(agent.get('label'), str):
+                    state = agent.get('state')
+                    rows.append(self.preview(agent['label'], 100)+' · '+labels.get(state, '处理中')
+                                if isinstance(state, str) else self.preview(agent['label'], 100))
+        self.activity_detail('后台任务'+labels[status], '\n'.join(row for row in rows if row))
+        if status == 'running' and self.web_origin and self.session and not self.task_page_shown:
+            self.task_page_shown = True
+            self.notice('后台任务管理', action=self.open_session()+'查看任务或停止其中一项。')
 
     def activity(self):
         if not self.activity_reported:
@@ -1817,6 +2005,9 @@ class CloudCliProgress:
         identifier = event.get('toolId')
         if not isinstance(identifier, str):
             return
+        parent = event.get('parentToolUseId') or self.tool_parents.get(identifier)
+        if parent and (not isinstance(parent, str) or self.tool_parents.get(identifier) != parent or parent not in self.tools):
+            return
         self.tools.setdefault(identifier, 'CloudCLI')
         result = event.get('toolResult')
         nested = result if isinstance(result, dict) else {}
@@ -1836,13 +2027,22 @@ class CloudCliProgress:
                 self.notice(f'{self.device_name} 的后续命令已返回结果')
         if failed:
             self.tool_failures.add(identifier)
-        if not event.get('parentToolUseId') and identifier not in self.reported_results:
-            self.reported_results.add(identifier)
-            tool = self.tools[identifier]
-            if tool != 'AskUserQuestion':
-                state = '失败' if failed else '已返回'
-                detail = None if tool == 'Bash' else self.result_preview(output)
-                self.activity_detail(f'`{tool}` {state}', detail)
+        if identifier in self.reported_results:
+            return
+        self.reported_results.add(identifier)
+        tool = self.tools[identifier]
+        if tool in ('AskUserQuestion','CloudCLI'):
+            return
+        state = '失败' if failed else '已返回'
+        if parent:
+            if tool in ('ToolSearch', 'TaskStop'):
+                return
+            owner = self.agent_labels.get(parent,self.tools[parent])
+            detail = self.result_preview(output) if tool != 'Bash' else None
+            self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+detail if detail else ''))
+        else:
+            detail = None if tool == 'Bash' else self.result_preview(output)
+            self.activity_detail(f'`{tool}` {state}', detail)
 
     def incomplete(self, message, status=502):
         if self.device_failure:
@@ -1926,7 +2126,11 @@ class CloudCliProgress:
             if not isinstance(identifier, str) or identifier in self.tools:
                 return
             self.tools[identifier] = tool
+            if parent:
+                self.tool_parents[identifier] = parent
             data = event.get('toolInput')
+            if tool in ('Agent', 'Task') and isinstance(data, dict) and isinstance(data.get('description'), str):
+                self.agent_labels[identifier] = self.preview(data['description'].strip(), 160) or tool
             if tool == 'Bash':
                 self.track_device_command(identifier, data)
             if tool == 'AskUserQuestion':
@@ -2004,6 +2208,12 @@ class CloudCliProgress:
         inputs = ''.join(c if c.isprintable() or c == '\n' else ' ' for c in inputs)
         self.write(f'\n\n> **SafeCode** · CloudCLI 等待授权 `{approval.tool_name}`\n>\n'
                    +'\n'.join('>     '+row for row in inputs.splitlines())+'\n\n')
+
+
+class CloudCliSideProgress(CloudCliProgress):
+    # The SDK shows only the answer in its side window. Activity belongs to its own run.
+    def notice(self, title, output=None, *, action=None):
+        pass
 
 
 def cloudcli_events(response, progress, expected_session=None, *, transport_socket=None):
@@ -2129,7 +2339,16 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 if question.plan is not None:
                     progress.show_plan(question)
                 if question.upstream_tool is not None:
-                    progress.show_tool_approval(question)
+                    if question.form is not None:
+                        form = question.form
+                        if form.fields:
+                            progress.notice('MCP 表单', form.server+'\n'+form.message)
+                        else:
+                            message = question.original.get('message')
+                            detail = form.server+'\n'+progress.preview(message, 600) if isinstance(message, str) else form.server
+                            progress.notice('MCP 网页表单', detail, action=progress.open_session()+'处理此请求。')
+                    else:
+                        progress.show_tool_approval(question)
                 if progress.output_closed:
                     continue
                 with response.keepalive() if isinstance(response, CloudCliSocketEvents) else nullcontext():
@@ -2148,10 +2367,10 @@ class CloudCliSocketEvents:
     BACKGROUND_POLL_SECONDS = 3
     BACKGROUND_QUIET_SECONDS = 18
 
-    def __init__(self, connection, session, review_deadline=None, *, background_state=None, progress=None):
+    def __init__(self, connection, session, text_only_deadline=None, *, background_state=None, progress=None):
         self.connection = connection
         self.session = session
-        self.review_deadline = review_deadline
+        self.text_only_deadline = text_only_deadline
         self.started = False
         self.complete = False
         self.first_frame = None
@@ -2274,8 +2493,8 @@ class CloudCliSocketEvents:
     def read_event(self, limit, deadline):
         from websocket import ABNF, WebSocketTimeoutException
         effective_deadline = deadline
-        if self.review_deadline is not None and (deadline is None or self.review_deadline <= deadline):
-            effective_deadline = self.review_deadline
+        if self.text_only_deadline is not None and (deadline is None or self.text_only_deadline <= deadline):
+            effective_deadline = self.text_only_deadline
         while True:
             remaining = effective_deadline - time.monotonic() if effective_deadline is not None else None
             try:
@@ -2285,8 +2504,8 @@ class CloudCliSocketEvents:
                 # Control traffic is not a confirmation of a new turn.
                 opcode, line = self.connection.recv_data(control_frame=True)
             except WebSocketTimeoutException:
-                if self.review_deadline is not None and effective_deadline == self.review_deadline:
-                    raise CloudCliError('CloudCLI prompt review timed out', 504) from None
+                if self.text_only_deadline is not None and effective_deadline == self.text_only_deadline:
+                    raise CloudCliError('CloudCLI text-only request timed out', 504) from None
                 raise TimeoutError() from None
             if opcode == ABNF.OPCODE_CLOSE:
                 return b''
@@ -2302,9 +2521,9 @@ class CloudCliSocketEvents:
             kind, session = event.get('kind'), event.get('sessionId')
             if session and session != self.session:
                 continue
-            if self.review_deadline is not None and session == self.session and kind in (
+            if self.text_only_deadline is not None and session == self.session and kind in (
                     'tool_use', 'tool_result', 'permission_request', 'task_started'):
-                raise CloudCliError('CloudCLI prompt review attempted to use a tool')
+                raise CloudCliError('CloudCLI attempted to use a tool during a text-only request')
             if kind == 'protocol_error':
                 code = event.get('code')
                 if code == 'RUN_IN_PROGRESS':
@@ -2639,6 +2858,8 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS imported_session_receipts (scope TEXT PRIMARY KEY, session TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS requests (identity TEXT PRIMARY KEY, scope TEXT NOT NULL, '
                        'reply TEXT, created REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS side_sessions (upstream TEXT, session TEXT, created REAL NOT NULL, '
+                       'PRIMARY KEY (upstream,session))')
             db.execute('CREATE TABLE IF NOT EXISTS desktop_resume_receipts (scope TEXT PRIMARY KEY, '
                        'request TEXT NOT NULL, session TEXT NOT NULL, prompt TEXT NOT NULL, finished REAL NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS desktop_resume_prompt ON desktop_resume_receipts(prompt)')
@@ -3727,10 +3948,11 @@ class CloudCliBackend:
                        header={'Authorization': 'Bearer '+self.question_token()}, timeout=timeout,
                        suppress_origin=True, http_no_proxy=['127.0.0.1'])
 
-    def call_chat(self, payload, progress, attachments, plan_mode, edit=None, *, title_text, review=False,
-                  auto_mode=False, existing_project=False, desktop_project=False):
+    def call_chat(self, payload, progress, attachments, permission_mode, edit=None, *, title_text, text_only=False,
+                  existing_project=False, desktop_project=False):
         connect, websocket_error = cloudcli_websocket()
         session = payload.get('sessionId')
+        temporary_session = None
         try:
             diagnostic(stage='cloudcli_connect')
             if edit is not None:
@@ -3738,7 +3960,7 @@ class CloudCliBackend:
                 if not head or head[-1].get('transcriptAnchorId') != edit[1]:
                     raise CloudCliHistoryMismatch('CloudCLI history changed after the last Desktop turn', 409)
             descriptors = self.upload_attachments(attachments)
-            with closing(self.web_socket(connect, timeout=8 if review else 90)) as ws:
+            with closing(self.web_socket(connect, timeout=8 if text_only else 90)) as ws:
                 if progress.stream is not None and progress.stream.disconnected():
                     raise ConnectionAbortedError('Desktop disconnected before CloudCLI dispatch')
                 if session is None:
@@ -3757,16 +3979,16 @@ class CloudCliBackend:
                     session = created.get('data', {}).get('sessionId')
                     if not isinstance(session, str) or not CLOUDCLI_SESSION_ID.fullmatch(session):
                         raise CloudCliError('CloudCLI did not return an attachment session identifier')
-                permission = 'bypassPermissions'
-                if plan_mode:
-                    permission = 'plan'
-                elif auto_mode or existing_project:
-                    permission = 'auto'
-                elif progress.native_tools or progress.tool_approvals:
-                    permission = 'default'
-                options = {'model': payload['model'], 'attachments': descriptors, 'unattended': True,
-                           'permissionMode': permission}
-                if review:
+                    if text_only:
+                        temporary_session = session
+                        with closing(sqlite3.connect(self.path)) as db, db:
+                            db.execute('INSERT INTO side_sessions VALUES (?,?,?)', (self.identity, session, time.time()))
+                        # Archive before sending any private context so history sync cannot offer it as a conversation.
+                        self.web_request('DELETE', f'/api/providers/sessions/{session}', timeout=5)
+                options = {'model': payload['model'], 'attachments': descriptors,
+                           'unattended': text_only or 'AskUserQuestion' not in progress.native_tools,
+                           'permissionMode': permission_mode}
+                if text_only:
                     options.update(permissionMode='dontAsk',
                                    toolsSettings={'allowedTools': [], 'disallowedTools': ['*'], 'skipPermissions': False})
                 if 'effort' in payload:
@@ -3781,8 +4003,8 @@ class CloudCliBackend:
                     command.update(type='chat.edit-send', anchorId=edit[0])
                 ws.send(json.dumps(command, ensure_ascii=False))
                 diagnostic(stage='cloudcli_response')
-                source = CloudCliSocketEvents(ws, session, time.monotonic()+20 if review else None, progress=progress)
-                if not review:
+                source = CloudCliSocketEvents(ws, session, time.monotonic()+90 if text_only else None, progress=progress)
+                if not text_only:
                     def startup_active():
                         try:
                             started = self.running_since(session, interruptible=False)
@@ -3790,14 +4012,14 @@ class CloudCliBackend:
                         except CloudCliError:
                             return False
                     source.startup_active = startup_active
-                if not review and progress.stream is not None:
+                if not text_only and progress.stream is not None:
                     source.background_state = lambda: self.background_active(session, following=source.following)
                     source.background_history = lambda cutoff: self.read_followup_history(session,int(cutoff*1000))
                 try:
                     with self.observe_turn(progress, dispatch_ms):
                         return (yield from cloudcli_events(source, progress, session))
                 finally:
-                    if review and not source.complete:
+                    if text_only and not source.complete:
                         with suppress(OSError, websocket_error):
                             ws.settimeout(2)
                             ws.send(json.dumps({'type': 'chat.abort', 'sessionId': session}))
@@ -3806,9 +4028,95 @@ class CloudCliBackend:
         except (OSError, ValueError, AttributeError, TypeError, websocket_error):
             raise CloudCliError('CloudCLI chat connection ended before a result was confirmed') from None
         finally:
-            if review and isinstance(session, str) and CLOUDCLI_SESSION_ID.fullmatch(session):
-                with suppress(CloudCliError):
-                    self.web_request('DELETE', f'/api/providers/sessions/{session}?force=true&deletedFromDisk=true', timeout=3)
+            if temporary_session:
+                with closing(sqlite3.connect(self.path)) as db:
+                    with db:
+                        db.execute('UPDATE side_sessions SET created=0 WHERE upstream=? AND session=?',
+                                   (self.identity, temporary_session))
+                    self.remove_side_session(db, temporary_session)
+
+    def remove_side_session(self, db, session):
+        # Keep the provider mapping until CloudCLI has indexed the native transcript.
+        # Removing an unindexed row lets a later scan import the same file as new history.
+        try:
+            self.web_request('GET', '/api/projects?sessionsLimit=0', timeout=15, response_limit=CLOUDCLI_HISTORY_LIMIT)
+        except CloudCliError:
+            return
+        try:
+            self.web_request('DELETE', f'/api/providers/sessions/{session}?force=true&deletedFromDisk=true', timeout=5)
+        except CloudCliError as error:
+            if error.status != 404:
+                return
+        with db:
+            db.execute('DELETE FROM side_sessions WHERE upstream=? AND session=?', (self.identity, session))
+
+    def side_answer(self, manager, data, messages, scope, marker, question, model, effort, stream):
+        if not scope or not self.config.get('desktopQuestions'):
+            raise CloudCliError('桌面侧问需要有效的会话和 CloudCLI 网页授权。', 400)
+        history = [*messages[:-1], {'role':'user', 'content':messages[-1]['content'][:marker]}]
+        visible = []
+        for message in history:
+            content = message.get('content', [])
+            if isinstance(content, list):
+                content = [block for block in content if isinstance(block, dict) and block.get('type') == 'text'
+                           and isinstance(block.get('text'), str)]
+            elif not isinstance(content, str):
+                raise CloudCliError('Invalid message content', 400)
+            visible.append({'role': message['role'], 'content': content})
+        context = portable_history(recovery_transcript(visible), 24000)
+        prompt = ('Answer the side question using only this conversation. The main conversation continues '
+                  'independently. Return just the answer.\n'+json.dumps({'conversation':context, 'question':question}, ensure_ascii=False))
+        namespace = 'side:'+self.identity+':'+scope
+        identity = 'side:'+hashlib.sha256(json.dumps([namespace,model,effort,prompt],ensure_ascii=False).encode()).hexdigest()
+        _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False,False)
+        if not raw and manager.review_prompt is not None:
+            prompt = manager.review_prompt(prompt)
+        progress = CloudCliSideProgress(None, None, model=model, translate_answer=(
+            manager.answer_translator() if manager.answer_translator else None))
+        with closing(sqlite3.connect(self.path)) as db:
+            # A crash or an unavailable web API leaves only the id issued to this upstream to retry.
+            abandoned = db.execute('SELECT session FROM side_sessions WHERE upstream=? AND created<? '
+                                   'ORDER BY created LIMIT 1', (self.identity, time.time()-300)).fetchone()
+            if abandoned:
+                self.remove_side_session(db, abandoned[0])
+            with db:
+                now = time.time()
+                # A crashed worker cannot retain the side window's receipt indefinitely.
+                # The upstream helper has a bounded lifetime and cannot execute tools.
+                db.execute('DELETE FROM requests WHERE identity=? AND reply IS NULL AND created<?',
+                           (identity, now-300))
+                if not db.execute('INSERT OR IGNORE INTO requests VALUES (?,?,NULL,?)',
+                                  (identity,namespace,now)).rowcount:
+                    row = db.execute('SELECT reply FROM requests WHERE identity=?',(identity,)).fetchone()
+                    if row and row[0]:
+                        return json.loads(row[0])
+                    raise CloudCliError('这条侧问已提交，尚无已确认的回复。', 409)
+            try:
+                # The native Web side-question fallback permits file reads and does not
+                # report usage. Desktop explicitly requests no tools and a metered reply.
+                payload = {'model':model, 'projectPath':self.config['projectPath'], 'message':prompt}
+                if effort:
+                    payload['effort'] = effort
+                with closing(self.call_chat(payload, progress, [], 'dontAsk', title_text='Desktop side question',
+                                            text_only=True)) as events:
+                    try:
+                        next(events)
+                    except StopIteration as done:
+                        _, content, usage = done.value
+                    else:
+                        raise CloudCliError('CloudCLI 在只读侧问中请求了工具。')
+                content = [block for block in content if block.get('type') == 'text' and block.get('text')]
+                if not content:
+                    raise CloudCliError('CloudCLI 没有返回侧问答案。', 502)
+                result = self.result(data['model'], stream, content, usage, 'end_turn')
+                with db:
+                    db.execute('UPDATE requests SET reply=? WHERE identity=? AND created=?', (json.dumps(result),identity,now))
+                manager.count_usage({'id':result['id'], 'model':progress.reported_model or model, 'usage':usage},result['id'])
+                return result
+            except Exception:
+                with db:
+                    db.execute('DELETE FROM requests WHERE identity=? AND created=? AND reply IS NULL', (identity, now))
+                raise
 
     def question_token(self, *, rejected=None):
         authorization = self.config.get('desktopQuestions') or {}
@@ -3937,6 +4245,49 @@ class CloudCliBackend:
                                'WHERE scope=? AND session=? AND created=? LIMIT 1',
                                [(digest, namespace, *row) for digest in {canonical, replayed}])
 
+    @staticmethod
+    def skipped_form_followup(messages, latest):
+        # Desktop can coalesce a dismissed picker and one or more new text blocks.
+        # A mixed approval or an ordinary question must still use its own validation.
+        if (len(latest) < 2 or len(messages) < 2 or messages[-2]['role'] != 'assistant'
+                or not all(isinstance(part, dict) for part in latest) or latest[0].get('type') != 'tool_result'
+                or latest[0].get('is_error') or not all(p.get('type') == 'text' and isinstance(p.get('text'), str)
+                                                        for p in latest[1:])):
+            return None
+        result = latest[0]
+        content = result.get('content')
+        if isinstance(content, list) and all(isinstance(item,dict) and item.get('type') == 'text'
+                                             and isinstance(item.get('text'),str) for item in content):
+            content = ''.join(item['text'] for item in content)
+        if not isinstance(content,str) or len(content)>32000 or CloudCliForm.SKIPPED not in content:
+            return None
+        cards = [item for item in blocks(messages[-2].get('content')) if isinstance(item,dict) and item.get('type') == 'tool_use'
+                 and item.get('name') == 'AskUserQuestion' and item.get('id') == result.get('tool_use_id')]
+        if len(cards) != 1:
+            return None
+        questions = cards[0].get('input',{}).get('questions') if isinstance(cards[0].get('input'),dict) else None
+        if not isinstance(questions,list) or not questions or not all(isinstance(q,dict)
+                and isinstance(q.get('question'),str) for q in questions):
+            return None
+        consent = questions[-1]['question']
+        if consent not in (CloudCliForm.consent, '这份表单需要在 CloudCLI 原会话中处理。'):
+            return None
+        answers, _ = CloudCliApproval.question_answers(cards[0],content)
+        if answers.get(consent) != CloudCliForm.SKIPPED:
+            return None
+        texts = []
+        prefix = 'The user sent a new message while you were working:\n'
+        suffix = ('\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, '
+                  'often alongside the next tool result, rather than as a separate conversation turn. '
+                  'Address the message above as you continue this turn.')
+        for part in latest[1:]:
+            text = SYSTEM_REMINDER.sub('',part['text']).strip()
+            if text.startswith(prefix) and text.endswith(suffix):
+                text = text[len(prefix):-len(suffix)].strip()
+            if text:
+                texts.append({'type':'text','text':text})
+        return (result['tool_use_id'], texts) if texts else None
+
     def answer(self, manager, data, messages, latest, namespace, stream, check_model=None):
         answers = [part for part in latest if isinstance(part, dict) and part.get('type') == 'tool_result']
         if len(answers) != 1:
@@ -4029,7 +4380,8 @@ class CloudCliBackend:
                 with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute('INSERT INTO requests VALUES (?, ?, NULL, ?)', (identity, namespace, time.time()))
                     db.execute('DELETE FROM question_receipts WHERE scope=?', (namespace,))
-                self.question_action(turn.question, action)
+                if action is not None:
+                    self.question_action(turn.question, action)
                 turn.progress.stream = stream
                 turn.progress.resume_turn = None
                 turn.progress.client_detached.clear()
@@ -4040,7 +4392,8 @@ class CloudCliBackend:
                     stream.model = original_model
                 return self.advance(manager, {**data, 'model': original_model}, messages, stream, namespace,
                                     identity, turn.events, turn.progress, turn.previous_history, turn.project, turn.workspace,
-                                    bare_answer=bare_messages)
+                                    bare_answer=bare_messages, skipped_form=(turn.question.form is not None and action
+                                            and action.get('message') == CloudCliForm.SKIP_REASON))
             except CloudCliStopped:
                 raise
             except Exception:
@@ -4049,7 +4402,7 @@ class CloudCliBackend:
                 raise
 
     def advance(self, manager, data, messages, stream, namespace, identity, events, progress,
-                previous_history, project, workspace, *, bare_answer=None):
+                previous_history, project, workspace, *, bare_answer=None, skipped_form=False):
         try:
             question = next(events)
         except (CloudCliStopped, CloudCliNativeStop):
@@ -4064,6 +4417,9 @@ class CloudCliBackend:
         else:
             content = progress.take_content()+[question.block]
             result = self.result(data['model'], stream, content, dict.fromkeys(CLOUDCLI_USAGE_FIELDS, 0), 'tool_use')
+            if question.plan is not None:
+                # Keep this out of the native tool input and the history signature.
+                result['_desktop_plan_review'] = question.plan
             progress.stream = None
             expected = history_signature(messages+[{'role': 'assistant', 'content': content}], 'cloudcli')
             turn = CloudCliPausedTurn(events, progress, question, previous_history, project, workspace, identity,
@@ -4088,6 +4444,9 @@ class CloudCliBackend:
             return result
         confirmed = history_signature(messages+[{'role': 'assistant', 'content': content}], 'cloudcli')
         aliases = progress.resume_turn.steer_histories(messages, content) if progress.resume_turn is not None else []
+        if skipped_form:
+            # A queued text can arrive without the assistant response to the bare dismissal.
+            aliases.append(history_signature(bare_answer or messages, 'cloudcli'))
         if bare_answer is not None:
             aliases.append(history_signature([*bare_answer, result], 'cloudcli'))
         steer_replies = progress.resume_turn.steer_replies(result) if progress.resume_turn is not None else []
@@ -4677,7 +5036,7 @@ class CloudCliBackend:
             with turn.changed:
                 turn.changed.notify_all()
 
-    def resume_active(self, data, *, session_header=None, stream=None, context_1m=False, authorize=None, **_):
+    def resume_active(self, data, *, session_header=None, stream=None, context_1m=False, authorize=None, permission_mode=None, **_):
         if stream is None or not isinstance(data, dict):
             return None
         scope = conversation_scope(data, session_header)
@@ -4692,6 +5051,9 @@ class CloudCliBackend:
             return None
         if turn.fingerprint != desktop_retry_fingerprint(data, context_1m):
             return None
+        mode = desktop_permission_mode(data, permission_mode)
+        if mode is not None and mode != turn.progress.permission_mode:
+            raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409)
         if authorize is not None:
             authorize(turn.progress.model)
         diagnostic(stage='session_route')
@@ -4726,7 +5088,7 @@ class CloudCliBackend:
         return reply
 
     def steer_active(self, manager, data, *, session_header=None, stream=None, context_1m=False,
-                     authorize=None):
+                     authorize=None, permission_mode=None):
         if not getattr(stream, 'desktop_turn_id', None) or not stream.send_events:
             return None
         scope = conversation_scope(data, session_header)
@@ -4778,6 +5140,9 @@ class CloudCliBackend:
                     for receipt in turn.steers.values() if receipt is not None)
                 if not verified:
                     return None
+                mode = desktop_permission_mode(data, permission_mode)
+                if (mode is None and permission_mode == 'native') or (mode is not None and mode != progress.permission_mode):
+                    raise CloudCliError('原任务仍以之前的权限模式运行。请先结束原任务，再使用新模式发送。', 409)
                 if authorize is not None:
                     authorize(progress.model)
                 _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False, False)
@@ -4872,7 +5237,7 @@ class CloudCliBackend:
             elif marked:
                 active.stop_requested.set()
 
-    def run(self, manager, data, context_1m, session_header, stream=None, *, check_model=None):
+    def run(self, manager, data, context_1m, session_header, stream=None, *, check_model=None, permission_mode=None):
         if not isinstance(data, dict) or not isinstance(data.get('model'), str):
             raise CloudCliError('A configured CloudCLI model is required', 400)
         effort = data.get('output_config', {})
@@ -4890,6 +5255,9 @@ class CloudCliBackend:
         if not messages or messages[-1]['role'] != 'user':
             raise CloudCliError('CloudCLI messages must end with a user task', 400)
         scope = conversation_scope(data, session_header)
+        side = desktop_side_question(data)
+        if side is not None:
+            return self.side_answer(manager, data, messages, scope, *side, model, effort, stream)
         portable = bool(scope and self.portable_sources and self.config.get('desktopQuestions')
                         and data.get('_safeCodePortableHistory') is True)
         interrupted_prefixes = []
@@ -4907,11 +5275,16 @@ class CloudCliBackend:
             raise CloudCliError('CloudCLI requires a new user task after stopping', 400)
         latest = blocks(messages[-1].get('content'))
         namespace = self.identity+':'+scope
+        skipped_card = skip_checkpoint = None
         if any(isinstance(part, dict) and part.get('type') == 'tool_result' for part in latest):
             diagnostic(stage='session_route')
             if not scope or self.config.get('desktopQuestions') is None:
                 raise CloudCliError('No matching pending question for this Desktop conversation', 409)
-            return self.answer(manager, data, messages, latest, namespace, stream, check_model)
+            skip = self.skipped_form_followup(messages, latest)
+            if skip is None:
+                return self.answer(manager, data, messages, latest, namespace, stream, check_model)
+            skip_checkpoint = history_signature([*messages[:-1], {'role':'user','content':[latest[0]]}], 'cloudcli')
+            skipped_card, latest = skip
         texts, attachments = [], []
         for part in latest:
             if isinstance(part, dict) and part.get('type') == 'text' and isinstance(part.get('text'), str):
@@ -4922,8 +5295,10 @@ class CloudCliBackend:
                 attachments.append(cloudcli_attachment(part, len(attachments)+1))
             else:
                 raise CloudCliError('CloudCLI cannot use this Desktop content block', 400)
-        desktop_mode = desktop_permission_mode(data)
-        plan_mode = desktop_mode == 'plan' or any(PLAN_MODE_REMINDER.search(text) for text in texts)
+        desktop_mode = desktop_permission_mode(data, permission_mode)
+        if any(PLAN_MODE_REMINDER.search(text) for text in texts):
+            desktop_mode = 'plan'
+        plan_mode = desktop_mode == 'plan'
         developer, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False, False)
         visible_task = '\n'.join(SYSTEM_REMINDER.sub('', text) for text in texts).strip()
         task = '\n'.join(texts) if raw else visible_task
@@ -4945,30 +5320,28 @@ class CloudCliBackend:
             dispatch_task = DESKTOP_MESSAGE_PREAMBLE.sub('', dispatch_task, count=1)
         chat_mode = bool(attachments) or plan_mode
         web_account = self.config.get('desktopQuestions')
-        auto_mode = not plan_mode and (desktop_mode == 'auto' or
-                                      manager.default_cloudcli_auto and bool(scope))
+        if desktop_mode is None and permission_mode != 'native' and manager.default_cloudcli_auto and scope:
+            desktop_mode = 'auto'
         tool_approvals = self.config.get('desktopToolApprovals', False)
-        if chat_mode and not self.config.get('desktopQuestions'):
-            raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
         if not dispatch_task and not attachments:
             raise CloudCliError('CloudCLI requires text for the user task', 400)
         # Model checks can carry the current Desktop conversation ID. Reply
         # before opening a conversation slot or considering a history edit.
-        if not chat_mode and desktop_model_probe(data, original, latest):
+        if not attachments and desktop_model_probe(data, original, latest):
             return self.local_reply(data['model'], 'OK')
-        if (not chat_mode and len(original) == 1 and not scope
+        if (not attachments and len(original) == 1 and not scope
                 and not data.get('tools') and not data.get('system') and task == '.'):
             raise CloudCliError('CloudCLI requires text for the user task', 400)
-        if not chat_mode and len(messages) == 1 and not data.get('tools'):
+        if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
             title = cloudcli_title_response(title_task)
             if title is not None:
                 return self.local_reply(data['model'], title)
-        if not chat_mode and desktop_suggestion(messages):
+        if not attachments and desktop_suggestion(messages):
             return self.local_reply(data['model'], '')
-        if not chat_mode and webfetch_summary_request({**data, 'messages': messages}):
+        if not attachments and webfetch_summary_request({**data, 'messages': messages}):
             raise CloudCliError('Desktop WebFetch helper has no matching CloudCLI tool', 400)
-        if scope and len(messages) > 1 and not chat_mode and desktop_compaction_request(data.get('system', ''), task):
+        if scope and len(messages) > 1 and not attachments and desktop_compaction_request(data.get('system', ''), task):
             before = history_signature(messages[:-1], 'cloudcli')
             with (self.conversation_slot(namespace), self.configuration_lock(),
                   closing(sqlite3.connect(self.path)) as db, db):
@@ -4991,6 +5364,10 @@ class CloudCliBackend:
                         raise
                     excerpt = portable_history(transcript, 24000).replace('<',r'\u003c')
                     return self.local_reply(data['model'], '<summary>'+excerpt+'</summary>')
+        if permission_mode == 'native' and desktop_mode is None:
+            raise CloudCliError('暂时无法确认这条桌面会话当前的权限模式，请重新选择模式后再发送。', 409)
+        if chat_mode and not web_account:
+            raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
         forwarded_task = (manager.review_prompt(dispatch_task)
                           if not raw and dispatch_task and manager.review_prompt is not None else dispatch_task)
         payload = {'provider': 'claude', 'message': forwarded_task if raw else forwarded_task or 'Please review the attached files.',
@@ -5022,6 +5399,13 @@ class CloudCliBackend:
             if paused is not None:
                 if paused.request == identity:
                     return paused.reply
+                if skipped_card:
+                    if (paused.question.form is None or paused.question.block['id'] != skipped_card
+                            or before not in paused.histories):
+                        raise CloudCliError('No matching pending MCP form for this Desktop conversation', 409)
+                    if check_model is not None:
+                        check_model(paused.progress.model)
+                    interrupted_prefixes = [paused.expected]
                 if not set(interrupted_prefixes).intersection(paused.histories):
                     raise CloudCliError('This CloudCLI conversation is waiting for a Desktop answer', 409)
                 # Desktop explicitly stopped this exact card before sending a new task.
@@ -5077,10 +5461,30 @@ class CloudCliBackend:
                         raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409,
                                             route_reason='previous_unconfirmed')
                     return json.loads(prior[0])
-                if auto_mode and not web_account:
+                if desktop_mode == 'auto' and not web_account:
                     raise CloudCliError('此网关尚未配置 Auto 权限检查所需的 CloudCLI 网页授权。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
+                if desktop_mode in ('default', 'acceptEdits', 'dontAsk') and not web_account:
+                    raise CloudCliError('此权限模式需要 CloudCLI 网页授权。请让管理员在「网关设置」中补录授权，再回到原会话重试。', 400)
                 compact_context = desktop_compact_context(messages[:-1]) if scope else None
-                saved = self.closed_question_binding(db, namespace, interrupted_prefixes) if interrupted_prefixes else None
+                if skipped_card:
+                    # Supersede only this exact pending form. Do not route an old or foreign card through
+                    # generic history recovery. A bare dismissal that already finished has its own checkpoint.
+                    end = time.monotonic()+5
+                    while True:
+                        try:
+                            saved = self.closed_question_binding(db, namespace, interrupted_prefixes or [before], skipped_card)
+                            break
+                        except CloudCliError as error:
+                            if error.route_reason != 'question_closing' or time.monotonic() >= end:
+                                raise
+                            time.sleep(.15)
+                    if saved is None:
+                        if not db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
+                                          (namespace,skip_checkpoint)).fetchone():
+                            raise CloudCliError('No matching skipped MCP form for this Desktop conversation', 409)
+                        saved, _ = self.session_binding(db, namespace, skip_checkpoint, position, None)
+                else:
+                    saved = self.closed_question_binding(db, namespace, interrupted_prefixes) if interrupted_prefixes else None
                 edit = None
                 restore_from = None
                 imported = self.imported_session(db, namespace, scope, developer) if not portable or developer else None
@@ -5202,7 +5606,7 @@ class CloudCliBackend:
                 automatic = self.desktop_project_identity(workspace_path)
                 desktop_project = bool(automatic and (portable or Path(project).parent.name == automatic))
                 chat_mode = (chat_mode or bool(native_tools) or edit is not None or tool_approvals
-                             or auto_mode or existing_project or desktop_project
+                             or desktop_mode is not None or existing_project or desktop_project
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
                 if chat_mode:
                     cloudcli_websocket()
@@ -5268,6 +5672,7 @@ class CloudCliBackend:
                                         tool_approvals,
                                         None if existing_project else self.device,
                                         translate_answer=manager.answer_translator() if manager.answer_translator else None)
+            progress.permission_mode = desktop_mode or ('auto' if existing_project or manager.default_cloudcli_auto else 'default')
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
             progress.client_detached = active_turn.client_detached
@@ -5284,8 +5689,8 @@ class CloudCliBackend:
                 active_turn.progress = progress
             def dispatch():
                 if chat_mode:
-                    return self.call_chat(payload, progress, attachments, plan_mode, edit, title_text=label or task,
-                                          auto_mode=auto_mode or manager.default_cloudcli_auto, existing_project=existing_project,
+                    return self.call_chat(payload, progress, attachments, progress.permission_mode, edit, title_text=label or task,
+                                          existing_project=existing_project,
                                           desktop_project=desktop_project)
                 return self.call(payload, progress)
             def native_events():
@@ -5720,10 +6125,10 @@ class Manager:
             and any(call['name'].rsplit('__', 1)[-1] == name for call in c.pending.values())
         ), None)
 
-    def run(self, data, context_1m=False, session_header=None, stream=None, *, check_model=None):
+    def run(self, data, context_1m=False, session_header=None, stream=None, *, check_model=None, permission_mode=None):
         if self.cloudcli is not None:
             return self.cloudcli.run(self, data, context_1m, session_header, stream,
-                                     check_model=check_model)
+                                     check_model=check_model, permission_mode=permission_mode)
         # TODO: Delete this legacy branch. The API requires CloudCLI and returns an error if it is unavailable.
         requested_model = data.get('model') if isinstance(data, dict) else None
         data=validate_request(data)
@@ -5899,8 +6304,10 @@ class CloudCliMessagesStream:
             self.index += 1
             self.open_kind = None
 
-    def finish(self, response):
+    def finish(self, response, plan_review=None):
         with self.wire_lock:
+            if plan_review is not None:
+                self.handler.send_plan_review(plan_review)
             self.close_block()
             for index, block in enumerate(response['content'][self.index:], self.index):
                 for event, payload in sse_content_block(block, index):
@@ -5946,6 +6353,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code);self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
+        if code == 200 and isinstance(data, dict) and 'safeCodePlanReview' in data:
+            self.send_header('X-SafeCode-Plan-Review', '1')
         if code >= 400 and (report := self.diagnostic_result(code, data.get('error', {}).get('type', 'api_error'))):
             self.send_header(DIAGNOSTIC_HEADER, json.dumps(report, separators=(',', ':')))
         # This handler closes the socket after a JSON reply. Tell pooled HTTP clients before they reuse it.
@@ -5963,6 +6372,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Accel-Buffering', 'no')
         self.end_headers()
         self.sse_started = True
+
+    def send_plan_review(self, plan):
+        # SSE comments pass transparently through older SDKs. The opted-in local relay
+        # consumes this one before Desktop receives the native ExitPlanMode tool call.
+        self.wfile.write(b': safecode-plan-v1 ' + base64.b64encode(plan.encode()) + b'\n\n')
 
     def send_sse(self, event, payload):
         self.wfile.write(('event: '+event+'\ndata: '+json.dumps(payload, ensure_ascii=False)+'\n\n').encode())
@@ -5991,7 +6405,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {'error': {'type': 'not_found_error', 'message': 'Unknown CLI bridge endpoint'}})
 
     def execute_message(self, data, **options):
-        if self.manager.cloudcli is not None:
+        if self.manager.cloudcli is not None and desktop_side_question(data) is None:
             response = self.manager.cloudcli.resume_active(data, **options)
             if response is not None:
                 return response
@@ -6051,13 +6465,23 @@ class Handler(BaseHTTPRequestHandler):
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),
                 context_1m='context-1m-2025-08-07' in {v.strip() for v in self.headers.get('anthropic-beta', '').split(',')})
+            plan = response.get('_desktop_plan_review')
+            if plan is not None:
+                response = {k: v for k, v in response.items() if k != '_desktop_plan_review'}
+            if self.headers.get('X-SafeCode-Plan-Review') != '1':
+                plan = None
             if stream is not None and stream.started:
-                stream.finish(response)
+                stream.finish(response, plan)
             elif data.get('stream'):
                 self.start_sse()
+                if plan is not None:
+                    self.send_plan_review(plan)
                 for event, payload in sse_response(response):
                     self.send_sse(event, payload)
-            else:self.reply(200, response)
+            else:
+                if plan is not None:
+                    response = {**response, 'safeCodePlanReview': plan}
+                self.reply(200, response)
         except GatewayError as error:
             self.route_conflict = getattr(error, 'route_reason', None)
             self.message_error(stream, error.status, getattr(error, 'error_type', 'api_error'), str(error))

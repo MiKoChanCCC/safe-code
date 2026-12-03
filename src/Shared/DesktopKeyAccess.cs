@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -207,11 +208,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return WindowsProfileLibrary(PrefersPackagedProfile());
     }
 
-    private static string WindowsProfileLibrary(bool packaged)
+    private static string WindowsProfileLibrary(bool packaged) => Path.Combine(WindowsUserData(packaged),"configLibrary");
+
+    internal static string WindowsUserData(bool packaged)
     {
         var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         return Path.Combine(packaged?Path.Combine(local,"Packages","Claude_pzs8sxrjxfjjc","LocalCache","Local"):local,
-            "Claude-3p","configLibrary");
+            "Claude-3p");
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
@@ -377,7 +380,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         catch { first.Dispose(); throw; }
     }
 
-    private async Task Forward(HttpContext ctx,HttpClient client,string token,RelayConnection connection)
+    private async Task Forward(HttpContext ctx,HttpClient client,string token,RelayConnection connection,DesktopWebHistory.SessionModes sessionModes)
     {
         string path=ctx.Request.Path.Value??"";
         if(!(ctx.Request.Method=="GET"&&path=="/v1/models"||
@@ -391,8 +394,33 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             await RelayError(ctx,401,"authentication_error","local_auth_invalid",message);
             return;
         }
-        // Old gateways do not expose this namespace, so downgrades cannot dispatch a native CLI turn.
-        using var req=new HttpRequestMessage(new HttpMethod(ctx.Request.Method),"/v1/cloudcli"+path[3..]+ctx.Request.QueryString.Value);
+        Guid? desktopSession = null;
+        string? selected = null;
+        if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
+        {
+            desktopSession=session;
+            try { selected=sessionModes.Read(session); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                await RelayError(ctx,409,"invalid_request_error","session_mode_unavailable",
+                    "暂时读不到这条桌面会话的权限模式，请确认当前模式后重试。");
+                return;
+            }
+            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk"))
+            {
+                await RelayError(ctx,400,"invalid_request_error","unsupported_permission_mode",
+                    "网关不支持当前权限模式，请在这条会话中选择受支持的权限模式。");
+                return;
+            }
+        }
+        // Older gateways reject the explicit mode path before they can dispatch a turn in Auto.
+        var scopedMode = desktopSession.HasValue && selected != "auto";
+        var remotePath = "/v1/cloudcli"+path[3..]+(scopedMode ? "/"+(selected ?? "native") : "");
+        using var req=new HttpRequestMessage(new HttpMethod(ctx.Request.Method),remotePath+ctx.Request.QueryString.Value);
+        var planReview = selected == "plan" && desktopSession is Guid planSession
+            ? new DesktopPlanReview(sessionModes,planSession,dataDirectory)
+            : null;
+        if (planReview != null) req.Headers.Add("X-SafeCode-Plan-Review","1");
         if(ctx.Request.Method=="POST")
         {
             var length=ctx.Request.ContentLength;
@@ -416,12 +444,10 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(ctx.Request.Headers.TryGetValue(h,out var v))req.Headers.TryAddWithoutValidation(h,v.ToArray());
         if (path == "/v1/messages")
             req.Headers.Add("X-SafeCode-Portable-History", "1");
-        Guid? desktopSession = null;
         string? desktopTurn = null;
         var requestStarted = DateTimeOffset.UtcNow;
-        if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(), out var session))
+        if (desktopSession.HasValue)
         {
-            desktopSession = session;
             desktopTurn = Guid.NewGuid().ToString("N");
             req.Headers.Add(DesktopTurnHeader, desktopTurn);
         }
@@ -455,6 +481,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             using var headerWait=CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             if(path!="/v1/messages")headerWait.CancelAfter(TimeSpan.FromMinutes(11));
             using var res=await SendWithDeviceRecoveryAsync(client,req,connection,ctx.Request.Body,headerWait.Token);
+            if (scopedMode && res.StatusCode == HttpStatusCode.NotFound &&
+                (await GatewayErrorDetailsAsync(res,ctx.RequestAborted)).Message == "Unknown endpoint")
+            {
+                await RelayError(ctx,409,"invalid_request_error","gateway_permission_mode_unsupported",
+                    "此网关版本不支持桌面权限模式，请让管理员在网关设置中更新网关后重试。");
+                return;
+            }
             if(gateway!=null)
             {
                 res.Headers.TryGetValues("X-SafeCode-Gateway-Diagnostic",out var headers);
@@ -474,6 +507,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 {
                     bytes+=count;
                     streamStatus.ObserveSse(buffer.AsSpan(0,count));
+                    planReview?.Observe(buffer.AsSpan(0,count));
                     await ctx.Response.Body.WriteAsync(buffer.AsMemory(0,count),ctx.RequestAborted);
                     await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
                 }
@@ -486,7 +520,15 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             else
             {
                 bytes=res.Content.Headers.ContentLength??0;
-                await res.Content.CopyToAsync(ctx.Response.Body,ctx.RequestAborted);
+                if (planReview != null && res.IsSuccessStatusCode && res.Headers.Contains("X-SafeCode-Plan-Review"))
+                {
+                    var body = await res.Content.ReadFromJsonAsync<JsonObject>(ctx.RequestAborted);
+                    if (body == null) throw new IOException("未能读取计划确认。");
+                    if (body.Remove("safeCodePlanReview",out var review) && review is JsonValue v && v.TryGetValue<string>(out var plan))
+                        planReview.Save(plan);
+                    await ctx.Response.WriteAsJsonAsync(body,cancellationToken:ctx.RequestAborted);
+                }
+                else await res.Content.CopyToAsync(ctx.Response.Body,ctx.RequestAborted);
             }
         }
         catch(Exception e) when(e is HttpRequestException or OperationCanceledException or IOException)
@@ -595,7 +637,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return ctx.Response.WriteAsJsonAsync(new {type="error",error=new {type,code,message}},ctx.RequestAborted);
     }
 
-    private async Task<Relay> Listen(Ticket t,string local,int port,CancellationToken ct,DeviceBinding? device=null,Func<bool>? hostReady=null,DevicePath? devicePath=null)
+    private async Task<Relay> Listen(Ticket t,string local,int port,CancellationToken ct,DeviceBinding? device,Func<bool>? hostReady,DevicePath? devicePath,DesktopWebHistory.SessionModes sessionModes)
     {
         var builder=WebApplication.CreateSlimBuilder(new WebApplicationOptions{Args=[],ContentRootPath=AppContext.BaseDirectory});
         builder.Configuration.Sources.Clear();
@@ -611,7 +653,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             client.DefaultRequestHeaders.Add("X-SafeCode-Device-Proof",device.DeviceProof);
         }
         var connection=new RelayConnection(devicePath,hostReady);
-        app.Run(ctx=>Forward(ctx,client,local,connection));
+        app.Run(ctx=>Forward(ctx,client,local,connection,sessionModes));
         try
         {
             await app.StartAsync(ct);
@@ -622,7 +664,10 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         catch{client.Dispose();await app.DisposeAsync();throw;}
     }
-    internal static void WriteProfileFile(string path,byte[] data,bool overwrite=true)
+    internal static void WriteProfileFile(string path,byte[] data,bool overwrite=true) =>
+        WriteProfileFile(path,data,temp => File.Move(temp,path,overwrite));
+
+    internal static void WriteProfileFile(string path,byte[] data,Action<string> publish)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -631,7 +676,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
             if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
             using(var stream=new FileStream(temp,options)){stream.Write(data);stream.Flush(true);}
-            File.Move(temp,path,overwrite);
+            publish(temp);
         }
         finally{DeleteOptionalFile(temp);}
     }
@@ -1370,15 +1415,17 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             // An already open Claude Code process retains the original loopback
             // URL and bearer after SafeCode exits. Reuse these only for the same Key.
             int resumePort=relay==null&&previous?.Remote==t?previous.Port:0;
+            var historySource=BindHistoryOrganization(t,previous,device!=null);
+            var historyOrganization=DeviceHistoryOrganization(lib,historySource);
+            var sessionModes=new DesktopWebHistory.SessionModes(Path.GetDirectoryName(lib)!,historyOrganization);
             Relay next;
-            try{next=await Listen(t,local,resumePort,ct,device,hostReady,devicePath);}
+            try{next=await Listen(t,local,resumePort,ct,device,hostReady,devicePath,sessionModes);}
             catch(IOException error)when(resumePort!=0&&error.InnerException is AddressInUseException)
             {
                 throw new InvalidOperationException("恢复接入所需的本机端口 "+resumePort+
                     " 已被占用。请先退出占用该端口的程序，再恢复接入。",error);
             }
             Action? undoPolicy=null,undoLegacyPolicy=null;
-            string historyOrganization,historySource;
             bool profileWritten=false,metaWritten=false;
             try
             {
@@ -1389,8 +1436,6 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     ["deploymentMode"]="3p",["disableDeploymentModeChooser"]=true,["deploymentDisplayName"]="SafeCode",
                     ["inferenceModels"]=models,["modelDiscoveryEnabled"]=false,["autoModeEnabled"]=true,
                     ["codeDefaultPermissionMode"]="auto",["inferenceGatewayAutoModeServerChecks"]=false,["chatTabEnabled"]=true};
-                historySource=BindHistoryOrganization(t,previous,device!=null);
-                historyOrganization=DeviceHistoryOrganization(lib,historySource);
                 ApplyHistoryOrganization(profile,historyOrganization);
                 if(classifier!=null)SetClassifier(profile,classifier);
                 if(OperatingSystem.IsWindows())

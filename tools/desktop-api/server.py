@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 from claude_usage import read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
-                             IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
+                             DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
@@ -41,7 +41,7 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 77
+GATEWAY_REVISION = 81
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -418,7 +418,13 @@ class PublicHandler(Handler):
         self.device_failure = None
         self.route_conflict = None
         self.device = None
-        if self.path.partition('?')[0] in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
+        # Older gateways reject these paths before dispatch instead of running a manual turn in Auto.
+        path, separator, query = self.path.partition('?')
+        mode = path.removeprefix('/v1/cloudcli/messages/')
+        self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode == 'native') else None
+        if self.desktop_permission is not None:
+            self.path = MESSAGES_PATH + separator + query
+        elif path in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
         if self.path.partition('?')[0] not in (MESSAGES_PATH, COUNT_TOKENS_PATH):
             return self.handle_public()
@@ -592,6 +598,10 @@ class PublicHandler(Handler):
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
             raise GatewayError('Invalid Messages request',400)
+        if getattr(self, 'desktop_permission', None) is not None:
+            if not options.get('session_header'):
+                raise GatewayError('A Desktop session ID is required for a permission-mode request', 400)
+            options['permission_mode'] = self.desktop_permission
         requested = data.get('model')
         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
         enqueued = time.monotonic()
@@ -601,7 +611,7 @@ class PublicHandler(Handler):
         try:
             stream = options.get('stream')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
-            if manager is not None and manager.cloudcli is not None:
+            if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
                 def authorize_resume(resolved_model):
                     self.verify_admitted_device()
                     self.check_model(resolved_model)

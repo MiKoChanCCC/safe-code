@@ -710,7 +710,7 @@ class SafeCodeApiTest(unittest.TestCase):
                             with self.assertRaises(BlockingIOError):
                                 screen.recv(1)
                     finally:
-                        screen.shutdown(socket.SHUT_WR)
+                        screen.close()
 
     def test_claude_usage_reads_interactive_slash_command_only(self):
         cli = self.root/'.local/bin/claude'
@@ -1321,7 +1321,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     self.assertEqual(reopened.manage({'action':'list'})['concurrency'], 2)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key)[0],403)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key,extra_headers=desktop_headers)[0],200)
-                for path in ('/v1/messages', '/v1/cloudcli/messages', counter_path, '/v1/cloudcli/messages/count_tokens'):
+                for path in ('/v1/messages', '/v1/cloudcli/messages', counter_path, '/v1/cloudcli/messages/count_tokens',
+                             *(f'/v1/cloudcli/messages/{mode}' for mode in (*server.DESKTOP_PERMISSION_MODES, 'native'))):
                     for headers in ({}, desktop_headers, {**desktop_headers, 'X-SafeCode-Device':'ssh-'+'a'*20}):
                         status, body = request('POST', path, legacy_key, '{}', headers)
                         self.assertEqual((status, json.loads(body)['error']['code']), (403, 'device_pairing_required'))

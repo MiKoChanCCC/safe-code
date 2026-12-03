@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.39"
+private let safeCodeVersion = "0.4.40"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -434,6 +434,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             if hasDesktopKey && (op=="desktopKey.disable" || args["interactive"] as? Bool == true) {
                 withUnlockedSecrets(replyID:id,diagnostic:op=="desktopKey.disable" ? .desktopKeyDisable : .desktopKeyRestore){self.request(op,args,completion:$0)}
             }else{send(body)}
+        case "claudeDesktop.language":
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").contains { !$0.isTerminated }
+            let resources = installedClaudeDesktop().flatMap { Bundle(url: $0)?.resourceURL }
+            request(op, ["action": args["action"] as? String ?? "status", "running": running,
+                         "resources": resources?.path ?? ""]) { self.answer(id, with: $0) }
         case "claudeDesktop.open","claudeDesktop.reopen":
             openClaudeDesktop(replyID:id,restart:op=="claudeDesktop.reopen")
         case "secrets.initialize":answer(id,error:"仅原生客户端可解锁本机数据。")
@@ -581,13 +586,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             active.makeFirstResponder(web)
         }
     }
+    private func installedClaudeDesktop() -> URL? {
+        let bundleID="com.anthropic.claudefordesktop"
+        let candidates=[NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID),
+                        URL(fileURLWithPath:"/Applications/Claude.app"),
+                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Claude.app")]
+        return candidates.compactMap({$0}).first(where:{Bundle(url:$0)?.bundleIdentifier==bundleID})
+    }
+
     private func openClaudeDesktop(replyID id:String,restart:Bool) {
         let bundleID="com.anthropic.claudefordesktop"
         let workspace=NSWorkspace.shared
-        let candidates=[workspace.urlForApplication(withBundleIdentifier:bundleID),
-                        URL(fileURLWithPath:"/Applications/Claude.app"),
-                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Claude.app")]
-        guard let url=candidates.compactMap({$0}).first(where:{Bundle(url:$0)?.bundleIdentifier==bundleID}) else {
+        guard let url=installedClaudeDesktop() else {
             let download=URL(string:"https://claude.com/download")!
             if workspace.open(download) {
                 answer(id,["installationRequired":true,"message":"未找到 Claude Desktop，已打开官方下载页。安装后请回到 SafeCode 再次打开。"])
@@ -1014,7 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in self?.runSmoke()}
     }
     private func saveSmokeScreenshot(_ name: String, replyID: String) {
-        let views=["notice","login","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","gateway-child","status","status-key"]
+        let views=["notice","login","api-language","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","gateway-child","status","status-key"]
         guard let output=smokeOutput, views.contains(name) ||
             (name.hasPrefix("dialog-") && name.count <= 48 && name.utf8.allSatisfy { $0 == 45 || (97...122).contains($0) }) else {
             answer(replyID,error:"Invalid smoke screenshot name");return
@@ -1066,6 +1076,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     private func runSmoke() {
+        let languageProfile=directory.appendingPathComponent("Claude-3p",isDirectory:true)
+        let languageConfig=languageProfile.appendingPathComponent("config.json")
+        let seedLanguage = !FileManager.default.fileExists(atPath:languageConfig.path)
+        if seedLanguage {
+            do {
+                try FileManager.default.createDirectory(at:languageProfile,withIntermediateDirectories:true)
+                try Data(#"{"locale":"fr-FR","smoke":true}"#.utf8).write(to:languageConfig,options:.withoutOverwriting)
+            } catch {fail(error.localizedDescription);quit();return}
+        }
         window.performClose(nil)
         guard !window.isVisible, !shutdownPending, backend?.isRunning == true, let button = statusItem.button else {
             fail("关闭主窗口后未保留菜单栏或后台核心。"); quit(); return
@@ -1095,6 +1114,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           return state.id===id&&state.count===count&&state.native===(count>0)&&state.visible &&
             (!id||document.querySelector('#'+id).classList.contains('native-dialog-front'));
         },id||'main window');
+        showScreen('api');
+        await waitFor(()=>innerWidth===660,'API window width');
+        const language=document.querySelector('#api-client-language');
+        if(!language.previousElementSibling.matches('[data-open-services]')||!language.getClientRects().length)
+          throw Error('Missing language action beside updates');
+        if(capture)await rpc('window.smoke.screenshot',{name:'api-language'});
+        const scope=await rpc('claudeDesktop.language',{action:'status'});
+        const languageDialog=async()=>{
+          language.click();await waitPanel('app-message-dialog',1);
+          if(document.querySelector('#app-message-title').textContent!=='客户端汉化')throw Error('Wrong language dialog');
+        };
+        await languageDialog();
+        if(capture)await rpc('window.smoke.screenshot',{name:'dialog-client-language'});
+        await rpc('window.smoke.closeDialog');await waitPanel('',0);
+        if((await rpc('claudeDesktop.language',{action:'status'})).managed!==scope.managed)
+          throw Error('Closing the language dialog changed the profile');
+        const testLanguage=seedLanguage&&scope.menuAvailable&&!scope.managed;
+        if(testLanguage){
+          for(const [button,success,managed] of [['启用中文菜单','已启用',true],['恢复原语言','已撤销',false]]){
+            await waitFor(()=>!language.disabled,'language button');
+            await languageDialog();
+            const confirm=document.querySelector('#app-message-confirm');
+            if(confirm.textContent!==button)throw Error('Incorrect language confirmation');
+            if(capture&&!managed)await rpc('window.smoke.screenshot',{name:'dialog-client-language-restore'});
+            confirm.click();
+            await waitFor(()=>document.querySelector('#app-message-body').textContent.includes(success),'language result');
+            confirm.click();await waitPanel('',0);
+            const current=await rpc('claudeDesktop.language',{action:'status'});
+            if(current.managed!==managed||current.chineseMenus!==managed)throw Error('Language state was not applied');
+          }
+        }
         showScreen('login');
         await waitFor(()=>innerWidth===360,'login window width');
         const homeLinks=[...document.querySelectorAll('#login-screen .resource-link')];
@@ -1290,9 +1340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
-        web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots],in:nil,in:.page){[weak self] result in
+        web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots,"seedLanguage":seedLanguage],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}
             switch result {
             case .success(let value):

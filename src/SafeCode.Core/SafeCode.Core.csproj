@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup><PackageReference Include="SSH.NET" Version="2026.0.0" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../../third_party/claude-desktop-zh-cn/frontend-zh-CN.json.gz" LogicalName="SafeCode.ClientLanguage.zh-Hans.gz" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="Remote/*.py" /><EmbeddedResource Include="Remote/*.zip" /></ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../tools/desktop-api/*.py;../../tools/desktop-api/install.sh"

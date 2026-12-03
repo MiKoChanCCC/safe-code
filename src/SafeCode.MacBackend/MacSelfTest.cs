@@ -13,6 +13,73 @@ using Microsoft.Extensions.Logging;
 namespace SafeCode.Desktop;
 internal static class MacSelfTest
 {
+    private static void CheckSplitSessionDirectories()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var profile = Path.Combine(root,"package-cache");
+            var native = Path.Combine(root,"native-data");
+            Directory.CreateDirectory(Path.Combine(profile,"configLibrary"));
+            Directory.CreateDirectory(native);
+            var first = Guid.NewGuid();
+            var second = Guid.NewGuid();
+            void SetAccount(string directory, Guid id) => File.WriteAllText(Path.Combine(directory,"config.json"),
+                JsonSerializer.Serialize(new { lastKnownAccountUuid = id }));
+            SetAccount(native,first);
+            string? Locate() => DesktopWebHistory.FindAccountRoot(profile,native,profile);
+            if (Locate() != Path.Combine(native,"claude-code-sessions",first.ToString("D")))
+                throw new Exception("找不到与托管配置分开存储的 Desktop 会话。");
+            SetAccount(profile,second);
+            if (Locate() != Path.Combine(profile,"claude-code-sessions",second.ToString("D")))
+                throw new Exception("未保留当前目录中的已登录账户。");
+        }
+        finally { Directory.Delete(root,true); }
+    }
+
+    private static void CheckNativePlanPreview()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var config = Path.Combine(root,".claude");
+            var cwd = Path.Combine(root,"sample");
+            var state = Path.Combine(root,"SafeCode");
+            var uuid = Guid.NewGuid();
+            const string slug = "sample-review";
+            var folder = Path.Combine(config,"projects",System.Text.RegularExpressions.Regex.Replace(cwd,@"[^A-Za-z0-9]","-"));
+            Directory.CreateDirectory(folder);
+            var transcript = Path.Combine(folder,uuid+".jsonl");
+            var target = Path.Combine(config,"plans",slug+".md");
+            void Record(string path,bool subAgent=false) => File.WriteAllText(transcript,JsonSerializer.Serialize(new {
+                type="attachment",sessionId=uuid,cwd,slug,attachment=new {type="plan_mode",planFilePath=path,isSubAgent=subAgent}
+            })+"\n");
+            bool Save(string text) => DesktopPlanReview.SaveNativePlan(config,cwd,uuid,state,Encoding.UTF8.GetBytes(text));
+            Record(Path.Combine(root,"elsewhere.md"));
+            if (Save("unrelated")) throw new Exception("接受了不属于本地计划目录的路径。");
+            Record(target,true);
+            if (Save("subagent")) throw new Exception("子任务计划覆盖了主会话。");
+            Record(target);
+            const string initial = "先读取样例。";
+            if (!Save(initial) || File.ReadAllText(target)!=initial) throw new Exception("未写入本机计划预览。");
+            using (var previous = new StreamReader(new FileStream(target,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)))
+            {
+                if (!Save("修订后的说明") || !Save("修订后的说明") || File.ReadAllText(target)!="修订后的说明" ||
+                    previous.ReadToEnd()!=initial)
+                    throw new Exception("计划修订或重放失败。");
+            }
+            File.WriteAllText(target,"本机修改");
+            if (Save("远端修订") || File.ReadAllText(target)!="本机修改") throw new Exception("覆盖了本机修改。");
+            File.Delete(target);
+            var other = Path.Combine(root,"other.md");
+            File.WriteAllText(other,"保留");
+            File.CreateSymbolicLink(target,other);
+            if (Save("换目标") || File.ReadAllText(other)!="保留") throw new Exception("计划预览跟随了符号链接。");
+        }
+        finally { Directory.Delete(root,true); }
+    }
+
+
     private static void CheckSavedLoginProfiles()
     {
         string directory = Directory.CreateTempSubdirectory().FullName;
@@ -50,6 +117,9 @@ internal static class MacSelfTest
         if(!LocalSecrets.Unprotect(cipher).SequenceEqual(plain))throw new Exception("加密保存往返失败。");
         cipher[^1]^=1;try{LocalSecrets.Unprotect(cipher);throw new Exception("接受了被改写的密文。");}catch(CryptographicException){}
         CheckSavedLoginProfiles();
+        CheckSplitSessionDirectories();
+        CheckNativePlanPreview();
+        ClaudeDesktopLanguageChecks.Run();
         if(MacClients.Quote("a'b")!="'a'\\''b'")throw new Exception("Shell 参数转义失败。");
         string Feed(string suffix)=>JsonSerializer.Serialize(new{tag_name="Beta-0.4.4.2",draft=false,prerelease=true,assets=new[]{new{name="SafeCode-Beta-0.4.4.2-"+suffix,browser_download_url="https://github.com/Muchuaner/safe-code/releases/download/Beta-0.4.4.2/SafeCode-Beta-0.4.4.2-"+suffix,digest="sha256:"+new string('a',64),size=123}}});
         using(var win=JsonDocument.Parse(Feed("Setup-x64.exe")))if(ClientServices.ParseRelease(win.RootElement,"Beta-0.4.4.1","macOS-arm64.dmg").CanInstall)throw new Exception("Mac 更新误选 Windows 安装包。");
@@ -339,9 +409,9 @@ internal static class MacSelfTest
         var frames = File.ReadLines(staged).Select(row=>JsonNode.Parse(row)!).ToArray();
         var updated = JsonNode.Parse(File.ReadAllText(meta))!;
         if (frames.Length != 2 || (string?)frames[1]["uuid"] != assistant ||
-            (string?)frames[1]["parentUuid"] != user || (string?)updated["permissionMode"] != "auto" ||
+            (string?)frames[1]["parentUuid"] != user || (string?)updated["permissionMode"] != "default" ||
             (int?)updated["completedTurns"] != 3)
-            throw new Exception("历史更新未保留原消息、会话信息及 Auto 权限模式。");
+            throw new Exception("历史更新未保留原消息、会话信息及手动权限模式。");
         Console.WriteLine("MAC_MIRRORED_HISTORY_HIDES_TOOLS_AND_PRESERVES_TURNS_OK");
     }
 
@@ -484,6 +554,21 @@ internal static class MacSelfTest
         if(fixture.Downloads!=1 || Directory.GetFiles(userData,"*.jsonl",SearchOption.AllDirectories).Length!=1)
             throw new Exception("冷启动未复用缓存或错误导入了会话。");
         var sessionRoot=Path.Combine(userData,"claude-code-sessions",account,organization);
+        var imported=Directory.GetFiles(sessionRoot,"local_*.json").Single();
+        var local=JsonNode.Parse(File.ReadAllBytes(imported))!.AsObject();
+        if((string?)local["permissionMode"]!="auto") throw new Exception("新同步的网页会话未默认使用 Auto。");
+        local["permissionMode"]="plan";
+        DesktopKeyAccess.WriteProfileFile(imported,JsonSerializer.SerializeToUtf8Bytes(local));
+        async Task SyncAndCheckPlan()
+        {
+            await DesktopWebHistory.SyncAsync(client,userData,data,organization,"claude-fixture",CancellationToken.None,LocalSecrets.Unprotect);
+            if((string?)JsonNode.Parse(File.ReadAllBytes(imported))!["permissionMode"]!="plan")
+                throw new Exception("同步覆盖了用户选择的计划模式。");
+        }
+        await SyncAndCheckPlan();
+        fixture.Updated++;
+        await Fetch();
+        await SyncAndCheckPlan();
         // A cold launch with no pending replies must ignore unrelated metadata still being written.
         File.WriteAllText(Path.Combine(sessionRoot,"local_incomplete.json"),"{");
         await DesktopWebHistory.SyncFollowupsAsync(client,userData,organization,CancellationToken.None);
@@ -500,6 +585,7 @@ internal static class MacSelfTest
             session=Guid.NewGuid().ToString("D"), busy=Guid.NewGuid().ToString("D"), busyScope=Guid.NewGuid().ToString("D");
         internal bool Developer = true;
         internal int Downloads;
+        internal long Updated=1700000000000;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
@@ -509,7 +595,7 @@ internal static class MacSelfTest
             if(path=="/v1/desktop-followups") result=new {scopes=Array.Empty<string>()};
             else if(path=="/v1/desktop-history")
             {
-                var sessions=new[]{new {id=session,scope,title="Fixture",updated=1700000000000,count=1},
+                var sessions=new[]{new {id=session,scope,title="Fixture",updated=Updated,count=1},
                     new {id=busy,scope=busyScope,title="Busy",updated=1700000000001,count=1}};
                 result=new {developer=Developer,deferredSessions=new[]{busy},
                     projects=new[]{new {id=project,name="Fixture",sessions=prefetch?sessions:sessions[..1]}}};
@@ -631,6 +717,12 @@ internal static class MacSelfTest
                 : Results.Json(new {data=new[]{new {id=model}}}));
         gateway.MapGet("/v1/models",()=>new {data=new[]{new {id="claude-fixture"}}});
         gateway.MapPost("/v1/cloudcli/messages", () => Results.StatusCode(503));
+        var modeRequests=new System.Collections.Concurrent.ConcurrentQueue<string>();
+        gateway.MapPost("/v1/cloudcli/messages/{mode}", (string mode) =>
+        {
+            modeRequests.Enqueue(mode);
+            return mode=="dontAsk" ? Results.NotFound(new {error=new {message="Unknown endpoint"}}) : Results.Ok();
+        });
         bool confirmRevoke=false;
         int revokeAttempts=0;
         gateway.MapPost("/v1/device-control",async (HttpRequest request) =>
@@ -722,6 +814,34 @@ internal static class MacSelfTest
                 if ((int)failure.StatusCode != 503 || !access.ConnectionStatus.GatewayConnected)
                     throw new Exception("聊天失败影响了网关连通状态。");
             }
+            File.WriteAllText(Path.Combine(directory,"config.json"),JsonSerializer.Serialize(new {lastKnownAccountUuid=Guid.NewGuid()}));
+            var sessionRoot=Directory.CreateDirectory(DesktopWebHistory.SessionRoot(directory,firstHistory)!).FullName;
+            var cliId=Guid.NewGuid();
+            var sessionFile=Path.Combine(sessionRoot,"local_"+Guid.NewGuid()+".json");
+            File.WriteAllText(Path.Combine(sessionRoot,"local_incomplete.json"),"{");
+            using (var client=new HttpClient {BaseAddress=endpoint})
+            {
+                client.DefaultRequestHeaders.Authorization=new("Bearer",bearer);
+                client.DefaultRequestHeaders.Add("x-claude-code-session-id",cliId.ToString("D"));
+                async Task CheckStatus(int expected)
+                {
+                    using var result=await client.PostAsync("/v1/messages",new StringContent("{}"),deadline.Token);
+                    if((int)result.StatusCode!=expected)
+                        throw new Exception($"桌面权限模式转发返回 {(int)result.StatusCode}，预期 {expected}。");
+                }
+                foreach (var mode in new[]{"default","plan","acceptEdits","dontAsk","auto","unsupported"})
+                {
+                    DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=cliId,permissionMode=mode}));
+                    await CheckStatus(mode switch {"dontAsk"=>409,"auto"=>503,"unsupported"=>400,_=>200});
+                }
+                File.WriteAllText(sessionFile,"{");
+                await CheckStatus(409);
+                File.Delete(sessionFile);
+                await CheckStatus(200);
+            }
+            if(!modeRequests.SequenceEqual(new[]{"default","plan","acceptEdits","dontAsk","native"}))
+                throw new Exception("同一会话切换权限时发送到了错误的网关入口。");
+            Console.WriteLine("MAC_SESSION_MODE_SWITCH_AND_OLD_GATEWAY_OK");
             Console.WriteLine("MAC_GATEWAY_PINNED_TLS_WITHOUT_CHAT_OK");
             await DesktopKeyAccess.CheckLaunchRouteAsync(endpoint.Port,bearer,deadline.Token);
             await access.StopAsync();

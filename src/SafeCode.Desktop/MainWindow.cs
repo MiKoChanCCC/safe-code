@@ -706,6 +706,7 @@ public sealed class MainWindow : Window
                 gateway.Closed+=(_,_)=>gatewayWindow=null;
                 gateway.Show();
                 return true;
+            case "claudeDesktop.language": return await WindowsClaudeDesktop.LanguageAsync(KeyAccess, dataDirectory, Read("action","status"), lifetime.Token);
             case "claudeDesktop.reopen": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,true,lifetime.Token);
             case "claudeDesktop.open": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,false,lifetime.Token);
             case "codex.open": return WindowsClients.OpenCodex();

@@ -98,8 +98,8 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
         if self.path.startswith('/api/projects/') and '/sessions?' in self.path:
             self.send_json({'sessions': self.server.history_index_rows, 'sessionMeta': {'hasMore': False}})
             return
-        if self.path == '/api/projects?skipSync=1&sessionsLimit=1':
-            self.send_json(self.server.projects)
+        if self.path in ('/api/projects?skipSync=1&sessionsLimit=1','/api/projects?sessionsLimit=0'):
+            self.send_json(getattr(self.server, 'projects', []))
             return
         existing = getattr(self.server, 'existing_session', {'sessionId': CLOUD_SESSION})
         if self.path == f'/api/providers/sessions/{existing["sessionId"]}':
@@ -346,7 +346,7 @@ class CloudCLIStreamTests(unittest.TestCase):
             self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
             self.assertGreater(clock, 1800)
             review = gateway.CloudCliSocketEvents(Socket(None, frames), CLOUD_SESSION, clock - 1)
-            with self.assertRaisesRegex(gateway.CloudCliError, 'prompt review timed out'):
+            with self.assertRaisesRegex(gateway.CloudCliError, 'text-only request timed out'):
                 next(gateway.cloudcli_events(review, gateway.CloudCliProgress(None, None)))
 
     def test_websocket_waits_for_confirmed_native_queue_before_first_provider_event(self):
@@ -587,12 +587,14 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3):
+    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3, plan_review=None):
         headers = {'Authorization': f'Bearer {token}', 'x-claude-code-session-id': session or self.session}
         if beta:
             headers['anthropic-beta'] = beta
         if diagnostic is not None:
             headers['X-SafeCode-Diagnostics'] = '1'
+        if plan_review is not None:
+            headers['X-SafeCode-Plan-Review'] = '1'
         with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=timeout)) as conn:
             if payload is None:
                 conn.request('GET', path, headers=headers)
@@ -601,6 +603,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
                              headers={**headers, 'Content-Type': 'application/json'})
             response = conn.getresponse()
             raw = response.read().decode()
+            if plan_review is not None:
+                plan_review['header'] = response.getheader('X-SafeCode-Plan-Review')
+                plan_review['comments'] = [base64.b64decode(line.split(' ', 2)[2]).decode() for line in raw.splitlines()
+                                           if line.startswith(': safecode-plan-v1 ')]
+                plan_review['review_before_tool'] = raw.find(': safecode-plan-v1 ') < raw.find('"tool_use"')
             if diagnostic is not None and response.getheader(gateway.DIAGNOSTIC_HEADER):
                 diagnostic.update(json.loads(response.getheader(gateway.DIAGNOSTIC_HEADER)))
             if response.getheader('Content-Type') == 'text/event-stream':
@@ -3195,10 +3202,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('正在执行工具操作'), 1)
         for expected in ('Earlier context was trimmed.', 'Provider setup complete', '/compact', 'Compaction started',
                          'Command output', 'Sample workflow finished', '工具调用 2 次', '后台任务 1 项', '其中 1 项操作未成功', '125 / 1,000',
-                         'different_new_event'):
+                         'different_new_event', 'Sample file output', 'fixture agent'):
             self.assertIn(expected, visible)
-        for detail in ('Sample subagent thought', 'sample.txt', 'Sample file output', 'Sample agent answer',
-                       'Another partial child reply', 'fixture agent',
+        for detail in ('Sample subagent thought', 'sample.txt', 'Sample agent answer',
+                       'Another partial child reply',
                        'Fixture opaque payload', 'opaque-fixture-image'):
             self.assertNotIn(detail, visible)
         self.cloud.reply = (200, cloud_turn('Follow-up reply'))
@@ -3207,6 +3214,231 @@ class CloudCLIGatewayTests(unittest.TestCase):
             {'role': 'user', 'content': 'Follow up.'},
         ]))[0], 200)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+
+    def test_nested_results_follow_their_agent_and_do_not_expose_terminal_output(self):
+        progress = gateway.CloudCliProgress(None, None)
+        def tool(name, ident, parent=None, **data):
+            progress.feed(dict(kind='tool_use', toolName=name, toolId=ident, parentToolUseId=parent, toolInput=data))
+        def result(ident, value, parent=None):
+            progress.feed(dict(kind='tool_result', toolId=ident, parentToolUseId=parent, content=value))
+        tool('Agent', 'alpha', description='Read sample A')
+        tool('Agent', 'beta', description='Read sample B')
+        tool('Read', 'a1', 'alpha')
+        tool('Read', 'b1', 'beta')
+        tool('Bash', 'a2', 'alpha', command='secret cmd')
+        result('a1', 'wrong sibling', 'beta')
+        result('b1', 'output B')
+        result('a1', 'output A', 'alpha')
+        result('a1', 'duplicate', 'alpha')
+        result('a2', 'secret stdout')
+        for ident in ('t1', 't2'):
+            progress.feed(dict(kind='task_started', taskId=ident, description='Same label', parentToolUseId='alpha'))
+            progress.feed(dict(kind='task_notification', taskId=ident, status='completed'))
+            progress.feed(dict(kind='task_status', taskId=ident, event='progress', status='running'))
+        visible = progress.finish()[0]['text']
+        for text in ('Read sample A','Read sample B','output A','output B','t1','t2'):
+            self.assertIn(text, visible)
+        for text in ('secret cmd','secret stdout','wrong sibling','duplicate'):
+            self.assertNotIn(text, visible)
+        self.assertEqual(visible.count('output A'), 1)
+        self.assertEqual(progress.tasks, {'t1':'completed','t2':'completed'})
+
+    def test_native_side_question_isolated_metered_and_deduplicated(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.project_session_ids = iter(['side-session-fixture'])
+        original = conversation('Remember sample A.')
+        self.cloud.reply = (200, cloud_turn('Original reply'))
+        status, main = self.request(original)
+        self.assertEqual(status, 200)
+        marker = gateway.SIDE_QUESTION_PREFIX+' You have NO tools available.</system-reminder>'
+        side = conversation('', messages=[*original['messages'], {'role':'assistant','content':[
+            *main['content'], {'type':'thinking','thinking':'private reasoning'}]},
+            {'role':'user','content':[{'type':'image','source':{'data':'private image'}},
+                {'type':'text','text':marker}, {'type':'text','text':'What was the label?'}]},
+            {'role':'system','content':'native trailing metadata'}])
+        self.assertIsNone(gateway.desktop_side_question(conversation('/btw quoted '+marker)))
+        self.assertIsNone(gateway.desktop_side_question(conversation([{'type':'text','text':'Quote '+marker}])))
+        self.assertEqual(gateway.desktop_side_question(side), (1,'What was the label?'))
+        with self.assertRaises(gateway.CloudCliError):
+            gateway.desktop_side_question(conversation([{'type':'text','text':marker}]))
+        actions = []
+        events = [{**ev,'sessionId':'side-session-fixture'} for ev in cloud_turn('Answer A') if ev.get('type')!='session-id']
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *args, **kwargs: ChatSocketFixture(actions.append, events), OSError)), patch.object(
+                    self.manager, 'count_usage', wraps=self.manager.count_usage) as meter:
+            status, reply = self.request(side)
+            self.assertEqual((status,reply.get('content')), (200,[{'type':'text','text':'Answer A'}]), reply)
+            self.assertEqual(self.request(side), (200,reply))
+            self.assertEqual(meter.call_count, 1)
+        send, = actions
+        self.assertEqual(send['sessionId'], 'side-session-fixture')
+        self.assertEqual(send['options']['permissionMode'], 'dontAsk')
+        self.assertEqual(send['options']['toolsSettings']['disallowedTools'], ['*'])
+        for text in ('What was the label?','Remember sample A','Original reply'):
+            self.assertIn(text, send['content'])
+        for text in ('private reasoning','private image',marker):
+            self.assertNotIn(text, send['content'])
+        self.assertEqual(self.cloud.deleted_sessions, ['/api/providers/sessions/side-session-fixture',
+                              '/api/providers/sessions/side-session-fixture?force=true&deletedFromDisk=true'])
+        with closing(sqlite3.connect(self.manager.cloudcli.path)) as db:
+            receipts = db.execute('SELECT scope FROM requests WHERE identity LIKE ?', ('side:%',)).fetchall()
+        self.assertEqual(len(receipts), 1)
+        self.assertTrue(receipts[0][0].startswith('side:'))
+        self.cloud.reply = (200, cloud_turn('Next main reply'))
+        status, _ = self.request(conversation('', messages=[*original['messages'],
+            {'role':'assistant','content':main['content']}, {'role':'user','content':'Continue original'}]))
+        self.assertEqual(status,200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+
+    def test_side_cleanup_recovers_an_interrupted_indexing_request(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        paths = []
+        def offline(method,path,**options):
+            paths.append((method,path))
+            raise gateway.CloudCliError('temporary outage',503)
+        with closing(sqlite3.connect(backend.path)) as db:
+            with db:
+                db.executemany('INSERT INTO side_sessions VALUES (?,?,0)',
+                               [(backend.identity,'own-side'),('other-upstream','other-session')])
+            with patch.object(backend,'web_request',side_effect=offline):
+                backend.remove_side_session(db,'own-side')
+            self.assertEqual(db.execute('SELECT count(*) FROM side_sessions').fetchone()[0],2)
+            self.assertFalse(any(method=='DELETE' for method,_ in paths))
+            with patch.object(backend,'web_request',return_value={}) as web:
+                backend.remove_side_session(db,'own-side')
+            self.assertEqual([c.args[0] for c in web.call_args_list],['GET','DELETE'])
+            self.assertEqual(db.execute('SELECT session FROM side_sessions').fetchall(),[('other-session',)])
+
+    def test_mcp_form_keeps_field_types_and_requires_the_original_choices(self):
+        event = {'sessionId':CLOUD_SESSION,'requestId':'mcp-choice','toolName':'McpElicitation',
+                 'input':{'serverName':'Sample','message':'Select test options','requestedSchema':{'type':'object',
+                     'properties':{'on':{'type':'boolean'},'color':{'type':'string','oneOf':[
+                         {'const':'b','title':'Blue'},{'const':'g','title':'Green'}]},
+                         'extra':{'type':'boolean'}},'required':['on','color']}}}
+        def parse():
+            return gateway.CloudCliApproval.read(event,CLOUD_SESSION,{'AskUserQuestion'},None)
+        card = parse()
+        decision = {'type':'chat.permission-response','requestId':'mcp-choice','allow':False}
+        values = {'on':'否','color':'Blue','extra':'不填写',card.form.consent:'提交'}
+        sent = card.form.decision(values, decision)
+        self.assertIs(sent['updatedInput']['content']['on'], False)
+        self.assertEqual(sent['updatedInput']['content'], {'on':False,'color':'b'})
+        self.assertFalse(card.form.decision({**values,card.form.consent:'拒绝'},decision)['allow'])
+        with self.assertRaises(gateway.CloudCliError):
+            card.form.decision({**values,'color':'Unlisted'},decision)
+        self.assertIsNone(gateway.CloudCliApproval.read(event,CLOUD_SESSION,set(),None))
+        for fields in ({'mode':'url','url':'https://example.invalid/auth'},
+                       {'requestedSchema':{'type':'object','properties':{'free':{'type':'string'}}}}):
+            event['input'].update(fields)
+            card = parse()
+            self.assertFalse(card.form.fields)
+            self.assertIsNone(card.form.decision({card.form.consent:'等待网页处理'},decision))
+            self.assertFalse(card.form.decision({card.form.consent:'拒绝'},decision)['allow'])
+            with self.assertRaises(gateway.CloudCliError):
+                card.form.decision({card.form.consent:'提交'},decision)
+
+
+    def test_desktop_mcp_card_continues_its_original_run_or_waits_for_the_web(self):
+        self.enable_cloudcli_web_fixture()
+        for via_web in (False, True):
+            with self.subTest(via_web=via_web):
+                session = str(uuid.uuid4())
+                commands = []
+                schema = {'type':'object','properties':{'sample':{'type':'string'} if via_web else {'type':'boolean'}},
+                          'required':['sample']}
+                original = {'serverName':'QA','message':'Choose a sample','mode':'form','requestedSchema':schema}
+                pending = {'sessionId':CLOUD_SESSION,'requestId':'mcp-test','toolName':'McpElicitation','input':original}
+                def events():
+                    yield {'kind':'permission_request',**pending}
+                    yield {'kind':'permission_resolved','sessionId':CLOUD_SESSION,'requestId':'mcp-test'}
+                    yield {'kind':'text','role':'assistant','sessionId':CLOUD_SESSION,'content':'Done.'}
+                    yield {'kind':'complete','exitCode':0,'sessionId':CLOUD_SESSION}
+                def connect(*unused, timeout, **kwargs):
+                    subscription = [{'kind':'chat_subscribed','sessionId':CLOUD_SESSION,'isProcessing':True,
+                                     'pendingPermissions':[pending]}]
+                    return ChatSocketFixture(commands.append,events() if timeout==90 else subscription)
+                with patch.object(gateway,'cloudcli_websocket',return_value=(connect,OSError)):
+                    payload = conversation('Request '+session,tools=[{'name':'AskUserQuestion','input_schema':{'type':'object'}}])
+                    status, reply = self.request(payload,session=session)
+                    self.assertEqual((status,reply.get('stop_reason')),(200,'tool_use'),reply)
+                    self.assertFalse(commands[0]['options']['unattended'])
+                    card = reply['content'][-1]
+                    questions = card['input']['questions']
+                    choices = ['等待网页处理'] if via_web else ['否','提交']
+                    def submit(labels):
+                        answers = ', '.join('"'+item['question']+'"="'+answer+'"' for item,answer in zip(questions,labels))
+                        result = {'type':'tool_result','tool_use_id':card['id'],
+                                  'content':'Your questions have been answered: '+answers+'. You can now continue with these answers in mind.'}
+                        return self.request({**payload,'messages':[*payload['messages'],
+                            {'role':'assistant','content':reply['content']},{'role':'user','content':[result]}]},session=session)
+                    status, final = submit(choices)
+                    self.assertEqual((status,final.get('stop_reason')), (200,'end_turn'), final)
+                    sent = [x for x in commands if x['type']=='chat.permission-response']
+                    self.assertEqual(sent, [] if via_web else [{'type':'chat.permission-response','requestId':'mcp-test',
+                                      'allow':True,'updatedInput':{'content':{'sample':False}}}])
+
+
+
+    def test_skipped_mcp_form_routes_queued_text_and_retry_to_same_session(self):
+        self.enable_cloudcli_web_fixture()
+        for bare_first in (False, True):
+            with self.subTest(bare_first=bare_first):
+                scope = str(uuid.uuid4())
+                sent = []
+                original = {'mode':'form','serverName':'QA','message':'Choose',
+                            'requestedSchema':{'type':'object','properties':{'keep':{'type':'boolean'}},'required':['keep']}}
+                pending = {'sessionId':CLOUD_SESSION,'requestId':'form-skip','toolName':'McpElicitation','input':original}
+                def dispatch(*unused, timeout, **kwargs):
+                    if timeout != 90:
+                        events = [{'kind':'chat_subscribed','sessionId':CLOUD_SESSION,'isProcessing':True,
+                                   'pendingPermissions':[pending]}]
+                    elif not sent:
+                        events = [{'kind':'permission_request',**pending},
+                                  {'kind':'permission_resolved','sessionId':CLOUD_SESSION,'requestId':'form-skip'},
+                                  {'kind':'text','role':'assistant','content':'Form ended.','sessionId':CLOUD_SESSION},
+                                  {'kind':'complete','sessionId':CLOUD_SESSION,'exitCode':0}]
+                    else:
+                        events = [{'kind':'text','role':'assistant','content':'Follow-up received.','sessionId':CLOUD_SESSION},
+                                  {'kind':'complete','exitCode':0,'sessionId':CLOUD_SESSION}]
+                    return ChatSocketFixture(sent.append,events)
+                with patch.object(gateway,'cloudcli_websocket',return_value=(dispatch,OSError)):
+                    body = conversation('Ask for a selection.', tools=[{'name':'AskUserQuestion','input_schema':{'type':'object'}}])
+                    status, question = self.request(body,session=scope)
+                    self.assertEqual(status,200,question)
+                    card = question['content'][-1]
+                    labels = ', '.join('"{}"="{}"'.format(q['question'],gateway.CloudCliForm.SKIPPED)
+                                       for q in card['input']['questions'])
+                    answer = {'type':'tool_result','tool_use_id':card['id'],'content':'The user answered: '+labels+
+                              '. Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say.'}
+                    prefix = [*body['messages'], {'role':'assistant','content':question['content']}]
+                    def submit(blocks, session=scope):
+                        return self.request({**body,'messages':[*prefix,{'role':'user','content':blocks}]},session=session)
+                    wrapped = {'type':'text','text':'The user sent a new message while you were working:\nFirst note.\n\n'
+                            'This is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often '
+                            'alongside the next tool result, rather than as a separate conversation turn. '
+                            'Address the message above as you continue this turn.'}
+                    mixed = [answer,wrapped,{'type':'text','text':'Second note.'}]
+                    self.assertEqual(submit(mixed,str(uuid.uuid4()))[0],409)
+                    if bare_first:
+                        self.assertEqual(submit([answer])[0],200)
+                    status, reply = submit(mixed)
+                    self.assertEqual(status,200,reply)
+                    self.assertEqual(submit(mixed),(200,reply))
+                    calls = [event for event in sent if event['type']=='chat.send']
+                    self.assertEqual(len(calls),2,sent)
+                    self.assertEqual(calls[-1]['sessionId'],CLOUD_SESSION)
+                    self.assertEqual(calls[-1]['content'].split('\n\n',1)[0],'First note.\nSecond note.')
+                    history = [*prefix,{'role':'user','content':mixed},{'role':'assistant','content':reply['content']},
+                               {'role':'user','content':'Continue here.'}]
+                    status, follow = self.request({**body,'messages':history},session=scope)
+                    self.assertEqual(status,200,follow)
+                    self.assertEqual([x for x in sent if x['type']=='chat.send'][-1]['sessionId'],CLOUD_SESSION)
+                    controls = [item for item in sent if item['type'] in ('chat.permission-response','chat.abort')]
+                    self.assertEqual(len(controls),1)
+                    self.assertFalse(controls[0].get('allow',False))
+                    self.assertNotIn('updatedInput',controls[0])
+
 
     def enable_cloudcli_web_fixture(self):
         self.config['desktopQuestions'] = {'username': 'fixture-user', 'password': 'fixture-password'}
@@ -3458,6 +3690,16 @@ class CloudCLIGatewayTests(unittest.TestCase):
             status, reply = self.request(payload)
             self.assertEqual(status, 200)
             self.assertEqual(reply['stop_reason'], 'tool_use')
+            self.assertNotIn('_desktop_plan_review', reply)
+            self.assertNotIn('safeCodePlanReview', reply)
+            review = {}
+            self.assertEqual(self.request(payload, plan_review=review)[1]['safeCodePlanReview'], plan)
+            self.assertEqual(review['header'], '1')
+            status, _ = self.request({**payload, 'stream': True}, plan_review=review)
+            self.assertEqual(status, 200)
+            self.assertEqual(review['comments'], [plan])
+            self.assertTrue(review['review_before_tool'])
+            self.assertFalse(accepted.is_set())
             self.assertIn('Last step visible.', reply['content'][0]['text'])
             card = reply['content'][-1]
             self.assertEqual((card['name'], card['input']), ('ExitPlanMode', {'allowedPrompts': []}))
@@ -4095,6 +4337,46 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 self.assertEqual(sent[-1]['options']['permissionMode'], expected)
         self.assertFalse(self.cloud.requests)
 
+    def test_public_session_switches_native_modes_in_place(self):
+        self.enable_cloudcli_web_fixture()
+        folder = self.home/'public-mode-switch'
+        folder.mkdir()
+        manager = public_gateway.PublicManager(folder, self.manager.config)
+        sent = []
+        events = [{'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Done.'},
+                  {'kind': 'complete', 'sessionId': CLOUD_SESSION, 'exitCode': 0}]
+        scope = str(uuid.uuid4())
+        turn = conversation('Initial default mode.')
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *args, **kwargs: ChatSocketFixture(sent.append, events), OSError)):
+            for selected in (None, 'default', 'plan', 'acceptEdits', 'dontAsk', 'auto'):
+                reply = manager.run(turn, session_header=scope, permission_mode=selected)
+                self.assertEqual(sent[-1]['options']['permissionMode'], selected or 'auto')
+                turn['messages'].extend([{'role': 'assistant', 'content': reply['content']},
+                                         {'role': 'user', 'content': 'After '+str(selected)}])
+            self.assertEqual(len({item['sessionId'] for item in sent}), 1)
+            turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'plan'}}]
+            with self.assertRaises(gateway.CloudCliError) as conflict:
+                manager.run(turn, session_header=scope, permission_mode='acceptEdits')
+            self.assertEqual(conflict.exception.status, 409)
+            turn['safeguards'][0]['classifier_context']['permission_mode'] = 'unsupported'
+            with self.assertRaises(gateway.CloudCliError) as invalid:
+                manager.run(turn, session_header=scope)
+            self.assertEqual(invalid.exception.status, 400)
+            self.assertEqual(len(sent), 6)
+            del turn['safeguards']
+            with self.assertRaises(gateway.CloudCliError) as missing:
+                manager.run(turn, session_header=scope, permission_mode='native')
+            self.assertEqual(missing.exception.status, 409)
+            probe = {'model':turn['model'], 'max_tokens':1, 'messages':[{'role':'user','content':'.'}]}
+            for mode in ('native','plan'):
+                self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')
+            self.assertEqual(len(sent), 6)
+            turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
+            manager.run(turn, session_header=scope, permission_mode='native')
+            self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
+        self.assertFalse(self.cloud.requests)
+
     def test_public_auto_requires_web_authorization_and_never_uses_agent_api(self):
         folder = self.home/'public-auto-without-web-account'
         folder.mkdir()
@@ -4109,6 +4391,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     manager.run(request, session_header=session)
                 self.assertEqual((failure.exception.status, failure.exception.error_type), (400, 'invalid_request_error'))
                 self.assertIn('补录 CloudCLI 网页授权', str(failure.exception))
+            for mode in ('default','acceptEdits','dontAsk','plan'):
+                with self.assertRaises(gateway.CloudCliError) as failure:
+                    manager.run(payload, session_header=uuid.uuid4().hex, permission_mode=mode)
+                self.assertEqual(failure.exception.status, 400)
             route.assert_not_called()
         self.assertFalse(self.cloud.requests)
 
@@ -4151,7 +4437,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                  'You can now continue with these answers in mind.')
             self.assertEqual(self.request(payload)[0], 400)
             self.assertEqual(len(commands), 1)
-            answer['content'] = answer['content'].replace('允许所有操作', '允许一次')
+            answer['content'] = (f'The user answered: "{question}"="允许一次". '
+                                 'Read the answers carefully — they may request clarification, changes, or that '
+                                 'you not proceed — and follow what they actually say.')
             status, completed = self.request(payload)
             self.assertEqual(status, 200)
             self.assertEqual(self.request(payload), (200, completed))
