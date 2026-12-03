@@ -524,7 +524,26 @@ internal static class DesktopWebHistory
     // the active account and organization, cache only paths, and reread the choice each turn.
     internal sealed class SessionModes(string userData, string organization)
     {
+        private static readonly int[] ModeWriteRetryMs = [100,250,500,750,1200];
         private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,string> files = new();
+
+        internal async Task<string?> ReadForSendAsync(Guid session, CancellationToken ct)
+        {
+            // Desktop can send the first prompt while its session metadata is still being saved.
+            // Wait for that session's mode before forwarding the original request.
+            foreach (int delay in ModeWriteRetryMs)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (Read(session) is { } mode) return mode;
+                }
+                catch (Exception error) when (error is IOException or JsonException) { }
+                await Task.Delay(delay,ct).ConfigureAwait(false);
+            }
+            ct.ThrowIfCancellationRequested();
+            return Read(session);
+        }
 
         internal string? Read(Guid session)
         {

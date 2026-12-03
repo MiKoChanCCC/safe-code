@@ -827,7 +827,7 @@ internal static class MacSelfTest
                 LocalSecrets.Protect(JsonSerializer.SerializeToUtf8Bytes(
                     new {Remote=first,Local="fixture-local",Port=originalPort,Profile=legacyProfile,Previous=""},json)));
             using var access=new DesktopKeyAccess(directory,LocalSecrets.Protect,LocalSecrets.Unprotect,library);
-            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(40));
             string CurrentHistory()
             {
                 string id=(string)DesktopKeyAccess.ReadProfileMeta(library)["appliedId"]!;
@@ -882,14 +882,27 @@ internal static class MacSelfTest
                     DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=cliId,permissionMode=mode}));
                     await CheckStatus(mode switch {"dontAsk"=>409,"auto"=>503,"unsupported"=>400,_=>200});
                 }
+                File.Delete(sessionFile);
+                var firstRequest=CheckStatus(200);
+                await Task.Delay(450,deadline.Token);
+                DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=cliId,permissionMode="plan"}));
+                await firstRequest;
+                if(modeRequests.Last()!="plan")throw new Exception("新会话模式尚未保存时，首条消息提前发到了网关。");
+
+                File.WriteAllText(sessionFile,"{");
+                var duringWrite=CheckStatus(200);
+                await Task.Delay(450,deadline.Token);
+                DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=cliId,permissionMode="manual"}));
+                await duringWrite;
                 File.WriteAllText(sessionFile,"{");
                 await CheckStatus(409);
                 File.Delete(sessionFile);
                 await CheckStatus(200);
             }
-            if(!modeRequests.SequenceEqual(new[]{"default","plan","acceptEdits","dontAsk","native"}))
+            if(!modeRequests.SequenceEqual(new[]{"default","plan","acceptEdits","dontAsk","plan","default","native"}))
                 throw new Exception("同一会话切换权限时发送到了错误的网关入口。");
             Console.WriteLine("MAC_SESSION_MODE_SWITCH_AND_OLD_GATEWAY_OK");
+            Console.WriteLine("DESKTOP_SESSION_MODE_WAITED_FOR_NEW_AND_INCOMPLETE_RECORDS_OK");
             Console.WriteLine("MAC_GATEWAY_PINNED_TLS_WITHOUT_CHAT_OK");
             await DesktopKeyAccess.CheckLaunchRouteAsync(endpoint.Port,bearer,deadline.Token);
             await access.StopAsync();

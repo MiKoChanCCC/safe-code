@@ -399,7 +399,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
         {
             desktopSession=session;
-            try { selected=sessionModes.Read(session); }
+            try { selected=await sessionModes.ReadForSendAsync(session,ctx.RequestAborted); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
             {
                 await RelayError(ctx,409,"invalid_request_error","session_mode_unavailable",
