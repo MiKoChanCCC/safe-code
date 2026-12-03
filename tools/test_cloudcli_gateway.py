@@ -4252,6 +4252,51 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual([(a['type'], a['sessionId'], a['options']['model']) for a in actions],
                          [('chat.send', CLOUD_SESSION, sonnet), ('chat.send', CLOUD_SESSION, opus)])
 
+    def test_edit_keeps_a_delayed_native_anchor_after_later_turns(self):
+        self.enable_cloudcli_web_fixture()
+        self.manager.cloudcli.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Example Mac',
+                                       'alias': 'desk-mac', 'command': 'ssh desk-mac'}
+        self.cloud.track_history = True
+        first = conversation('Original first prompt', system=desktop_environment('/Users/example/Work'))
+        # The native turn completed before the gateway was able to see its user anchor.
+        with patch.object(self.manager.cloudcli, 'turn_anchor', return_value=None):
+            status, reply = self.request(first)
+        self.assertEqual(status, 200)
+        original = self.cloud.history[0]
+        followup = [*first['messages'], {'role': 'assistant', 'content': reply['content']},
+                    {'role': 'user', 'content': 'Continue once before editing.'}]
+        self.assertEqual(self.request(conversation('unused', messages=followup))[0], 200)
+        self.assertNotEqual(self.cloud.history[-1]['transcriptAnchorId'], original['transcriptAnchorId'])
+
+        actions = []
+        events = [{'kind': 'history_truncated', 'sessionId': CLOUD_SESSION,
+                   'anchorId': original['transcriptAnchorId']},
+                  {'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Updated reply.'},
+                  {'kind': 'complete', 'sessionId': CLOUD_SESSION, 'exitCode': 0}]
+
+        def edit_sent(action):
+            actions.append(action)
+            self.cloud.history[:] = [cloud_user(action['content'])]
+
+        changed = conversation('Replace the first prompt', system=first['system'])
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *a, **kw: ChatSocketFixture(edit_sent, events), OSError)):
+            # A second native row with the same text and dispatch time makes recovery ambiguous.
+            self.cloud.history.insert(1, {**original, 'transcriptAnchorId': str(uuid.uuid4())})
+            self.assertEqual(self.request(changed)[0], 409)
+            self.cloud.history.pop(1)
+            self.cloud.history.append(cloud_user('New message from the web client'))
+            self.assertEqual(self.request(changed)[0], 409)
+            self.cloud.history.pop()
+            self.assertFalse(actions)
+            status, edited = self.request(changed)
+            self.assertEqual(status, 200, edited.get('error'))
+            self.assertEqual(self.request(changed), (200, edited))
+
+        self.assertEqual(len(actions), 1)
+        self.assertEqual((actions[0]['type'], actions[0]['sessionId'], actions[0]['anchorId']),
+                         ('chat.edit-send', CLOUD_SESSION, original['transcriptAnchorId']))
+
     def test_edit_only_rewinds_to_a_verified_anchor_in_the_same_conversation(self):
         self.enable_cloudcli_web_fixture()
         self.manager.cloudcli.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Example Mac',

@@ -2884,6 +2884,9 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS anchor_receipts (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'prefix TEXT NOT NULL, position INTEGER NOT NULL, fingerprint TEXT NOT NULL, '
                        'dispatched INTEGER NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY (scope,session))')
+            db.execute('CREATE TABLE IF NOT EXISTS delayed_edit_anchors (scope TEXT NOT NULL, session TEXT NOT NULL, '
+                       'prefix TEXT NOT NULL, position INTEGER NOT NULL, fingerprint TEXT NOT NULL, '
+                       'dispatched INTEGER NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY (scope,session,prefix,position))')
 
     def verified_model_options(self, *, refresh=False):
         if not self.config.get('desktopQuestions'):
@@ -3855,7 +3858,7 @@ class CloudCliBackend:
         except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
             return None
 
-    def resolve_turn_anchor(self, session, fingerprint, dispatched, ended, *, timeout=12):
+    def resolve_turn_anchor(self, session, fingerprint, dispatched, ended, *, timeout=12, require_tip=True):
         try:
             users = self.history_users(session, since=dispatched, timeout=timeout)
         except CloudCliError:
@@ -3866,9 +3869,9 @@ class CloudCliBackend:
                     and isinstance(row.get('transcriptAnchorId'),str)
                     and CLOUDCLI_SESSION_ID.fullmatch(row['transcriptAnchorId'])
                     and (seen := self.history_timestamp(row)) is not None and dispatched <= seen <= ended}
-        if len(matching) != 1 or users[-1].get('transcriptAnchorId') not in matching:
+        if len(matching) != 1 or (require_tip and users[-1].get('transcriptAnchorId') not in matching):
             return None
-        return users[-1]['transcriptAnchorId']
+        return next(iter(matching))
 
     def turn_anchor(self, progress, session):
         if not self.config.get('desktopQuestions') or not progress.forwarded_text or progress.dispatch_ms is None:
@@ -4507,6 +4510,11 @@ class CloudCliBackend:
     def save_turn_state(db, namespace, session, prefix, progress, anchor):
         now = time.time()
         db.execute('DELETE FROM stopped_before_anchor WHERE scope=? AND session=?',(namespace,session))
+        # The latest receipt tracks the current tip. Retain earlier unresolved
+        # evidence for edits after CloudCLI finishes indexing the original turn.
+        db.execute('INSERT OR REPLACE INTO delayed_edit_anchors '
+                   'SELECT scope,session,prefix,position,fingerprint,dispatched,ended FROM anchor_receipts '
+                   'WHERE scope=? AND session=? AND position<?', (namespace,session,progress.turn_position))
         db.execute('DELETE FROM anchor_receipts WHERE scope=? AND session=?',(namespace,session))
         if anchor is None and progress.forwarded_text and progress.dispatch_ms is not None:
             # CloudCLI can publish its transcript after the final response. Keep
@@ -4521,6 +4529,8 @@ class CloudCliBackend:
             db.execute('INSERT INTO desktop_followups VALUES (?,?,?,NULL)', (namespace,session,progress.followup_cutoff))
         if progress.edit_anchor is not None:
             db.execute('DELETE FROM edit_turns WHERE scope=? AND session=? AND position>=?',
+                       (namespace, session, progress.turn_position))
+            db.execute('DELETE FROM delayed_edit_anchors WHERE scope=? AND session=? AND position>=?',
                        (namespace, session, progress.turn_position))
             db.execute('DELETE FROM workspace_prompts WHERE scope=? AND session=? AND position>=?',
                        (namespace, session, progress.turn_position))
@@ -4664,10 +4674,17 @@ class CloudCliBackend:
                     binding = bindings[0]
                     target = db.execute('SELECT anchor FROM edit_turns WHERE scope=? AND session=? AND prefix=? '
                                         'AND position=?', (namespace, binding[0], prefix, position)).fetchone()
-                    if target:
+                    anchor = target[0] if target else None
+                    if anchor is None:
+                        receipt = db.execute('SELECT fingerprint,dispatched,ended FROM delayed_edit_anchors '
+                                             'WHERE scope=? AND session=? AND prefix=? AND position=?',
+                                             (namespace,binding[0],prefix,position)).fetchone()
+                        if receipt:
+                            anchor = self.resolve_turn_anchor(binding[0], *receipt, timeout=5, require_tip=False)
+                    if anchor:
                         tip = binding[4] or self.recover_tip(db,namespace,binding[0])
                         if tip:
-                            return binding, (target[0],tip)
+                            return binding, (anchor,tip)
                     if binding[4] is None:
                         receipt_matches = db.execute('SELECT 1 FROM anchor_receipts WHERE scope=? AND session=? '
                                                      'AND prefix=? AND position=?',
@@ -5001,6 +5018,7 @@ class CloudCliBackend:
             db.execute('DELETE FROM workspace_prompts WHERE scope=? AND session=?', (namespace, session))
             db.execute('DELETE FROM stopped_before_anchor WHERE scope=? AND session=?', (namespace, session))
             db.execute('DELETE FROM anchor_receipts WHERE scope=? AND session=?', (namespace, session))
+            db.execute('DELETE FROM delayed_edit_anchors WHERE scope=? AND session=?', (namespace, session))
 
     @contextmanager
     def conversation_slot(self, conversation, history=None, stopped_requests=(), stream=None):
@@ -5442,6 +5460,9 @@ class CloudCliBackend:
                     db.execute('DELETE FROM anchor_receipts WHERE NOT EXISTS '
                                '(SELECT 1 FROM sessions WHERE sessions.scope=anchor_receipts.scope '
                                'AND sessions.session=anchor_receipts.session)')
+                    db.execute('DELETE FROM delayed_edit_anchors WHERE NOT EXISTS '
+                               '(SELECT 1 FROM sessions WHERE sessions.scope=delayed_edit_anchors.scope '
+                               'AND sessions.session=delayed_edit_anchors.session)')
                 prior = db.execute('SELECT reply FROM requests WHERE identity=?', (identity,)).fetchone()
                 if prior is None and legacy_identity is not None:
                     legacy = db.execute('SELECT reply FROM requests WHERE identity=?', (legacy_identity,)).fetchone()
