@@ -307,6 +307,28 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('secret stdout', text)
         self.assertNotIn('已返回', text)
 
+    def test_bash_cards_emit_native_server_tool_blocks_and_history_strips_them(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        progress.bash_cards = True
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'c1',
+                       'toolInput': {'command': 'echo hi'}})
+        progress.feed({'kind': 'tool_result', 'toolId': 'c1', 'content': 'hi'})
+        kinds = [b['type'] for b in progress.parts]
+        self.assertIn('server_tool_use', kinds)
+        self.assertIn('bash_code_execution_tool_result', kinds)
+        card = next(b for b in progress.parts if b['type'] == 'server_tool_use')
+        self.assertEqual(card['name'], 'bash_code_execution')
+        self.assertTrue(card['id'].startswith('srvtoolu_sc'))
+        events = list(gateway.sse_content_block(card, 0))
+        self.assertEqual(events[0][0], 'content_block_start')
+        self.assertEqual(events[1][1]['delta']['type'], 'input_json_delta')
+        for block in progress.parts:
+            self.assertTrue(gateway.gateway_activity_block(block))
+        self.assertEqual(list(gateway.visible_history([{'role': 'assistant', 'content': progress.parts}])), [])
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()

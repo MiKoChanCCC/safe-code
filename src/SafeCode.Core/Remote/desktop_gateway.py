@@ -1723,6 +1723,8 @@ class CloudCliProgress:
         self.notice_chars = {False: 0, True: 0}
         self.thinking_chars = 0
         self.tools = {}
+        self.bash_cards = False
+        self.bash_ids = {}
         self.tool_parents = {}
         self.agent_labels = {}
         self.task_labels = {}
@@ -1777,6 +1779,23 @@ class CloudCliProgress:
                     missing = 2 - previous.endswith('\n') - text.startswith('\n')
                     text = '\n' * missing + text
         self.write_part(text)
+
+    def remote_block(self, block):
+        if self.output_closed:
+            return
+        self.reply_bytes += len(json.dumps(block, ensure_ascii=False).encode())
+        if self.reply_bytes > MAX_CLOUDCLI_REPLY:
+            raise CloudCliError('CloudCLI reply exceeds the gateway response size limit')
+        if self.stream is not None and not self.client_detached.is_set():
+            try:
+                self.stream.remote_block(block)
+            except ConnectionAbortedError:
+                if self.on_disconnect is None:
+                    raise
+                self.on_disconnect(self.stream)
+                if self.output_closed:
+                    return
+        self.parts.append(block)
 
     def write_part(self, text, kind='text'):
         if not text or self.output_closed:
@@ -1953,6 +1972,20 @@ class CloudCliProgress:
             if not quiet:
                 self.notice('正在执行工具操作')
 
+    def bash_start(self, identifier, parent, data):
+        command = data.get('command') if isinstance(data, dict) else None
+        if (not parent and self.bash_cards and isinstance(command, str)
+                and self.activity_detail_bytes + 3200 <= min(32000, MAX_CLOUDCLI_REPLY // 4)):
+            self.flush_answer()
+            self.activity(quiet=True)
+            self.activity_detail_bytes += 3200
+            card = 'srvtoolu_sc' + uuid.uuid4().hex
+            self.bash_ids[identifier] = card
+            self.remote_block({'type': 'server_tool_use', 'name': 'bash_code_execution',
+                               'id': card, 'input': {'command': self.preview(command, 600)}})
+            return
+        self.bash_activity(parent, data)
+
     def bash_activity(self, parent, data=None):
         self.flush_answer()
         # Native-like trace: the start line carries the command itself. Trace content
@@ -2059,8 +2092,15 @@ class CloudCliProgress:
         tool = self.tools[identifier]
         if tool in ('AskUserQuestion','CloudCLI'):
             return
-        # Native trace shows every step's lifecycle. Bash gets a compact done/failed
-        # marker with no terminal output, so the command and its stdout/stderr stay private.
+        card = self.bash_ids.pop(identifier, None)
+        if card:
+            preview = self.result_preview(output) or ''
+            code = nested.get('exitCode')
+            self.remote_block({'type': 'bash_code_execution_tool_result', 'tool_use_id': card, 'content': {
+                'type': 'bash_code_execution_result', 'stdout': '' if failed else preview,
+                'stderr': preview if failed else '', 'return_code': code if type(code) is int else int(failed),
+                'content': []}})
+            return
         state = '失败' if failed else ('已完成' if tool == 'Bash' else '已返回')
         if parent:
             if tool in ('ToolSearch', 'TaskStop'):
@@ -2160,7 +2200,7 @@ class CloudCliProgress:
             if tool in ('Agent', 'Task') and isinstance(data, dict) and isinstance(data.get('description'), str):
                 self.agent_labels[identifier] = self.preview(data['description'].strip(), 160) or tool
             if tool == 'Bash':
-                self.bash_activity(parent, data)
+                self.bash_start(identifier, parent, data)
                 self.track_device_command(identifier, data)
             elif tool == 'AskUserQuestion':
                 if tool in self.native_tools:
@@ -5739,6 +5779,8 @@ class CloudCliBackend:
                                         tool_approvals,
                                         None if existing_project else self.device,
                                         translate_answer=manager.answer_translator() if manager.answer_translator else None)
+            progress.bash_cards = bool(scope and isinstance(offered, list) and any(
+                isinstance(t, dict) and t.get('name') == 'Bash' for t in offered))
             progress.permission_mode = desktop_mode or ('auto' if existing_project or manager.default_cloudcli_auto else 'default')
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
@@ -6370,6 +6412,20 @@ class CloudCliMessagesStream:
             self.handler.send_sse('content_block_stop', {'type': 'content_block_stop', 'index': self.index})
             self.index += 1
             self.open_kind = None
+
+    def remote_block(self, block):
+        if not self.send_events:
+            return
+        with self.wire_lock:
+            try:
+                self.start_message()
+                self.close_block()
+                for event, payload in sse_content_block(block, self.index):
+                    self.handler.send_sse(event, payload)
+                self.index += 1
+                self.last_output = time.monotonic()
+            except OSError:
+                raise ConnectionAbortedError('Desktop disconnected during a CloudCLI stream') from None
 
     def finish(self, response, plan_review=None):
         with self.wire_lock:
