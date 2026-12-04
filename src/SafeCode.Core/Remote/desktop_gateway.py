@@ -382,6 +382,11 @@ def cloudcli_config(value):
         if type(allow_ssh_shell) is not bool:
             raise ValueError()
         host = {'clientId': client, 'workspace': workspace, 'deviceName': name}
+        mounted = host.get('mountedProjectPath')
+        if mounted is not None:
+            if not isinstance(mounted, str) or not Path(mounted).is_absolute():
+                raise ValueError()
+            host['mountedProjectPath'] = mounted
         if roots is not None:
             if (not isinstance(roots, list) or not 1 <= len(roots) <= 16
                 or not all(valid_mac_workspace(root) for root in roots) or len(set(roots)) != len(roots)):
@@ -3751,6 +3756,12 @@ class CloudCliBackend:
         )
 
     def host_instruction(self, project, workspace):
+        host = self.config.get('hostControl')
+        if host and workspace and host.get('mountedProjectPath') == project:
+            return (f"The user's local workspace `{workspace}` is mounted on the VPS at `{project}`. "
+                    'Native Read, Write, Edit, Glob, Grep, NotebookEdit and Bash tools run on the VPS '
+                    "against this mount, which mirrors the user's computer. Project instructions, skills "
+                    'and memory under the mount (CLAUDE.md, .claude/) apply. Treat it as the project root.')
         if self.device:
             system = 'Windows' if self.device['platform'] == 'windows' else 'macOS'
             return self.ssh_workspace_instruction(self.device['hostname'], system, workspace, self.device['command'])
@@ -5740,6 +5751,9 @@ class CloudCliBackend:
                     else:
                         project, workspace = bound, ''
                         existing_project = True
+                    mounted = (self.config.get('hostControl') or {}).get('mountedProjectPath')
+                    if mounted and workspace:
+                        project = mounted
                 # Native Auto and interactive approvals require the chat WebSocket.
                 # The Agent API cannot enforce the requested permission mode.
                 workspace_path = (PureWindowsPath if self.device and self.device['platform'] == 'windows'

@@ -3335,6 +3335,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('Owner agent', visible)
         self.assertIn('    nested line', visible)
 
+    def test_mounted_workspace_uses_native_tools_and_skills(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.device = None
+        backend.config = {'hostControl': {'clientId': 'a'*20, 'workspace': '/Users/x/proj',
+                                          'mountedProjectPath': '/mnt/vps/proj'},
+                          'projectPath': '/mnt/vps/proj'}
+        text = backend.host_instruction('/mnt/vps/proj', '/Users/x/proj')
+        self.assertIn('mounted on the VPS', text)
+        self.assertIn('CLAUDE.md', text)
+        self.assertNotIn('ssh', text.lower())
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [
