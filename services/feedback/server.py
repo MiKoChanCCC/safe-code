@@ -28,6 +28,7 @@ OPERATIONS=LEGACY_OPERATIONS|{
 }
 LEGACY_SIGNALS={'package_lock_wait','dns_failure','disk_full','package_fetch_failed','package_interrupted','remote_started','packages_present','request_uploaded','job_started','ssh_authenticated','agent_ready','package_unpacking','package_configuring'}
 SIGNALS=LEGACY_SIGNALS|{'claude_download_started','claude_download_verified'}
+KEY_ENABLE_STAGES={'key_device_capability','key_device_registration','key_local_ssh','key_local_state','key_model_catalog','key_previous_binding','key_profile','key_ssh_verification','key_ticket','key_tunnel'}
 ERRORS={'ssh_auth_failed','ssh_timeout','ssh_connection_failed','network_error','json_invalid','mount_failed','mount_timeout','mount_target_invalid','deployment_busy','none','cancelled','directory_not_found','file_not_found','access_denied','timeout','crypto_error','http_error','io_error','invalid_argument','operation_failed'}|LEGACY_SIGNALS
 DESKTOP_LAUNCH_ERRORS={'desktop_ssh_unavailable','desktop_not_ready'}
 RELAY_ERRORS={'gateway_invalid_request','gateway_auth_failed','gateway_conflict','gateway_rate_limited',
@@ -84,7 +85,11 @@ def validate_diagnostic(report,extended=False, gateway=False):
     fields={'operation','outcome','errorKind','failureSite','durationSeconds','signals','omittedLines'}
     if extended:fields.add('stage')
     if gateway:fields.add('gateway')
-    if extended and (not isinstance(report,dict) or report.get('stage') not in SIGNALS|{'started'}):raise ValueError('诊断阶段无效')
+    if extended:
+        stages=SIGNALS|{'started'}
+        if isinstance(report,dict) and report.get('operation')=='desktop_key_enable' and report.get('outcome')=='failure':
+            stages=stages|KEY_ENABLE_STAGES
+        if not isinstance(report,dict) or report.get('stage') not in stages:raise ValueError('诊断阶段无效')
     if not isinstance(report,dict) or set(report)!=fields:raise ValueError('诊断字段不受支持')
     if gateway:
         if report['operation'] != 'desktop_key_request' or report['outcome'] != 'failure':
