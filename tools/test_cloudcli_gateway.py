@@ -3341,6 +3341,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual((status,reply.get('content')), (200,[{'type':'text','text':'Answer A'}]), reply)
             self.assertEqual(self.request(side), (200,reply))
             self.assertEqual(meter.call_count, 1)
+            with closing(sqlite3.connect(self.manager.cloudcli.path)) as db, db:
+                changed = db.execute("UPDATE requests SET reply=NULL WHERE identity LIKE 'side:%'").rowcount
+                self.assertEqual(changed, 1)
+            pending, error = self.request(side)
+            self.assertEqual(pending, 409)
+            self.assertEqual(error['error']['message'], '这条侧问已提交，尚无已确认的回复。')
+            self.assertEqual(meter.call_count, 1)
         send, = actions
         self.assertEqual(send['sessionId'], 'side-session-fixture')
         self.assertEqual(send['options']['permissionMode'], 'dontAsk')
@@ -4180,6 +4187,34 @@ class CloudCLIGatewayTests(unittest.TestCase):
             cloned[0]['content'] = 'An unexpected previous prompt.'
             with self.assertRaisesRegex(gateway.CloudCliError,'verified Desktop prefix'):
                 backend.fork_desktop_branch(branch)
+
+    def test_legacy_tail_with_malformed_running_row_is_a_route_conflict(self):
+        backend = self.manager.cloudcli
+        branch = ('source-scope', CLOUD_SESSION, None, '', MODEL, None, None)
+        history = [{'role':'assistant', 'content':'confirmed reply'}]
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript("CREATE TABLE sessions(scope, session, history);"
+                             "CREATE TABLE anchor_receipts(scope, session, dispatched, ended);")
+            db.execute("INSERT INTO sessions VALUES (?,?,?)", ('source-scope', CLOUD_SESSION, 'prefix'))
+            db.execute("INSERT INTO anchor_receipts VALUES (?,?,1,2)", ('source-scope', CLOUD_SESSION))
+            with patch.object(backend, 'running_sessions', return_value=[None]), \
+                    patch.object(backend, 'history_pages') as history_pages:
+                with self.assertRaises(gateway.CloudCliError) as caught:
+                    backend.legacy_tail_matches(db, branch, 'prefix', history)
+                self.assertEqual((caught.exception.status, caught.exception.route_reason), (409, 'source_state_unknown'))
+                history_pages.assert_not_called()
+
+    def test_fork_requires_an_identifiable_idle_source(self):
+        backend = self.manager.cloudcli
+        branch = ('source-scope', CLOUD_SESSION, None, None, MODEL, 'anchor', 'anchor')
+        for rows, reason in [([None], 'source_state_unknown'), ([{}], 'source_state_unknown'),
+                             ([{'sessionId': CLOUD_SESSION}], 'source_session_running')]:
+            with self.subTest(rows=rows), patch.object(backend, 'running_sessions', return_value=rows), \
+                    patch.object(backend, 'web_request') as upstream:
+                with self.assertRaises(gateway.CloudCliError) as caught:
+                    backend.fork_desktop_branch(branch)
+                self.assertEqual((caught.exception.status, caught.exception.route_reason), (409, reason))
+                upstream.assert_not_called()
 
     def test_latest_fork_waits_for_its_known_earlier_user_rows(self):
         backend = self.manager.cloudcli

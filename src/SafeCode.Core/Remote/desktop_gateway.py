@@ -3990,6 +3990,16 @@ class CloudCliBackend:
             raise CloudCliError('CloudCLI did not return its running sessions')
         return sessions
 
+    def require_idle_branch_source(self, session):
+        sessions = self.running_sessions()
+        if any(isinstance(row, dict) and row.get('sessionId') == session for row in sessions):
+            raise CloudCliError('The original CloudCLI conversation is still running', 409,
+                                route_reason='source_session_running')
+        if any(not isinstance(row, dict) or not isinstance(row.get('sessionId'), str)
+               or not row['sessionId'].strip() for row in sessions):
+            raise CloudCliError('CloudCLI could not confirm whether the original conversation is idle', 409,
+                                route_reason='source_state_unknown')
+
     def running_since(self, session, *, interruptible=True, timeout=None):
         sessions = self.running_sessions() if timeout is None else self.running_sessions(timeout=timeout)
         return next((entry['startedAt'] for entry in sessions if isinstance(entry, dict)
@@ -4200,7 +4210,8 @@ class CloudCliBackend:
                     row = db.execute('SELECT reply FROM requests WHERE identity=?',(identity,)).fetchone()
                     if row and row[0]:
                         return json.loads(row[0])
-                    raise CloudCliError('这条侧问已提交，尚无已确认的回复。', 409)
+                    diagnostic(stage='session_route')
+                    raise CloudCliError('这条侧问已提交，尚无已确认的回复。', 409, route_reason='side_reply_pending')
             try:
                 # The native Web side-question fallback permits file reads and does not
                 # report usage. Desktop explicitly requests no tools and a metered reply.
@@ -4859,8 +4870,7 @@ class CloudCliBackend:
             """, (scope, session, prefix)).fetchone()
         if not receipt:
             return False
-        if any(row.get('sessionId') == session for row in self.running_sessions()):
-            raise CloudCliError('The original CloudCLI conversation is still running', 409)
+        self.require_idle_branch_source(session)
         # The provider may acknowledge the turn before its transcript index is visible.
         deadline = time.monotonic() + 5
         while True:
@@ -4974,8 +4984,7 @@ class CloudCliBackend:
     def fork_desktop_branch(self, branch):
         source_scope, source, project, workspace, model, tip, anchor = branch
         with self.conversation_slot(source_scope):
-            if any(not isinstance(row,dict) or row.get('sessionId') == source for row in self.running_sessions()):
-                raise CloudCliError('The original CloudCLI conversation is still running', 409)
+            self.require_idle_branch_source(source)
             if tip is None:
                 with closing(sqlite3.connect(self.path)) as db:
                     # The native web index can lag the completed turn by several seconds.
