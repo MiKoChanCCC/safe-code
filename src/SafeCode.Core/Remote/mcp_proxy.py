@@ -6,12 +6,17 @@ local bridge, which invokes the user's opted-in local MCP servers. Local MCP
 credentials stay on the client; only tool I/O crosses, via the VPS model loop.
 """
 import json
+from time import monotonic
 
 PREFIX = 'mcp__local__'
 CALL_TIMEOUT = 60
 
 
 def prefixed(server, tool):
+    # A leading delimiter cannot occur in a legacy name with a nonempty
+    # server. Length framing also handles a server ending in an underscore.
+    if '__' in server or server.endswith('_'):
+        return f'{PREFIX}__{len(server)}__{server}__{tool}'
     return PREFIX + server + '__' + tool
 
 
@@ -19,8 +24,16 @@ def parse_prefixed(name):
     if not isinstance(name, str) or not name.startswith(PREFIX):
         return None
     rest = name[len(PREFIX):]
-    server, sep, tool = rest.partition('__')
-    if not sep or not server or not tool:
+    if rest.startswith('__'):
+        length, _, rest = rest[2:].partition('__')
+        try:
+            size = int(length)
+        except ValueError:
+            return None
+        server, sep, tool = rest[:size], rest[size:size + 2], rest[size + 2:]
+    else:
+        server, sep, tool = rest.partition('__')
+    if not server or sep != '__' or not tool or prefixed(server, tool) != name:
         return None
     return server, tool
 
@@ -31,19 +44,25 @@ def filter_servers(offered, allowed):
 
 
 class McpProxy:
-    """Protocol core; transport is injected so it is unit-testable."""
+    """Protocol core; each transport operation enforces its timeout in seconds."""
 
     def __init__(self, transport, allowed):
         self.transport = transport
         self.allowed = list(allowed or [])
 
     def list_tools(self):
-        servers = filter_servers(self.transport.servers(), self.allowed)
+        if not self.allowed:
+            return []
+        deadline = monotonic() + CALL_TIMEOUT
+        servers = filter_servers(self.transport.servers(timeout=CALL_TIMEOUT), self.allowed)
         tools = []
         for server in servers:
-            for tool in self.transport.tools(server):
-                name = tool.get('name')
-                if isinstance(name, str):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            for tool in self.transport.tools(server, timeout=remaining):
+                name = tool.get('name') if isinstance(tool, dict) else None
+                if isinstance(name, str) and name:
                     tools.append({**tool, 'name': prefixed(server, name)})
         return tools
 
@@ -70,29 +89,34 @@ def serve(stdin, stdout, proxy):
             continue
         try:
             req = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
             continue
         rid, method = req.get('id'), req.get('method')
-        if method == 'initialize':
-            result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
-                      'serverInfo': {'name': 'safecode-mcp-proxy', 'version': '1'}}
+        if type(rid) not in (str, int) or not isinstance(method, str):
+            continue
+        response = {'jsonrpc': '2.0', 'id': rid}
+        params = req.get('params', {})
+        arguments = params.get('arguments', {}) if isinstance(params, dict) else None
+        if not isinstance(params, dict) or (method == 'tools/call' and not isinstance(arguments, dict)):
+            response['error'] = {'code': -32602, 'message': 'invalid params'}
+        elif method == 'initialize':
+            response['result'] = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+                                  'serverInfo': {'name': 'safecode-mcp-proxy', 'version': '1'}}
         elif method == 'tools/list':
-            result = {'tools': proxy.list_tools()}
+            try:
+                response['result'] = {'tools': proxy.list_tools()}
+            except (OSError, EOFError, ValueError, TypeError):
+                response['error'] = {'code': -32000, 'message': 'local MCP discovery unavailable'}
         elif method == 'tools/call':
-            params = req.get('params') or {}
-            result = proxy.call_tool(params.get('name'), params.get('arguments') or {})
-        elif rid is None:
-            continue
+            response['result'] = proxy.call_tool(params.get('name'), arguments)
         elif method == 'ping':
-            result = {}
+            response['result'] = {}
         else:
-            stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid,
-                                     'error': {'code': -32601, 'message': 'method not found'}}) + '\n')
-            stdout.flush()
-            continue
-        if rid is not None:
-            stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}) + '\n')
-            stdout.flush()
+            response['error'] = {'code': -32601, 'message': 'method not found'}
+        stdout.write(json.dumps(response) + '\n')
+        stdout.flush()
 
 
 def main(argv=None):
@@ -102,3 +126,7 @@ def main(argv=None):
     if '--servers' in argv:
         servers = [s for s in argv[argv.index('--servers') + 1].split(',') if s]
     raise SystemExit('transport pending real-VPS verification')
+
+
+if __name__ == '__main__':
+    main()

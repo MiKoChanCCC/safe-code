@@ -106,7 +106,8 @@ public sealed partial class SshSession
     // P1 default-bind — UNVERIFIED: requires C# build + real VPS review before release.
     // Ensures the bound Desktop workspace is mounted into the VPS project so native
     // tools and project skills/CLAUDE.md operate on the user's local content.
-    // Caller must also persist hostControl.mountedProjectPath = vpsTarget in gateway config.
+    // vpsTarget is the work-account alias. Persist the project path from MountResult.ManagedPaths
+    // as hostControl.mountedProjectPath in gateway config.
     public async Task<MountResult> EnsureWorkspaceMountAsync(string localWorkspace, string vpsTarget, CancellationToken ct=default)
     {
         var mappings = ReadMountMappings();

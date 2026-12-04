@@ -14,6 +14,7 @@ from itertools import groupby
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -243,6 +244,7 @@ DEFAULT_CLOUDCLI_MODELS = ('claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku
 CLOUDCLI_REQUIRED = '请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。'
 CLOUDCLI_MCP_SCRIPT = '/opt/safe-code/desktop-api/host_control_mcp.py'
 MCP_PROXY_SCRIPT = '/opt/safe-code/desktop-api/mcp_proxy.py'
+MAX_PROJECT_SETTINGS = 16384
 CLOUDCLI_SESSION_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}')
 IMPORTED_SESSION_NAMESPACE = uuid.UUID('d964ec67-6066-452b-8ae5-b8c59ad94a10')
 IMPORTED_SESSIONS_FILE = 'imported-cloudcli-sessions.json'
@@ -382,12 +384,13 @@ def cloudcli_config(value):
         allow_ssh_shell = host.get('allowSshShell', False)
         if type(allow_ssh_shell) is not bool:
             raise ValueError()
-        host = {'clientId': client, 'workspace': workspace, 'deviceName': name}
         mounted = host.get('mountedProjectPath')
+        host = {'clientId': client, 'workspace': workspace, 'deviceName': name}
         if mounted is not None:
-            if not isinstance(mounted, str) or not Path(mounted).is_absolute():
+            if (not isinstance(mounted, str) or not Path(mounted).is_absolute()
+                    or '..' in Path(mounted).parts or any(ord(c) < 32 for c in mounted)):
                 raise ValueError()
-            host['mountedProjectPath'] = mounted
+            host['mountedProjectPath'] = str(Path(mounted))
         if roots is not None:
             if (not isinstance(roots, list) or not 1 <= len(roots) <= 16
                 or not all(valid_mac_workspace(root) for root in roots) or len(set(roots)) != len(roots)):
@@ -404,7 +407,7 @@ def cloudcli_config(value):
                 or any(not isinstance(s, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', s) for s in servers)
                 or len(set(servers)) != len(servers)):
             raise ValueError()
-        value['mcpProxy'] = {'enabled': proxy.get('enabled', False), 'servers': servers}
+        proxy = {'enabled': proxy.get('enabled', False), 'servers': servers}
     questions = value.get('desktopQuestions')
     if questions is not None:
         if not isinstance(questions, dict):
@@ -425,9 +428,12 @@ def cloudcli_config(value):
     if type(tool_approvals) is not bool or (tool_approvals and questions is None):
         raise ValueError('Desktop tool approvals require the authenticated CloudCLI connection.')
     extended_context = cloudcli_extended_context(value.get('extendedContextModels', []), models)
-    return {'port': port, 'apiKey': api_key, 'projectPath': str(Path(project).resolve()), 'models': models,
-            'hostControl': host, 'webOrigin': cloudcli_web_origin(value.get('webOrigin')), 'desktopQuestions': questions,
-            'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals}
+    config = {'port': port, 'apiKey': api_key, 'projectPath': str(Path(project).resolve()), 'models': models,
+              'hostControl': host, 'webOrigin': cloudcli_web_origin(value.get('webOrigin')), 'desktopQuestions': questions,
+              'extendedContextModels': extended_context, 'desktopToolApprovals': tool_approvals}
+    if proxy is not None:
+        config['mcpProxy'] = proxy
+    return config
 
 
 def cloudcli_requires_loopback(config):
@@ -950,7 +956,25 @@ def history_prefixes(messages):
 DESKTOP_INTERRUPTIONS = frozenset(('[Request interrupted by user]', '[Request interrupted by user for tool use]'))
 
 
-def recovery_transcript(history, attachments=None):
+# Desktop history can contain the Markdown notices emitted by older gateways.
+# Recognize their headings only when building model context, after local history matching.
+GATEWAY_TOOL_TRACE = re.compile(
+    r'(?:\A|(?<=\n\n))(?:> \*\*SafeCode\*\* · (?:'
+    r'(?:子任务 · )?(?:正在运行命令|正在运行 `[A-Za-z0-9_.:-]{1,100}`|'
+    r'`[A-Za-z0-9_.:-]{1,100}` (?:已完成|失败|已返回|等待授权|等待回答|已收到处理结果|等待已取消))|'
+    r'正在执行工具操作|更多工具详情可在 CloudCLI 原会话查看|后续活动超出显示上限，可在 CloudCLI 查看。|'
+    r'(?:工具调用 \d+ 次|后台任务 \d+ 项) · [^\n]*|'
+    r'后台任务(?:运行中|已完成|失败|已停止|管理|已结束|仍在运行，后续进度会在本对话更新)|'
+    r'Claude 提出了选择题|这份 MCP 表单请在 CloudCLI 填写|MCP (?:网页)?表单|'
+    r'CloudCLI 等待授权 `[A-Za-z0-9_.:-]{1,100}`|CloudCLI 已结束本轮，仍有请求未报告处理结果|'
+    r'CloudCLI 已完成本轮，未返回额外的助手文字|请先阅读云端计划，再在 Desktop 确认。|引导消息已交给当前任务。|'
+    r'正在再次尝试连接 (?:Windows|本机设备)|(?:Windows|本机设备) '
+    r'(?:SSH (?:连接超时|连接中断)，本次命令未完成|的后续命令已返回结果))'
+    r'(?:\n>(?: [^\n]*)?)*(?:\n{2,}|\Z))+'
+)
+
+
+def recovery_transcript(history, attachments=None, *, include_tool_trace=False):
     """Represent only client-supplied visible history. Tool records are quoted data."""
     rows = []
     for message in history:
@@ -962,9 +986,11 @@ def recovery_transcript(history, attachments=None):
             if kind in ('thinking', 'redacted_thinking'):
                 continue
             if kind == 'text':
-                value = SYSTEM_REMINDER.sub('', block.get('text', '')).strip()
-                if value:
-                    parts.append(value)
+                value = SYSTEM_REMINDER.sub('', block.get('text', ''))
+                if not include_tool_trace and message['role'] == 'assistant':
+                    value = GATEWAY_TOOL_TRACE.sub('', value)
+                if value.strip():
+                    parts.append(value.strip())
             elif kind in ('tool_use', 'tool_result'):
                 record = {k:v for k,v in block.items() if k in ('type','name','id','tool_use_id','input','content','is_error')}
                 if kind == 'tool_result' and isinstance(record.get('content'), list):
@@ -1749,7 +1775,9 @@ class CloudCliProgress:
         self.task_page_shown = False
         self.tool_failures = set()
         self.reported_results = set()
+        self.previewed_results = set()
         self.activity_detail_bytes = 0
+        self.activity_details_closed = False
         self.device_command = shlex.split(device['command']) if device else ()
         self.device_name = 'Windows' if device and device['platform'] == 'windows' else '本机设备'
         self.device_tools = {}
@@ -1765,6 +1793,7 @@ class CloudCliProgress:
         self.account_footer = None
         self.model = model
         self.reported_model = None
+        self.mounted_project = None
         self.other_models = set()
 
     def has_reader(self):
@@ -1801,7 +1830,7 @@ class CloudCliProgress:
     def remote_block(self, block):
         if self.output_closed:
             return
-        self.reply_bytes += len(json.dumps(block, ensure_ascii=False).encode())
+        self.reply_bytes += self.block_bytes(block)
         if self.reply_bytes > MAX_CLOUDCLI_REPLY:
             raise CloudCliError('CloudCLI reply exceeds the gateway response size limit')
         if self.stream is not None and not self.client_detached.is_set():
@@ -1813,7 +1842,11 @@ class CloudCliProgress:
                 self.on_disconnect(self.stream)
                 if self.output_closed:
                     return
-        self.parts.append(block)
+        turn = self.resume_turn
+        with turn.changed if turn else nullcontext():
+            self.parts.append(block)
+            if turn:
+                turn.changed.notify_all()
 
     def write_part(self, text, kind='text'):
         if not text or self.output_closed:
@@ -1990,19 +2023,59 @@ class CloudCliProgress:
             if not quiet:
                 self.notice('正在执行工具操作')
 
+    @staticmethod
+    def activity_budget():
+        return min(32000, MAX_CLOUDCLI_REPLY // 4)
+
+    @staticmethod
+    def bash_result_block(card, code):
+        return {'type': 'bash_code_execution_tool_result', 'tool_use_id': card, 'content': {
+            'type': 'bash_code_execution_result', 'stdout': '', 'stderr': '',
+            'return_code': code, 'content': []}}
+
+    @staticmethod
+    def block_bytes(block):
+        return len(json.dumps(block, ensure_ascii=False).encode())
+
     def bash_start(self, identifier, parent, data):
         command = data.get('command') if isinstance(data, dict) else None
-        if (not parent and self.bash_cards and isinstance(command, str)
-                and self.activity_detail_bytes + 3200 <= min(32000, MAX_CLOUDCLI_REPLY // 4)):
-            self.flush_answer()
-            self.activity(quiet=True)
-            self.activity_detail_bytes += 3200
+        if not parent and self.bash_cards and isinstance(command, str):
             card = 'srvtoolu_sc' + uuid.uuid4().hex
-            self.bash_ids[identifier] = card
-            self.remote_block({'type': 'server_tool_use', 'name': 'bash_code_execution',
-                               'id': card, 'input': {'command': self.preview(command, 600)}})
-            return
+            block = {'type': 'server_tool_use', 'name': 'bash_code_execution',
+                     'id': card, 'input': {'command': self.preview(command, 600)}}
+            # Reserve the complete result envelope even when the preview budget runs out.
+            reserve = self.block_bytes(self.bash_result_block(card, -(1 << 31)))
+            cost = self.block_bytes(block) + reserve
+            if self.activity_detail_bytes + cost <= self.activity_budget():
+                self.flush_answer()
+                self.activity(quiet=True)
+                self.activity_detail_bytes += cost
+                self.bash_ids[identifier] = (card, reserve)
+                self.remote_block(block)
+                return
         self.bash_activity(parent, data)
+
+    def bash_result(self, card, reserve, failed, code, output):
+        budget = self.activity_budget() - self.activity_detail_bytes + reserve
+        block = self.bash_result_block(card, code if type(code) is int else int(failed))
+        if self.block_bytes(block) > budget:
+            block['content']['return_code'] = int(failed)
+        field = 'stderr' if failed else 'stdout'
+        preview = self.result_preview(output) or ''
+        block['content'][field] = preview
+        if self.block_bytes(block) > budget:
+            # Measure JSON after escaping, including UTF-8 and ASCII control characters.
+            low, high = 0, len(preview)
+            while low < high:
+                middle = (low + high + 1) // 2
+                block['content'][field] = self.preview(preview, middle)
+                if self.block_bytes(block) <= budget:
+                    low = middle
+                else:
+                    high = middle - 1
+            block['content'][field] = self.preview(preview, low) if low else ''
+        self.activity_detail_bytes += self.block_bytes(block) - reserve
+        self.remote_block(block)
 
     def bash_activity(self, parent, data=None):
         self.flush_answer()
@@ -2020,12 +2093,12 @@ class CloudCliProgress:
 
     def activity_detail(self, title, output):
         # Keep room for the assistant reply, decisions and completion notices.
-        budget = min(32000, MAX_CLOUDCLI_REPLY // 4)
-        if self.activity_detail_bytes >= budget:
+        budget = self.activity_budget()
+        if self.activity_details_closed or self.activity_detail_bytes >= budget:
             return
         cost = 80 + len(title.encode()) + 6 * (output or '').count('\n') + len((output or '').encode())
         if self.activity_detail_bytes + cost > budget:
-            self.activity_detail_bytes = budget
+            self.activity_details_closed = True
             self.notice('更多工具详情可在 CloudCLI 原会话查看')
             return
         self.activity_detail_bytes += cost
@@ -2070,7 +2143,11 @@ class CloudCliProgress:
                 decoded = json.loads(content)
             except (ValueError, RecursionError):
                 decoded = None
-            if isinstance(decoded, list) and all(isinstance(block, dict) and 'type' in block for block in decoded):
+            if isinstance(decoded, list) and decoded and all(
+                    isinstance(block, dict) and (
+                        block.get('type') == 'text' and isinstance(block.get('text'), str)
+                        or block.get('type') in ('image', 'document') and isinstance(block.get('source'), dict))
+                    for block in decoded):
                 content = decoded
         if isinstance(content, list):
             content = '\n'.join(block['text'] for block in content if isinstance(block, dict)
@@ -2110,15 +2187,16 @@ class CloudCliProgress:
         tool = self.tools[identifier]
         if tool in ('AskUserQuestion','CloudCLI'):
             return
-        card = self.bash_ids.pop(identifier, None)
-        if card:
-            preview = self.result_preview(output) or ''
-            code = nested.get('exitCode')
-            self.remote_block({'type': 'bash_code_execution_tool_result', 'tool_use_id': card, 'content': {
-                'type': 'bash_code_execution_result', 'stdout': '' if failed else preview,
-                'stderr': preview if failed else '', 'return_code': code if type(code) is int else int(failed),
-                'content': []}})
+        reservation = self.bash_ids.pop(identifier, None)
+        if reservation:
+            card, reserve = reservation
+            self.bash_result(card, reserve, failed, nested.get('exitCode'), output)
             return
+        if not failed:
+            preview = (parent, tool)
+            if preview in self.previewed_results:
+                return
+            self.previewed_results.add(preview)
         state = '失败' if failed else ('已完成' if tool == 'Bash' else '已返回')
         if parent:
             if tool in ('ToolSearch', 'TaskStop'):
@@ -2155,8 +2233,10 @@ class CloudCliProgress:
                         continue
                     old, new = edit.get('old_string'), edit.get('new_string')
                     if isinstance(old, str) or isinstance(new, str):
-                        chunks.append(''.join('-'+line+'\n' for line in (old or '').split('\n'))
-                                      + ''.join('+'+line+'\n' for line in (new or '').split('\n')))
+                        old = old if isinstance(old, str) else ''
+                        new = new if isinstance(new, str) else ''
+                        chunks.append(''.join('-'+line+'\n' for line in old.split('\n'))
+                                      + ''.join('+'+line+'\n' for line in new.split('\n')))
             return '```diff\n'+''.join(chunks)+'```' if chunks else ''
         if tool == 'Write':
             content = data.get('content')
@@ -2799,7 +2879,7 @@ class DesktopSteerReceipt:
         index, offset = self.cursor
         content = response['content'][index:]
         prefix = self.reply['content'][0]
-        if content and offset:
+        if content and offset and content[0]['type'] in ('text', 'thinking'):
             block = content[0]
             kind = block['type']
             content[0] = {**block, kind: block[kind][offset:]}
@@ -2836,10 +2916,13 @@ class ActiveCloudCliTurn:
             self.changed.notify_all()
 
     def cursor(self):
-        if not self.parts:
-            return (0, 0)
-        last = self.parts[-1]
-        return len(self.parts)-1, len(last[last['type']])
+        # Text and thinking can still grow in place, while native blocks are atomic.
+        if self.parts:
+            last = self.parts[-1]
+            kind = last['type']
+            if kind in ('text', 'thinking'):
+                return len(self.parts)-1, len(last[kind])
+        return len(self.parts), 0
 
     def steer_cursor(self, observer):
         with self.changed:
@@ -2890,24 +2973,30 @@ class ActiveCloudCliTurn:
                     if self.error is not None:
                         raise self.error
                     chunks = []
-                    if stream.send_events and index < len(self.parts):
-                        for part in self.parts[index:]:
+                    if stream.send_events:
+                        for position, part in enumerate(self.parts[index:], index):
                             kind = part['type']
-                            chunks.append((kind, part[kind][offset:]))
-                            index += 1
-                            offset = 0
-                        index -= 1
-                        offset = len(self.parts[index][self.parts[index]['type']])
+                            if kind in ('text', 'thinking'):
+                                text = part[kind]
+                                start = offset if position == index else 0
+                                if start < len(text):
+                                    chunks.append((kind, text[start:], (position, len(text))))
+                            else:
+                                chunks.append((kind, part, (position+1, 0)))
                     response = self.response
                     if response is None and self.finished.is_set():
                         raise CloudCliError('原任务已结束，网关没有收到可恢复的结果。', 409)
-                    if response is None and not any(text for _, text in chunks):
+                    if response is None and not chunks:
                         self.changed.wait(1)
-                for kind, text in chunks:
-                    stream.write(kind, text)
-                with self.changed:
-                    if self.reader is stream:
-                        self.reader_cursor = (index, offset)
+                for kind, payload, cursor in chunks:
+                    if kind in ('text', 'thinking'):
+                        stream.write(kind, payload)
+                    else:
+                        stream.remote_block(payload)
+                    index, offset = cursor
+                    with self.changed:
+                        if self.reader is stream:
+                            self.reader_cursor = cursor
                 if response is not None:
                     if receipt is not None:
                         response = receipt.after(response)
@@ -2948,13 +3037,13 @@ class CloudCliBackend:
         self.model_options_expires = 0
         self.path = directory/'cloudcli-history.sqlite3'
         # Display and capability changes preserve existing session bindings.
-        identity = {k: v for k, v in config.items() if k not in ('webOrigin', 'desktopQuestions',
+        identity = {k: v for k, v in config.items() if k not in ('webOrigin', 'desktopQuestions', 'mcpProxy',
                                                                   'extendedContextModels', 'desktopToolApprovals')}
         identity['apiKey'] = hashlib.sha256(config['apiKey'].encode()).hexdigest()
         if config['hostControl'] is not None:
             # Workspace and shell settings do not change the identity of a saved conversation.
             identity['hostControl'] = {k: v for k, v in config['hostControl'].items()
-                                       if k not in ('projectWorkspaces', 'allowSshShell')}
+                                       if k not in ('projectWorkspaces', 'allowSshShell', 'mountedProjectPath')}
         legacy_scope = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         # Keep the original namespace (including all pending-request receipts) when
         # upgrading. Model catalogs and device display names may change between turns.
@@ -2970,6 +3059,8 @@ class CloudCliBackend:
                        'session TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY (scope, history))')
             db.execute('CREATE TABLE IF NOT EXISTS session_projects (session TEXT PRIMARY KEY NOT NULL, '
                        'project TEXT NOT NULL, workspace TEXT, updated REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS session_project_mounts (session TEXT PRIMARY KEY NOT NULL, '
+                       'path TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS desktop_projects (path TEXT PRIMARY KEY, project_id TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS desktop_web_history (scope TEXT PRIMARY KEY, '
                        'project_id TEXT NOT NULL, session TEXT NOT NULL, path TEXT NOT NULL)')
@@ -3231,6 +3322,52 @@ class CloudCliBackend:
         workspace = host.get('projectWorkspaces', [host['workspace']])[0] if host else None
         return self.config['projectPath'], workspace
 
+    def workspace_mount(self, workspace):
+        host = self.config.get('hostControl') or {}
+        mounted = host.get('mountedProjectPath')
+        if not mounted or not workspace or workspace != host['workspace']:
+            return None
+        if not self.allowed_workspace(PurePosixPath(workspace)):
+            return None
+        if self.device and self.device['id'] != 'ssh-'+host['clientId']:
+            return None
+        # Never traverse the mount itself: a disconnected FUSE directory can
+        # block. The kernel mount table is the only source of truth here.
+        path = PurePosixPath(mounted)
+        if (path != PurePosixPath(path.anchor) and self.workspace_mount_owner(path)
+                and self.workspace_mount_active(path)):
+            return str(path)
+        raise CloudCliError('The configured CloudCLI mount is unavailable', 409)
+
+    @staticmethod
+    def workspace_mount_owner(path):
+        """Managed mount projects must belong to this work account."""
+        managed_root = PurePosixPath('/mnt/safe-code')
+        if not path.is_relative_to(managed_root):
+            return True
+        return (path.parent.parent == managed_root/PurePosixPath(Path.home().name)
+                and re.fullmatch(r'm[0-9]+|p[0-9a-f]{20}', path.name) is not None)
+
+    @staticmethod
+    def workspace_mount_active(path):
+        # Bind mounts can share the parent device ID. Use the kernel's mount
+        # table so an unmounted target directory cannot masquerade as a mount.
+        with Path('/proc/self/mountinfo').open(encoding='utf-8', errors='surrogateescape') as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) >= 5:
+                    target = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields[4])
+                    if target == str(path):
+                        return True
+        return False
+
+    def check_session_mount(self, project, workspace, mounted, bindings):
+        if workspace == '':
+            self.bound_project(bindings, saved_path=project)
+            workspace = next((binding['directory'] for binding in bindings if binding['path'] == project), None)
+        if self.workspace_mount(workspace) != mounted:
+            raise CloudCliError('The original CloudCLI mount has changed; start a new Desktop conversation', 409)
+
     def allowed_workspace(self, cwd):
         if self.device:
             path_type = PureWindowsPath if self.device['platform'] == 'windows' else PurePosixPath
@@ -3332,8 +3469,12 @@ class CloudCliBackend:
         host = self.config['hostControl']
         adaptive = host is not None and 'projectWorkspaces' in host
         if not self.device and ((cwd is None and not adaptive) or (workspace is not None and cwd == PurePosixPath(workspace))):
-            return project, workspace
+            return self.workspace_mount(workspace) or project, workspace
 
+        workspace = self.allowed_workspace(cwd)
+        mounted = self.workspace_mount(workspace)
+        if mounted is not None:
+            return mounted, workspace
         device = self.device['id'] if self.device else (host['clientId'] if host else str(self.path.parent))
         folder = cwd.as_posix() if cwd is not None else None
         if cwd is not None and cwd.drive:
@@ -3360,7 +3501,7 @@ class CloudCliBackend:
         if portable and automatic:
             previous = self.portable_project_path(cwd, root)
             if previous is not None:
-                return previous, self.allowed_workspace(cwd)
+                return previous, workspace
         bucket = root/identity
         try:
             for directory in (root.parent, root, bucket):
@@ -3374,7 +3515,7 @@ class CloudCliBackend:
                 self.private_project_directory(path)
         except (OSError, ValueError):
             raise CloudCliError('SafeCode could not resolve the CloudCLI project directory', 409) from None
-        return str(path), self.allowed_workspace(cwd)
+        return str(path), workspace
 
     def managed_projects(self, *, strict=False):
         projects = self.web_request('GET', '/api/projects?skipSync=1&sessionsLimit=1', timeout=5)
@@ -3700,76 +3841,126 @@ class CloudCliBackend:
             raise ValueError()
 
     @staticmethod
-    def project_settings(path, value, *, remove=False, update=False):
+    def read_project_settings(path, *, mode_mask=0o077):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            if remove:
-                return
-            fd, name = tempfile.mkstemp(dir=path.parent)
-            os.close(fd)
-            staged = Path(name)
-            try:
-                with staged.open('w') as stream:
-                    json.dump(value, stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(staged, path)
-            finally:
-                staged.unlink(missing_ok=True)
-            return
+            return None
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077):
+                or info.st_mode & mode_mask):
                 raise ValueError()
-            same = json.loads(stream.read(16384)) == value
-        if remove:
-            path.unlink()
-        elif not same:
-            if not update:
-                raise ValueError()
-            fd, name = tempfile.mkstemp(dir=path.parent)
-            os.close(fd)
-            staged = Path(name)
-            try:
-                with staged.open('w') as stream:
-                    json.dump(value, stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(staged, path)
-            finally:
-                staged.unlink(missing_ok=True)
+            raw = stream.read(MAX_PROJECT_SETTINGS+1)
+        if len(raw) > MAX_PROJECT_SETTINGS:
+            raise ValueError()
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get('mcpServers', {}), dict):
+            raise ValueError()
+        return data
 
-    def prepare_project(self, project, workspace):
-        if project == self.config['projectPath']:
-            return
-        path = Path(project)
-        root = Path.home()/CLOUDCLI_CONFIG.parent/'cloudcli-projects'
+    @staticmethod
+    def write_project_settings(path, value, *, create=False):
+        raw = json.dumps(value).encode()
+        if len(raw) > MAX_PROJECT_SETTINGS:
+            raise ValueError()
+        fd, name = tempfile.mkstemp(dir=path.parent)
+        staged = Path(name)
         try:
-            if path.parent.parent != root:
-                raise ValueError()
-            for directory in (root.parent, root, path.parent, path):
-                self.private_project_directory(directory)
-            if workspace is not None and not self.device:
-                entry = self.host_tool_entry(workspace)
-                entry['args'].append('--managed-project')
-                servers = {'safecode_host': entry}
-                if (self.config.get('mcpProxy') or {}).get('enabled'):
-                    servers['safecode_mcp_proxy'] = self.proxy_tool_entry()
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if create:
                 try:
-                    with (path/'.mcp.json').open('r') as stream:
-                        existing = json.load(stream).get('mcpServers', {})
-                except (OSError, ValueError):
-                    existing = {}
-                merged = {k: v for k, v in existing.items()
-                          if k not in ('safecode_host', 'safecode_mcp_proxy')}
-                merged.update(servers)
-                with self.project_lock:
-                    self.project_settings(path/'.mcp.json', {'mcpServers': merged},
-                                          remove=self.config['hostControl'].get('allowSshShell', False),
-                                          update=True)
-        except (OSError, ValueError):
+                    os.link(staged, path)
+                except OSError as error:
+                    if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV, errno.EPERM):
+                        raise
+                    # WebDAV mounts may lack hard links. Exclusive creation
+                    # still preserves a file created by another writer.
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = None
+                    try:
+                        with os.fdopen(fd, 'wb') as stream:
+                            created = os.fstat(stream.fileno())
+                            stream.write(raw)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    except OSError:
+                        with suppress(OSError):
+                            if created and os.path.samestat(path.lstat(), created):
+                                path.unlink()
+                        raise
+            else:
+                os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    @classmethod
+    def project_settings(cls, path, value, *, update=False, managed=False, mode_mask=0o077,
+                         leave_unmanaged=False):
+        with cls.project_lock:
+            try:
+                current = cls.read_project_settings(path, mode_mask=mode_mask)
+            except (OSError, ValueError, RecursionError):
+                if leave_unmanaged:
+                    return
+                raise
+            if managed:
+                data = current if current is not None else {}
+                old_servers = data.get('mcpServers', {})
+                servers = dict(old_servers)
+                for key, entry in value.items():
+                    if key == 'safecode_mcp_proxy' and key in old_servers:
+                        old = old_servers[key]
+                        args = old.get('args') if isinstance(old, dict) else None
+                        owned = (isinstance(args, list) and len(args) == 5
+                                 and args[:4] == ['-I', '-B', MCP_PROXY_SCRIPT, '--servers']
+                                 and old.get('command') == '/usr/bin/python3' and old.get('type') == 'stdio')
+                        if not owned:
+                            if entry is None:
+                                continue
+                            raise CloudCliError('The project already has a custom MCP server named safecode_mcp_proxy', 409)
+                    if entry is None:
+                        servers.pop(key, None)
+                    else:
+                        servers[key] = entry
+                if servers == old_servers:
+                    return
+                if not servers and set(data) == {'mcpServers'}:
+                    path.unlink()
+                    return
+                value = {**data, 'mcpServers': servers}
+            if current != value:
+                if current is not None and not update:
+                    raise ValueError()
+                cls.write_project_settings(path, value, create=current is None)
+
+    def prepare_project(self, project, workspace, *, mounted=False):
+        path = Path(project)
+        shared_project = mounted or project == self.config['projectPath']
+        proxy = self.config.get('mcpProxy') or {}
+        try:
+            if not shared_project:
+                root = Path.home()/CLOUDCLI_CONFIG.parent/'cloudcli-projects'
+                if path.parent.parent != root:
+                    raise ValueError()
+                for directory in (root.parent, root, path.parent, path):
+                    self.private_project_directory(directory)
+                if self.device:
+                    return
+            servers = {'safecode_mcp_proxy': self.proxy_tool_entry() if proxy.get('enabled') else None}
+            if not shared_project:
+                servers['safecode_host'] = None
+                if workspace is not None and not self.config['hostControl'].get('allowSshShell', False):
+                    entry = self.host_tool_entry(workspace)
+                    entry['args'].append('--managed-project')
+                    servers['safecode_host'] = entry
+            self.project_settings(path/'.mcp.json', servers, update=True, managed=True,
+                                  mode_mask=0o022 if shared_project else 0o077,
+                                  leave_unmanaged=shared_project and not proxy.get('enabled'))
+        except (OSError, ValueError, RecursionError):
             raise CloudCliError('SafeCode could not prepare the CloudCLI project directory', 409) from None
 
     def host_tool_entry(self, workspace):
@@ -3800,11 +3991,9 @@ class CloudCliBackend:
             "already granted. Ask the user only when you need information or confirmation."
         )
 
-    def host_instruction(self, project, workspace):
-        host = self.config.get('hostControl')
-        ws = workspace or (host or {}).get('workspace')
-        if host and ws and host.get('mountedProjectPath') == project:
-            return (f"The user's local workspace `{ws}` is mounted on the VPS at `{project}`. "
+    def host_instruction(self, project, workspace, *, mounted=False):
+        if mounted:
+            return (f"The user's workspace is mounted on the VPS at `{project}`. "
                     'Native Read, Write, Edit, Glob, Grep, NotebookEdit and Bash tools run on the VPS '
                     "against this mount, which mirrors the user's computer. Project instructions, skills "
                     'and memory under the mount (CLAUDE.md, .claude/) apply. Treat it as the project root.')
@@ -4241,11 +4430,15 @@ class CloudCliBackend:
             elif not isinstance(content, str):
                 raise CloudCliError('Invalid message content', 400)
             visible.append({'role': message['role'], 'content': content})
-        context = portable_history(recovery_transcript(visible), 24000)
-        prompt = ('Answer the side question using only this conversation. The main conversation continues '
-                  'independently. Return just the answer.\n'+json.dumps({'conversation':context, 'question':question}, ensure_ascii=False))
+        instruction = ('Answer the side question using only this conversation. The main conversation continues '
+                       'independently. Return just the answer.\n')
+        # Existing local receipts use the original, display-only conversation extract.
+        legacy_context = portable_history(recovery_transcript(visible, include_tool_trace=True), 24000)
+        receipt_prompt = instruction+json.dumps({'conversation':legacy_context, 'question':question}, ensure_ascii=False)
         namespace = 'side:'+self.identity+':'+scope
-        identity = 'side:'+hashlib.sha256(json.dumps([namespace,model,effort,prompt],ensure_ascii=False).encode()).hexdigest()
+        identity = 'side:'+hashlib.sha256(json.dumps([namespace,model,effort,receipt_prompt],ensure_ascii=False).encode()).hexdigest()
+        context = portable_history(recovery_transcript(visible), 24000)
+        prompt = instruction+json.dumps({'conversation':context, 'question':question}, ensure_ascii=False)
         _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False,False)
         if not raw and manager.review_prompt is not None:
             prompt = manager.review_prompt(prompt)
@@ -4616,6 +4809,9 @@ class CloudCliBackend:
                 db.execute('INSERT OR REPLACE INTO question_receipts VALUES (?,?,?,?,?,?,?,?)',
                            (namespace, turn.expected, question.block['id'], question.session, progress.model,
                             project, workspace, time.time()))
+                if progress.mounted_project:
+                    db.execute('INSERT OR IGNORE INTO session_project_mounts VALUES (?, ?)',
+                               (question.session, progress.mounted_project))
             with self.active_lock:
                 self.paused_turns[namespace] = turn
                 self.schedule_question_check(namespace, turn)
@@ -4630,7 +4826,8 @@ class CloudCliBackend:
         steer_replies = progress.resume_turn.steer_replies(result) if progress.resume_turn is not None else []
         anchor = self.turn_anchor(progress, session) if namespace.rpartition(':')[2] else None
         with closing(sqlite3.connect(self.path)) as db, db:
-            self.save_session(db, namespace, previous_history, session, project, workspace, [confirmed, *aliases])
+            self.save_session(db, namespace, previous_history, session, project, workspace, [confirmed, *aliases],
+                              mounted=progress.mounted_project)
             if namespace.rpartition(':')[2]:
                 self.save_turn_state(db, namespace, session, previous_history, progress, anchor)
                 db.execute('UPDATE requests SET reply=NULL WHERE scope=? AND identity<>?', (namespace, identity))
@@ -4673,7 +4870,8 @@ class CloudCliBackend:
             previous = db.execute('SELECT tip_anchor FROM session_state WHERE scope=? AND session=?',
                                   (namespace, session)).fetchone()
             prior_anchor = previous[0] if previous else None
-            self.save_session(db, namespace, prefix, session, project, workspace, histories)
+            self.save_session(db, namespace, prefix, session, project, workspace, histories,
+                              mounted=progress.mounted_project)
             self.save_turn_state(db, namespace, session, prefix, progress, anchor)
             if stopped and anchor is None and progress.edit_anchor is None and (
                     prior_anchor or prefix == history_signature([], 'cloudcli')):
@@ -4713,7 +4911,7 @@ class CloudCliBackend:
             db.execute('INSERT OR REPLACE INTO edit_turns VALUES (?, ?, ?, ?, ?, ?)',
                        (namespace, session, prefix, progress.turn_position, anchor, now))
 
-    def save_session(self, db, namespace, previous_history, session, project, workspace, histories):
+    def save_session(self, db, namespace, previous_history, session, project, workspace, histories, *, mounted=None):
         if namespace.rpartition(':')[2]:
             # A Desktop thread has one live tip. Keep old receipts for duplicate detection.
             db.execute('DELETE FROM sessions WHERE scope=? AND session<>?', (namespace, session))
@@ -4721,9 +4919,11 @@ class CloudCliBackend:
         db.execute('DELETE FROM sessions WHERE scope=? AND (history=? OR session=?)', (namespace, previous_history, session))
         db.executemany('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?)',
                        [(namespace, history, session, now) for history in histories])
-        if (project != self.config['projectPath'] or
+        if (mounted or project != self.config['projectPath'] or
                 workspace is not None and (self.device or 'projectWorkspaces' in (self.config['hostControl'] or {}))):
             db.execute('INSERT OR REPLACE INTO session_projects VALUES (?, ?, ?, ?)', (session, project, workspace, now))
+        if mounted:
+            db.execute('INSERT OR IGNORE INTO session_project_mounts VALUES (?, ?)', (session, mounted))
 
     @staticmethod
     def confirmed_partial_history(db, namespace, partial_history):
@@ -4775,6 +4975,7 @@ class CloudCliBackend:
     def portable_binding(self, scope, messages, bindings, imported_session=None):
         prefixes = history_prefixes(messages)
         best = None
+        best_mount = None
         furthest = 0
         sources = list(self.portable_databases())
         for _, path in sources:
@@ -4790,21 +4991,24 @@ class CloudCliBackend:
                                      'SELECT 1 FROM question_receipts WHERE scope=? LIMIT 1', (namespace, namespace))
                 if pending.fetchone():
                     raise CloudCliError('请先在网页端核对这条对话上一轮的执行状态。', 409)
-                rows = db.execute('SELECT s.history,s.session,p.project,p.workspace,t.model,t.tip_anchor '
-                                  'FROM sessions s JOIN session_projects p USING(session) '
+                has_mounts = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_project_mounts'").fetchone()
+                mount_column = 'm.path' if has_mounts else 'NULL'
+                mount_join = 'LEFT JOIN session_project_mounts m USING(session) ' if has_mounts else ''
+                rows = db.execute(f'SELECT s.history,s.session,p.project,p.workspace,t.model,t.tip_anchor,{mount_column} '
+                                  'FROM sessions s JOIN session_projects p USING(session) '+mount_join+
                                   'LEFT JOIN session_state t USING(scope,session) '
                                   'LEFT JOIN imported_session_receipts i ON i.scope=s.scope AND i.session=s.session '
                                   'WHERE s.scope=? AND (i.session IS NULL OR i.session=?) ORDER BY s.created DESC',
                                   (namespace, imported_session))
-                for history, session, project, workspace, model, anchor in rows:
+                for history, session, project, workspace, model, anchor, mounted in rows:
                     end = prefixes.get(history, 0)
                     if end <= furthest:
                         continue
                     if not workspace:
-                        if workspace != '' or (session != imported_session and
+                        if workspace != '' or (not mounted and session != imported_session and
                                                not any(item['path'] == project for item in bindings)):
                             continue
-                    else:
+                    elif mounted != project:
                         path_type = PureWindowsPath if self.device['platform'] == 'windows' else PurePosixPath
                         cwd = path_type(workspace)
                         allowed = {self.desktop_project_identity(cwd, key=key) for key, _ in sources}
@@ -4813,8 +5017,9 @@ class CloudCliBackend:
                                 Path.home()/CLOUDCLI_CONFIG.parent/'cloudcli-projects'):
                             continue
                     best = session, project, workspace, model, anchor
+                    best_mount = mounted
                     furthest = end
-        return best, furthest
+        return best, furthest, best_mount
 
     def session_binding(self, db, namespace, prefix, position, compact_context, interrupted_prefixes=(),
                         partial_history=None, legacy_prefix=None):
@@ -4898,11 +5103,11 @@ class CloudCliBackend:
                         if len(matches) == 1:
                             branch = self.desktop_branch_source(db, namespace, matches.pop(), ())
                             if branch is not None:
-                                return self.fork_desktop_branch(branch)
+                                return self.fork_desktop_branch(branch, db=db)
                 if branch is not None:
                     if self.legacy_tail_matches(db, branch, prefix, partial_history):
                         return branch[1:6], None
-                    return self.fork_desktop_branch(branch)
+                    return self.fork_desktop_branch(branch, db=db)
         if position and history_signature([], 'cloudcli') not in interrupted_prefixes:
             raise CloudCliHistoryMismatch('No matching CloudCLI session; start a new Desktop conversation', 409,
                                           route_reason='session_unmatched')
@@ -5037,9 +5242,14 @@ class CloudCliBackend:
                 raise CloudCliHistoryMismatch(error, 409)
         return candidates[index]
 
-    def fork_desktop_branch(self, branch):
+    def fork_desktop_branch(self, branch, *, db=None):
         source_scope, source, project, workspace, model, tip, anchor = branch
         with self.conversation_slot(source_scope):
+            mounted = (db.execute('SELECT path FROM session_project_mounts WHERE session=?', (source,)).fetchone()
+                       if db is not None else None)
+            if mounted:
+                bindings = self.project_bindings() if self.project_bindings is not None else []
+                self.check_session_mount(project, workspace, mounted[0], bindings)
             if any(not isinstance(row,dict) or row.get('sessionId') == source for row in self.running_sessions()):
                 raise CloudCliError('The original CloudCLI conversation is still running', 409)
             if tip is None:
@@ -5106,6 +5316,8 @@ class CloudCliBackend:
                                                     and self.history_timestamp(row) == timestamp for row in preceding):
                         raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
                 time.sleep(min(.25,max(0,deadline-time.monotonic())))
+        if mounted:
+            db.execute('INSERT INTO session_project_mounts VALUES (?, ?)', (fork, mounted[0]))
         return (fork,project,workspace,model,fork_anchor), (fork_anchor,fork_anchor) if anchor else None
 
     def compact_checkpoint(self, db, namespace, history, model):
@@ -5685,6 +5897,7 @@ class CloudCliBackend:
                     saved, _ = self.session_binding(db, namespace, skip_checkpoint, position, None)
                 edit = None
                 restore_from = None
+                portable_mount = None
                 imported = self.imported_session(db, namespace, scope, developer) if not portable or developer else None
                 bindings = self.project_bindings() if self.project_bindings is not None else []
                 synced_import = False
@@ -5715,7 +5928,7 @@ class CloudCliBackend:
                                                            (*interrupted_prefixes,*followup_prefixes), partial_history, legacy_prefix)
                     except (CloudCliHistoryMismatch, CloudCliSessionMissing):
                         if synced_import and position and portable:
-                            saved, matched = self.portable_binding(scope, messages[:-1], bindings, imported_id)
+                            saved, matched, _ = self.portable_binding(scope, messages[:-1], bindings, imported_id)
                             if saved and saved[0] == imported_id:
                                 restore_from = matched if matched < position else None
                             else:
@@ -5734,25 +5947,32 @@ class CloudCliBackend:
                         else:
                             restore_from = 0
                             if portable:
-                                saved, matched = self.portable_binding(scope, messages[:-1], bindings)
+                                saved, matched, portable_mount = self.portable_binding(scope, messages[:-1], bindings)
                                 if saved:
                                     if any(row.get('sessionId') == saved[0] and row.get('background') is not True
                                            for row in self.running_sessions() if isinstance(row, dict)):
                                         raise CloudCliError('网页原会话正在执行，请等当前回复结束再发送。', 409)
                                     restore_from = matched if matched < position else None
+                mounted = None
+                if saved and imported is None:
+                    mount_receipt = db.execute('SELECT path FROM session_project_mounts WHERE session=?',
+                                               (saved[0],)).fetchone()
+                    mounted = mount_receipt[0] if mount_receipt else portable_mount
                 if portable and not developer and saved and saved[2] == '':
                     imported_original = db.execute(
                         'SELECT 1 FROM desktop_web_history WHERE scope=? AND session=? UNION ALL '
                         'SELECT 1 FROM imported_session_receipts WHERE scope=? AND session=? LIMIT 1',
                         (scope, saved[0], namespace, saved[0])).fetchone()
                     if imported_original or not any(item['path'] == saved[1] for item in bindings):
+                        if mounted:
+                            raise CloudCliError('此 Key 已解除原 CloudCLI 项目的绑定。', 403)
                         saved, edit, restore_from = None, None, 0
                 if imported is not None and (saved is None or saved[:3] != (imported_id, imported_path, '') or edit is not None):
                     raise CloudCliHistoryMismatch('已导入的网页会话只支持在末尾继续发送。', 409)
                 existing_project = bool(saved and saved[2] == '')
                 if existing_project:
                     payload['sessionId'], project, workspace, _, _ = saved
-                    if imported is None and not (developer and any(
+                    if imported is None and not mounted and not (developer and any(
                             entry['path'] == project for entry in self.managed_projects())):
                         self.bound_project(bindings, saved_path=project)
                 elif saved:
@@ -5794,29 +6014,32 @@ class CloudCliBackend:
 
                     if bound is None:
                         project, workspace = self.project_for_directory(cwd, portable=portable)
+                        if project == self.workspace_mount(workspace):
+                            mounted = project
                     else:
                         project, workspace = bound, ''
                         existing_project = True
-                    mounted = (self.config.get('hostControl') or {}).get('mountedProjectPath')
-                    if mounted and (workspace or bound is not None):
-                        project = mounted
+                        mounted = self.workspace_mount(self.allowed_workspace(cwd))
+                if saved and mounted:
+                    self.check_session_mount(project, workspace, mounted, bindings)
+                execution_project = mounted or project
                 # Native Auto and interactive approvals require the chat WebSocket.
                 # The Agent API cannot enforce the requested permission mode.
                 workspace_path = (PureWindowsPath if self.device and self.device['platform'] == 'windows'
                                   else PurePosixPath)(workspace) if workspace else None
                 automatic = self.desktop_project_identity(workspace_path)
-                desktop_project = bool(automatic and (portable or Path(project).parent.name == automatic))
+                desktop_project = bool(not mounted and automatic and (portable or Path(project).parent.name == automatic))
                 chat_mode = (chat_mode or bool(native_tools) or edit is not None or tool_approvals
                              or desktop_mode is not None or existing_project or desktop_project
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
                 if chat_mode:
                     cloudcli_websocket()
                     self.question_token()
-                payload['projectPath'] = project
-                host_instruction = (
-                    f'The CloudCLI working directory for this project is `{project}` on the VPS. Use that directory for project files.'
-                    if existing_project else self.host_instruction(project, workspace)
-                )
+                payload['projectPath'] = execution_project
+                if existing_project and not mounted:
+                    host_instruction = f'The CloudCLI working directory for this project is `{project}` on the VPS. Use that directory for project files.'
+                else:
+                    host_instruction = self.host_instruction(execution_project, workspace, mounted=bool(mounted))
                 if host_instruction and imported is None and not raw:
                     fingerprint = hashlib.sha256(host_instruction.encode()).hexdigest()
                     known = db.execute('SELECT 1 FROM workspace_prompts '
@@ -5857,8 +6080,8 @@ class CloudCliBackend:
                         payload['message'] = f'{user} · {gateway_name} ·{topic}\n\n'+payload['message']
                 base_attachments = tuple(attachments)
                 prepare_message(restore_from)
-                if not existing_project:
-                    self.prepare_project(project, workspace)
+                if mounted or not existing_project or execution_project == self.config['projectPath']:
+                    self.prepare_project(execution_project, workspace, mounted=bool(mounted))
                 # Commit before POST. A lost connection or process exit cannot
                 # cause an automatic second dispatch of this scoped task.
                 db.execute('DELETE FROM question_receipts WHERE scope=? OR created<?', (namespace, now-30*86400))
@@ -5871,8 +6094,9 @@ class CloudCliBackend:
                 manager.started += 1
             progress = CloudCliProgress(stream, self.config.get('webOrigin'), native_tools, model,
                                         tool_approvals,
-                                        None if existing_project else self.device,
+                                        None if existing_project or mounted else self.device,
                                         translate_answer=manager.answer_translator() if manager.answer_translator else None)
+            progress.mounted_project = mounted
             progress.bash_cards = bool(scope and isinstance(offered, list) and any(
                 isinstance(t, dict) and t.get('name') == 'Bash' for t in offered))
             progress.permission_mode = desktop_mode or ('auto' if existing_project or manager.default_cloudcli_auto else 'default')
@@ -5893,7 +6117,7 @@ class CloudCliBackend:
             def dispatch():
                 if chat_mode:
                     return self.call_chat(payload, progress, attachments, progress.permission_mode, edit, title_text=label or task,
-                                          existing_project=existing_project,
+                                           existing_project=existing_project and execution_project == project,
                                           desktop_project=desktop_project)
                 return self.call(payload, progress)
             def native_events():
@@ -6526,9 +6750,10 @@ class CloudCliMessagesStream:
             if plan_review is not None:
                 self.handler.send_plan_review(plan_review)
             self.close_block()
-            for index, block in enumerate(response['content'][self.index:], self.index):
-                for event, payload in sse_content_block(block, index):
+            for block in response['content'][self.index:]:
+                for event, payload in sse_content_block(block, self.index):
                     self.handler.send_sse(event, payload)
+                self.index += 1
             for event, payload in sse_tail(response):
                 self.handler.send_sse(event, payload)
 
