@@ -6,6 +6,10 @@ ROOT=Path('/var/lib/safe-code')
 TABLE='safe_code_ip'
 MARKER='Safe Code managed'
 SERVICE='safe-code-ip-policy.service'
+RECOVERY_SERVICE='safe-code-egress-recovery.service'
+RECOVERY_TIMER='safe-code-egress-recovery.timer'
+RECOVERY_MODULE='/opt/safe-code/network-egress-recovery.py'
+RECOVERY_DESCRIPTION='Safe Code egress route recovery'
 class PolicyError(RuntimeError):
     def __init__(self,code,message):super().__init__(message);self.code=code
 @contextlib.contextmanager
@@ -104,7 +108,7 @@ def healthy(policy):
         return run(['systemctl','is-enabled',SERVICE],False).stdout.strip()=='enabled'
     except Exception:return False
 
-def valid_policy(options):
+def valid_policy(options, current_route=None):
     try:ingress=str(ipaddress.IPv4Address(options.get('ingressIp','')));egress=str(ipaddress.IPv4Address(options.get('egressIp','')))
     except (TypeError,ValueError):raise PolicyError('invalid_argument','入口和出口 IP 格式无效，请重新选择。')
     addresses=assigned()
@@ -112,12 +116,12 @@ def valid_policy(options):
     try:port=int(options.get('sshPort',22))
     except (TypeError,ValueError):raise PolicyError('invalid_argument','SSH 端口无效。')
     if not 1<=port<=65535:raise PolicyError('invalid_argument','SSH 端口无效。')
-    r=route()
+    r=route() if current_route is None else current_route
     if addresses[egress]!=r['dev']:raise PolicyError('invalid_argument','出口与默认路由不在同一网卡，本版本拒绝自动修改此类多网卡网络。')
     return {'ingressIp':ingress,'egressIp':egress,'lockIngress':bool(options.get('lockIngress')),'lockEgress':bool(options.get('lockEgress')),'sshPort':port}
 
-def replace_source(policy,baseline):
-    tokens=route()['tokens']
+def replace_source(policy,baseline,current_route=None):
+    tokens=list((route() if current_route is None else current_route)['tokens'])
     if 'src' in tokens:
         i=tokens.index('src');tokens=tokens[:i]+tokens[i+2:]
     source=policy['egressIp'] if policy.get('lockEgress') else baseline.get('source','')
@@ -129,6 +133,85 @@ def apply_rules(policy):
     batch=('delete table inet '+TABLE+'\n' if previous is not None else '')+rules(policy)
     run(['nft','--check','--file','-'],stdin=batch)
     run(['nft','--file','-'],stdin=batch)
+
+def install_egress_recovery():
+    service = f'''[Unit]
+Description={RECOVERY_DESCRIPTION}
+After=network-online.target {SERVICE}
+ConditionPathExists={ROOT/'ip-policy.json'}
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {RECOVERY_MODULE} reconcile
+'''
+    timer = f'''[Unit]
+Description={RECOVERY_DESCRIPTION} timer
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+'''
+    unit_dir = Path('/etc/systemd/system')
+    targets = [(unit_dir/RECOVERY_SERVICE, service), (unit_dir/RECOVERY_TIMER, timer)]
+    for target, contents in targets:
+        description = contents.splitlines()[1]
+        if target.is_symlink() or (target.exists() and
+                (not target.is_file() or description not in target.read_text().splitlines())):
+            raise PolicyError('operation_failed', '出口恢复服务名称已被占用，请检查服务器的 systemd 配置。')
+    # A separate installed copy lets an older client still update the boot policy.
+    module = Path(RECOVERY_MODULE)
+    source = Path(__file__).read_text()
+    if module.is_symlink():
+        raise PolicyError('operation_failed', '出口恢复程序路径异常，请检查服务器安装。')
+    if not module.is_file() or module.read_text() != source:
+        save(module, source)
+    changed = False
+    for target, contents in targets:
+        if not target.is_file() or target.read_text() != contents:
+            save(target, contents)
+            target.chmod(0o644)
+            changed = True
+    if changed:
+        run(['systemctl', 'daemon-reload'])
+    if any(run(['systemctl', operation, '--quiet', RECOVERY_TIMER], False).returncode
+           for operation in ('is-enabled', 'is-active')):
+        run(['systemctl', 'enable', '--now', RECOVERY_TIMER])
+
+@serialized
+def reconcile_egress(*, provision=False, background=False):
+    settings = ROOT/'ip-policy.json'
+    if (ROOT/'socks-egress.json').exists() or not settings.is_file():
+        return False
+    policy = json.loads(settings.read_text())
+    if not policy.get('lockEgress'):
+        timer = Path('/etc/systemd/system')/RECOVERY_TIMER
+        if (provision and timer.is_file() and not timer.is_symlink()
+                and f'Description={RECOVERY_DESCRIPTION} timer' in timer.read_text().splitlines()
+                and run(['systemctl', 'is-enabled', '--quiet', RECOVERY_TIMER], False).returncode == 0):
+            run(['systemctl', 'disable', '--now', RECOVERY_TIMER])
+        return False
+    for pending in ROOT.glob('ip-pending-*.json'):
+        record = json.loads(pending.read_text())
+        if ((record.get('scheduled') or record.get('applied'))
+                and time.time()-pending.stat().st_mtime < 300):
+            if background:
+                return False
+            raise PolicyError('deployment_busy', '入口或出口 IP 正在验证，请等待网络变更完成。')
+    current = route()
+    policy = valid_policy(policy, current)
+    egress = policy['egressIp']
+    if f'ip saddr != {egress} drop' not in (existing_table() or ''):
+        raise PolicyError('operation_failed', '出口锁的防火墙规则异常，请在进阶设置中重新应用出口策略。')
+    recovered = current['source'] != egress
+    if recovered:
+        # Keep the existing guard, gateway, device and metric while adding the preferred source.
+        replace_source(policy, {}, current)
+        if route()['source'] != egress:
+            raise PolicyError('operation_failed', '默认路由仍在变化，尚未恢复指定出口。')
+    if provision:
+        install_egress_recovery()
+    return recovered
 
 @serialized
 def prepare(options):
@@ -256,3 +339,6 @@ if __name__=='__main__':
     elif sys.argv[1]=='apply':print(json.dumps(apply(sys.argv[2])),flush=True)
     elif sys.argv[1]=='status':print(json.dumps(status(sys.argv[2])),flush=True)
     elif sys.argv[1]=='boot':boot()
+    elif sys.argv[1]=='reconcile':
+        if reconcile_egress(background=True):
+            print('Safe Code restored the preferred IPv4 egress source.', flush=True)

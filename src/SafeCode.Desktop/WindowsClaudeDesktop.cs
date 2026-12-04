@@ -3,31 +3,38 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using System.Text;
 
 namespace SafeCode.Desktop;
 
 internal static class WindowsClaudeDesktop
 {
-    private const string PackageFamily = "Claude_pzs8sxrjxfjjc";
     private const string DownloadPage = "https://claude.com/download";
 
     // Enumerate current-user launch entries. A leftover package data directory is
     // not an installed app, and the installer file name doesn't identify its format.
-    private sealed record Registration(string AppId, string? InstallPath);
+    private sealed record Registration(string AppId, string Family, string? InstallPath);
 
-    private static Registration? RegisteredApp(bool includeInstallPath)
+    private static Registration? RegisteredApp()
     {
         var shellType = Type.GetTypeFromProgID("Shell.Application", throwOnError: true)!;
         dynamic shell = Activator.CreateInstance(shellType)!;
         dynamic folder = shell.NameSpace("shell:AppsFolder")
             ?? throw new IOException("无法读取 Windows 应用列表，请从开始菜单检查 Claude Desktop。");
+        var found = new List<Registration>();
         foreach (dynamic item in folder.Items())
         {
             string? id = item.Path as string;
-            if (id?.StartsWith(PackageFamily + "!", StringComparison.OrdinalIgnoreCase) == true)
-                return new Registration(id, includeInstallPath ? item.ExtendedProperty("System.AppUserModel.PackageInstallPath") as string : null);
+            if (id == null) continue;
+            var family = DesktopKeyAccess.WindowsPackageFamilies.FirstOrDefault(name =>
+                id.StartsWith(name + "!", StringComparison.OrdinalIgnoreCase));
+            if (family != null)
+                found.Add(new Registration(id, family, item.ExtendedProperty("System.AppUserModel.PackageInstallPath") as string));
         }
-        return null;
+        // Store upgrades can leave the old registration and its active profile behind.
+        return DesktopKeyAccess.WindowsPackageFamilies.Select(family => found.FirstOrDefault(app => app.Family == family))
+                .FirstOrDefault(app => app != null);
     }
 
     private static IEnumerable<string> ExecutableCandidates()
@@ -105,36 +112,51 @@ internal static class WindowsClaudeDesktop
             [MarshalAs(UnmanagedType.LPWStr)] string arguments, uint options, out uint processId);
     }
 
-    private static bool IsDesktopProcess(Process process, int session)
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder family);
+
+    private static bool IsDesktopProcess(Process process, int session, Registration? package, string? exe)
     {
         try
         {
-            if (process.HasExited || process.SessionId != session || process.MainModule?.FileName is not string path) return false;
-            return path.Contains(@"\WindowsApps\Claude_", StringComparison.OrdinalIgnoreCase)
-                || IsDesktopExecutable(path);
+            if (process.HasExited || process.SessionId != session) return false;
+            if (package == null)
+                return string.Equals(process.MainModule?.FileName, exe, StringComparison.OrdinalIgnoreCase);
+
+            // A limited query works across architectures and does not depend on an installation path.
+            using var handle = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, process.Id);
+            if (handle.IsInvalid) return false;
+            var family = new StringBuilder(256);
+            uint length = (uint)family.Capacity;
+            return GetPackageFamilyName(handle, ref length, family) == 0
+                && string.Equals(family.ToString(), package.Family, StringComparison.OrdinalIgnoreCase);
         }
         catch (InvalidOperationException) { return false; }
         catch (Win32Exception error) when (error.NativeErrorCode is 5 or 299) { return false; }
     }
 
-    private static (string? Exe, Registration? Package) Locate(DesktopKeyAccess access, bool includeInstallPath = false)
+    private static (string? Exe, Registration? Package) Locate(DesktopKeyAccess access)
     {
         var exe = ExecutableCandidates().FirstOrDefault(IsDesktopExecutable);
+        var preferred = access.WindowsProfileFamily();
         Registration? package;
-        try { package = RegisteredApp(includeInstallPath); }
+        try { package = RegisteredApp(); }
         catch (COMException) when (exe != null) { package = null; }
-        return package != null && (exe == null || (access.Configured && access.UsesPackagedProfile()))
+        return package != null && (exe == null || preferred != null)
             ? (null, package) : (exe, null);
     }
 
     internal static async Task<ClaudeDesktopLanguage.Status> LanguageAsync(DesktopKeyAccess access,
         string dataDirectory, string action, CancellationToken ct)
     {
-        var (exe, package) = Locate(access, includeInstallPath:true);
+        var (exe, package) = Locate(access);
         var resources = package?.InstallPath is string root ? Path.Combine(root, "app", "resources")
             : exe == null ? null : Path.Combine(Path.GetDirectoryName(exe)!, "resources");
-        var profile = DesktopKeyAccess.WindowsUserData(false);
-        var packageProfile = DesktopKeyAccess.WindowsUserData(true);
+        var profile = DesktopKeyAccess.WindowsUserData(null);
+        var packageProfile = DesktopKeyAccess.WindowsUserData(package?.Family);
         if (package != null && !File.Exists(Path.Combine(profile, "config.json")) && File.Exists(Path.Combine(packageProfile, "config.json")))
             profile = packageProfile;
         // Only a verified standalone installation can have a mutable, loose UI catalog.
@@ -143,7 +165,7 @@ internal static class WindowsClaudeDesktop
         {
             using var self = Process.GetCurrentProcess();
             var apps = Process.GetProcessesByName("Claude");
-            try { return apps.Any(p => IsDesktopProcess(p, self.SessionId)); }
+            try { return apps.Any(p => IsDesktopProcess(p, self.SessionId, package, exe)); }
             finally { foreach (var app in apps) app.Dispose(); }
         }
         return new ClaudeDesktopLanguage(profile, dataDirectory, resources, allowLooseCatalog: exe != null, windowsMenus:true).Run(action, Running);
@@ -167,7 +189,7 @@ internal static class WindowsClaudeDesktop
         var apps = Process.GetProcessesByName("Claude");
         try
         {
-            var desktop = apps.Where(p => IsDesktopProcess(p, self.SessionId)).ToArray();
+            var desktop = apps.Where(p => IsDesktopProcess(p, self.SessionId, registration, exe)).ToArray();
             long readySince = await access.PrepareLaunchAsync(ct,syncHistory:desktop.Length == 0);
             if (reopen && desktop.Length != 0)
             {
@@ -202,10 +224,13 @@ internal static class WindowsClaudeDesktop
                 using var child = Process.Start(new ProcessStartInfo(exe!) { UseShellExecute = false,
                     WorkingDirectory = Path.GetDirectoryName(exe!)! }) ?? throw new IOException("无法启动 Claude Desktop。");
             }
-            for (int i = 0; i < 40; i++)
+            // Store activation can return before Electron creates its first top-level window.
+            var windowWait = Stopwatch.StartNew();
+            var windowTimeout = TimeSpan.FromSeconds(packaged && desktop.Length == 0 ? 90 : 15);
+            while (windowWait.Elapsed < windowTimeout)
             {
                 var started = Process.GetProcessesByName("Claude");
-                try { if (started.Any(p => IsDesktopProcess(p, self.SessionId) && p.MainWindowHandle != IntPtr.Zero))
+                try { if (started.Any(p => IsDesktopProcess(p, self.SessionId, registration, exe) && p.MainWindowHandle != IntPtr.Zero))
                     return "已打开 Claude Desktop。"; }
                 finally { foreach (var p in started) p.Dispose(); }
                 await Task.Delay(250, ct);

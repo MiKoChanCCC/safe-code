@@ -47,7 +47,8 @@ with sync_playwright() as playwright:
             if(m.op==='safeCodeApi.publicStatus')result=window.gatewayStatus;
             if(m.op==='safeCodeApi.install'){
               window.gatewayInstall=m.args;
-              window.gatewayStatus={...window.gatewayStatus,gatewayRevision:62,cloudcliWebAccountConfigured:true};
+              window.gatewayStatus={...window.gatewayStatus,cloudcliWebAccountConfigured:true};
+              if(!m.args.authorizeExisting)window.gatewayStatus.gatewayRevision=62;
               result=window.gatewayStatus;
             }
             queueMicrotask(()=>window.safeCodeNativeResponse({id:m.id,result}));
@@ -104,6 +105,17 @@ with sync_playwright() as playwright:
         expect(mode).to_be_disabled()
         page.locator('#safe-code-cloudcli-username').fill(account['username'])
         password = page.locator('#safe-code-cloudcli-password')
+        password.fill(account['password'])
+        enable = page.locator('#safe-code-api-enable')
+        expect(enable).to_have_text('重新授权')
+        enable.click()
+        expect(web_status).to_contain_text('运行中的网关已加载')
+        expect(authorize).to_be_visible()
+        assert page.evaluate('window.gatewayInstall.authorizeExisting') is True
+        assert page.evaluate('window.gatewayStatus.gatewayRevision') == 61
+
+        authorize.click()
+        page.locator('#safe-code-cloudcli-username').fill(account['username'])
         password.fill(account['password'])
         update = page.locator('#safe-code-api-update')
         expect(update).to_have_text('保存授权并更新')

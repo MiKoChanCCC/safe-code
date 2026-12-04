@@ -462,7 +462,7 @@ public sealed class MainWindow : Window
             await FlushLogsAsync();
             await RespondAsync(id, answer, null);
         }
-        catch (Exception error) { diagnosticError=error;string? issue=diagnostic==null?null:services.RecordFailure(diagnostic,error);await RespondAsync(id, null, ConnectionErrors.DescribeOperation(error)+(issue==null?"":"\n问题编号："+issue)); }
+        catch (Exception error) { KeyEnableDiagnosis.MarkRpcFailure(operation,error);diagnosticError=error;string? issue=diagnostic==null?null:services.RecordFailure(diagnostic,error);await RespondAsync(id, null, ConnectionErrors.DescribeOperation(error)+(issue==null?"":"\n问题编号："+issue)); }
         finally
         {
             if(diagnostic!=null)
@@ -481,9 +481,17 @@ public sealed class MainWindow : Window
         if(deploying)throw new InvalidOperationException("请等待当前操作完成。");
         if(setup.Switching)
         {
-            try{await KeyAccess.DisableAsync(ct);}
-            finally{await StopKeyDeviceAsync();}
-            if(KeyAccess.Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+            try
+            {
+                try{await KeyAccess.DisableAsync(ct);}
+                finally{await StopKeyDeviceAsync();}
+                if(KeyAccess.Configured)throw new InvalidOperationException("原网关尚未确认解绑，请先点击「重试解绑」查看结果。");
+            }
+            catch(Exception error)
+            {
+                KeyEnableDiagnosis.Mark(error,KeyEnablePhase.PreviousBinding);
+                throw;
+            }
             setup=setup with {Switching=false};
             pendingKeyDevice=setup;
         }
@@ -497,12 +505,19 @@ public sealed class MainWindow : Window
         DesktopKeyAccess.DeviceBinding? device=setup.Existing;
         WindowsDeviceTunnel? tunnel=null;
         bool startedLocal=false;
+        var phase=KeyEnablePhase.DeviceRegistration;
         try
         {
             device??=await WindowsDeviceTunnel.PrepareAsync(setup.Remote,ct);
+            if(setup.Existing!=null)
+                await DesktopKeyAccess.DeviceControlAsync(setup.Remote,
+                    new{action="renew",device.DeviceId,device.DeviceProof},ct);
+            phase=KeyEnablePhase.LocalSsh;
             var ssh=await control.EnableDeviceAsync(device.PublicKey,ct);
             startedLocal=true;
+            phase=KeyEnablePhase.Tunnel;
             tunnel=await WindowsDeviceTunnel.ConnectAsync(setup.Remote,device,ssh.Port,dataDirectory,ct);
+            phase=KeyEnablePhase.SshVerification;
             await tunnel.VerifyAsync(ssh,ct);
             var activeTunnel=tunnel;
             var path=new DesktopKeyAccess.DevicePath(()=>activeTunnel.ConnectionProblem(control.Enabled),
@@ -513,8 +528,9 @@ public sealed class MainWindow : Window
             pendingKeyDevice=null;
             return result;
         }
-        catch
+        catch(Exception failure)
         {
+            KeyEnableDiagnosis.Mark(failure,phase);
             if(tunnel!=null)await tunnel.DisposeAsync();
             if(startedLocal)await control.DisableAsync(CancellationToken.None);
             if(setup.Existing==null&&device!=null)
@@ -538,10 +554,12 @@ public sealed class MainWindow : Window
         deploying=true;
         activeStep="host_enable";
         bool startedHere=false;
+        var phase=KeyEnablePhase.DeviceCapability;
         try
         {
             if(!await target.CanReuseHostControlForKeyAsync(setup.Remote,ct))
                 throw new InvalidOperationException("该 Key 或网关的设备授权已变更，请重新验证接入 Key。");
+            phase=KeyEnablePhase.LocalSsh;
             if(!control.Enabled)
             {
                 await control.EnableAsync(target,control.DefaultAlias,ct);
@@ -552,6 +570,7 @@ public sealed class MainWindow : Window
             var leaseReady=target.CaptureVerifiedHostControl();
             bool HostReady()=>ReferenceEquals(session,target)&&control.IsEnabledFor(target)&&leaseReady();
             string hostname=Environment.MachineName.Length<=48?Environment.MachineName:Environment.MachineName[..48];
+            phase=KeyEnablePhase.DeviceRegistration;
             var binding=await target.BindPublicGatewayHostAsync(setup.Remote,hostname,ct);
             var device=new DesktopKeyAccess.DeviceBinding(binding.GetProperty("deviceId").GetString()!,
                 binding.GetProperty("deviceProof").GetString()!,binding.GetProperty("alias").GetString()!,0,"");
@@ -562,8 +581,9 @@ public sealed class MainWindow : Window
             pendingKeyDevice=null;
             return result;
         }
-        catch
+        catch(Exception failure)
         {
+            KeyEnableDiagnosis.Mark(failure,phase);
             if(startedHere)await control.DisableAsync(CancellationToken.None);
             throw;
         }
@@ -624,8 +644,6 @@ public sealed class MainWindow : Window
                 return true;
             case "desktopKey.savedBalance": return await KeyAccess.SavedBalanceAsync(Read("id"),lifetime.Token);
             case "desktopKey.enable":
-                if(Read("savedId")==""&&keyDeviceTunnel!=null&&hostControl?.Enabled==true)
-                    throw new InvalidOperationException("请先停用当前 Key 接入，再更换 Key。");
                 pendingKeyDevice=null;
                 var keyResult=await KeyAccess.EnableAsync(Read("key"),lifetime.Token,
                     replace:args.TryGetProperty("replace",out var replaceKey)&&replaceKey.ValueKind==JsonValueKind.True,
@@ -645,6 +663,8 @@ public sealed class MainWindow : Window
                 return await AuthorizeKeyDeviceAsync(lifetime.Token);
             case "desktopKey.refreshModels": return await KeyAccess.RefreshModelsAsync(lifetime.Token);
             case "desktopKey.balance": return await KeyAccess.ReadBalanceAsync(lifetime.Token);
+            case "desktopKey.dashboardBalance": return await KeyAccess.DashboardBalanceAsync(lifetime.Token);
+            case "desktopKey.clearUsageRows": return await KeyAccess.ClearDashboardRowsAsync(Read("snapshotId"),lifetime.Token);
             case "desktopKey.cancelDevice":
                 pendingKeyDevice=null;
                 return true;
@@ -665,7 +685,8 @@ public sealed class MainWindow : Window
                 var installSession=RequireGatewaySession();
                 deploying=true;activeStep="gateway_install";
                 try{return await installSession.InstallPublicGatewayAsync(lifetime.Token,
-                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null);}
+                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null,
+                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.repair":
                 if (!args.TryGetProperty("accepted",out var repairAccepted) || repairAccepted.ValueKind!=JsonValueKind.True)

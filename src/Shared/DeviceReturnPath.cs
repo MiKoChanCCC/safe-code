@@ -13,6 +13,7 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
 {
     private static readonly int[] RetryDelayMs = [4000,8000,16000,30000];
     private const string VerificationTimeout = "设备回连验证超时，请检查本机网络及网关。";
+    private const string TransportTimeout = "等待 FRP 设备隧道重连超时，请检查本机网络与网关。";
     private readonly SemaphoreSlim check = new(1);
     private int generation;
     private int verifiedGeneration = -1;
@@ -69,26 +70,28 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
         catch(OperationCanceledException error) when(!ct.IsCancellationRequested && !lifetime.IsCancellationRequested)
         {
             // A waiter timing out must leave the active verification alone.
-            throw new InvalidOperationException(VerificationTimeout,error);
+            throw new InvalidOperationException(VerificationTimeout,new TimeoutException(VerificationTimeout,error));
         }
         try
         {
             bool needsFreshProof = force && previousProof == Volatile.Read(ref verificationCount);
             await CheckAsync(needsFreshProof,linked.Token).ConfigureAwait(false);
         }
-        catch(Exception error) when(error is HttpRequestException or IOException or JsonException or InvalidOperationException or OperationCanceledException)
+        catch(Exception error) when(error is HttpRequestException or IOException or JsonException or InvalidOperationException or
+                                    OperationCanceledException or TimeoutException)
         {
             ct.ThrowIfCancellationRequested();
             lifetime.ThrowIfCancellationRequested();
             failure=error switch {
-                InvalidOperationException => error.Message,
+                InvalidOperationException or TimeoutException => error.Message,
                 OperationCanceledException => VerificationTimeout,
                 HttpRequestException {HttpRequestError:HttpRequestError.SecureConnectionError} => "与设备网关的 TLS 握手未完成。请先检查网络，若持续失败再核对网关证书。",
                 HttpRequestException => "无法联系设备授权网关，请检查网络和网关证书。",
                 _ => "设备网关没有返回有效的续租或 SSH 验证结果，请检查网关服务。"
             };
             Invalidate();
-            throw new InvalidOperationException(failure,error);
+            var cause=error is OperationCanceledException ? new TimeoutException(failure,error) : error;
+            throw new InvalidOperationException(failure,cause);
         }
         finally {check.Release();}
     }
@@ -96,35 +99,49 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
     private async Task CheckAsync(bool force,CancellationToken ct)
     {
         if(!force && Problem==null && Recent(Interlocked.Read(ref lastLease),20000))return;
-        int initialGeneration = Generation;
-        bool verifyAgain = force || Problem!=null || !Recent(Interlocked.Read(ref lastVerification),120000);
         const string exited = "设备隧道进程已退出，请重新启用设备接入。";
-        if(processExited())throw new InvalidOperationException(exited);
-        // An expired lease prevents FRP from authenticating. Renew before waiting for it.
-        var lease=await renew(ct).ConfigureAwait(false);
-        if(lease.ValueKind!=JsonValueKind.Object || !lease.TryGetProperty("ready",out var ready) ||
-            ready.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-            throw new IOException("无效的设备续租响应。");
-        while(!transportReady())
+        for(int attempt=0;attempt<2;attempt++)
         {
+            int initialGeneration = Generation;
+            bool verifyAgain = force || attempt!=0 || Problem!=null || !Recent(Interlocked.Read(ref lastVerification),120000);
             if(processExited())throw new InvalidOperationException(exited);
-            await Task.Delay(250,ct).ConfigureAwait(false);
-        }
+            // An expired lease prevents FRP from authenticating. Renew before waiting for it.
+            var lease=await renew(ct).ConfigureAwait(false);
+            if(lease.ValueKind!=JsonValueKind.Object || !lease.TryGetProperty("ready",out var ready) ||
+                ready.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new IOException("无效的设备续租响应。");
+            while(!transportReady())
+            {
+                if(processExited())throw new InvalidOperationException(exited);
+                try { await Task.Delay(250,ct).ConfigureAwait(false); }
+                catch(OperationCanceledException error) { throw new TimeoutException(TransportTimeout,error); }
+            }
 
-        int epoch = Generation;
-        verifyAgain |= epoch!=initialGeneration || ready.ValueKind==JsonValueKind.False;
-        string? command = verifyAgain ? await verify(ct).ConfigureAwait(false) : null;
-        ct.ThrowIfCancellationRequested();
-        if(!transportReady() || epoch!=Generation)
-            throw new InvalidOperationException("验证期间网络发生变化，正在重新确认设备回连。");
-        if(command!=null)
-        {
-            Command=command;
-            Interlocked.Exchange(ref lastVerification,Now);
-            Interlocked.Increment(ref verificationCount);
+            int epoch = Generation;
+            verifyAgain |= epoch!=initialGeneration || ready.ValueKind==JsonValueKind.False;
+            string? command;
+            try { command = verifyAgain ? await verify(ct).ConfigureAwait(false) : null; }
+            catch(Exception error) when(attempt==0 && !ct.IsCancellationRequested &&
+                error is (IOException or HttpRequestException or InvalidOperationException) &&
+                (epoch!=Generation || !transportReady()))
+            {
+                continue;
+            }
+            ct.ThrowIfCancellationRequested();
+            // A result from the old network can't authorize this request. Give
+            // the new path one check using the original deadline.
+            if(!transportReady() || epoch!=Generation)continue;
+            if(command!=null)
+            {
+                Command=command;
+                Interlocked.Exchange(ref lastVerification,Now);
+                Interlocked.Increment(ref verificationCount);
+            }
+            Volatile.Write(ref verifiedGeneration,epoch);
+            Interlocked.Exchange(ref lastLease,Now);
+            failure=null;
+            return;
         }
-        Volatile.Write(ref verifiedGeneration,epoch);
-        Interlocked.Exchange(ref lastLease,Now);
-        failure=null;
+        throw new InvalidOperationException("验证期间网络发生变化，正在重新确认设备回连。");
     }
 }

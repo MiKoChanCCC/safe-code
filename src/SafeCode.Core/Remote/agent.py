@@ -478,6 +478,15 @@ def wait_package_manager(timeout=900):
         log('系统正在更新，正在等待包管理器完成，请勿关闭服务器…')
         time.sleep(15)
 
+def ensure_outbound_route(*, provision=False):
+    if os.geteuid() != 0 or not (STATE/'ip-policy.json').is_file():
+        return False
+    import network
+    recovered = network.reconcile_egress(provision=provision)
+    if recovered:
+        log('已恢复默认路由的首选源地址，继续使用配置的出口 IP。')
+    return recovered
+
 def refresh_package_lists(options,env,force=False):
     sources=Path('/etc/apt/sources.list.d')
     files=[Path('/etc/apt/sources.list'),*sorted(sources.glob('*.list')),*sorted(sources.glob('*.sources'))]
@@ -494,6 +503,7 @@ def refresh_package_lists(options,env,force=False):
         if isinstance(updated,(int,float)) and saved.get('sources')==fingerprint and 0<=time.time()-updated<900:
             log('软件源索引刚刚更新，复用本次部署的索引。')
             return True
+    ensure_outbound_route()
     log('正在更新软件源，请稍候…')
     stream(options+['update'],env)
     write(marker,json.dumps({'sources':fingerprint,'updatedAt':time.time()}),0o600)
@@ -510,6 +520,7 @@ def prepare_system():
         log('检测到未完成的软件包配置，正在继续完成…')
         stream(['dpkg','--configure','-a'],env)
     refresh_package_lists(opts,env,force=True)
+    ensure_outbound_route()
     log('正在下载系统更新，首次安装可能需要较长时间…')
     stream(opts+['upgrade','-y','--with-new-pkgs','--no-remove'],env,report_upgrade=True)
     write(marker,json.dumps({'completedAt':int(time.time())}),0o600)
@@ -522,11 +533,13 @@ def apt(packages):
     wait_package_manager()
     env=package_environment();opts=package_options()
     reused=refresh_package_lists(opts,env)
+    ensure_outbound_route()
     try:stream(opts+['install','-y','--no-install-recommends']+missing,env)
     except OperationError as error:
         if error.code!='package_fetch_failed' or not reused:raise
         # A mirror may have moved a package since a recent index refresh.
         refresh_package_lists(opts,env,force=True)
+        ensure_outbound_route()
         stream(opts+['install','-y','--no-install-recommends']+missing,env)
 
 def active(unit):return run(['systemctl','is-active','--quiet',unit],False).returncode==0
@@ -579,9 +592,18 @@ def inspect():
     disk=shutil.disk_usage('/')
     policy=json.loads((STATE/'ip-policy.json').read_text()) if (STATE/'ip-policy.json').exists() else None
     healthy=False
-    if policy and shutil.which('nft'):
-        import network
-        healthy=network.healthy(policy)
+    ip_diagnostic = ''
+    if policy:
+        if shutil.which('nft'):
+            import network
+            try:
+                if ensure_outbound_route(provision=True):
+                    ip_diagnostic = '已恢复默认路由的首选源地址，出口为 '+policy['egressIp']+'。'
+            except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
+                ip_diagnostic = str(error)
+            healthy=network.healthy(policy)
+        elif policy.get('lockEgress'):
+            ip_diagnostic = '缺少 nftables，当前无法核验出口锁。'
     socks=None
     if (STATE/'socks-egress.json').exists():
         import socks_egress
@@ -596,7 +618,7 @@ def inspect():
       'claudeVersion':version(h/'.local/bin/claude'),'desktopReady':statuses['desktop'],
       'cloudReady':active('safe-code-cloudcli'),'mountReady':package_installed('davfs2'),
       'rebootRequired':Path('/var/run/reboot-required').exists(),'inputManaged':managed_input,'inputPinyinInstalled':pinyin,
-      'ipPolicy':policy,'socksEgress':socks,'activeJobs':active_jobs() if os.geteuid()==0 else []}
+      'ipPolicy':policy,'ipPolicyDiagnostic':ip_diagnostic,'socksEgress':socks,'activeJobs':active_jobs() if os.geteuid()==0 else []}
 
 def setup_account(options):
     existing=read_config()
@@ -1113,6 +1135,7 @@ def wait_for_cloudcli_start(port=3001):
 
 
 def setup_cloud(options):
+    ensure_outbound_route()
     secure_root_directory('/mnt/safe-code',0o755)
     a=account();apt(['curl','xz-utils','ca-certificates','git'])
     setup_git_identity()
@@ -1367,7 +1390,7 @@ API_DIRECTORY=Path('/opt/safe-code/desktop-api')
 API_UNIT=Path('/etc/systemd/system/safe-code-desktop-api.service')
 CLOUD_UNIT=Path('/etc/systemd/system/safe-code-cloudcli.service')
 API_FILES={'install.sh','desktop_gateway.py','server.py','management.py','claude_usage.py',
-           'pricing.py','gateway_directory.py','configure_cloudcli.py','host_control_mcp.py','device_bridge.py','device_service.py','prompt_review.py',
+           'pricing.py','realtime_usage.py','gateway_directory.py','configure_cloudcli.py','host_control_mcp.py','device_bridge.py','device_service.py','prompt_review.py',
            'mcp_proxy.py','cua_proxy.py','codex_bridge.zip'}
 API_STATE='.local/state/safe-code-desktop-api'
 
@@ -1658,6 +1681,7 @@ def stage_cloudcli_repair(cloud, staged):
         if name and (record.get('link') or not record.get('resolved','').startswith('https://registry.npmjs.org/')
                      or not record.get('integrity')):
             raise RuntimeError('CloudCLI 锁定清单含非官方源或缺少完整性摘要。')
+    ensure_outbound_route()
     log('正在准备 CloudCLI 官方原版 '+version+'…')
     env={'PATH':str(npm.parent)+':/usr/sbin:/usr/bin:/bin','HOME':str(staged.parent),'LANG':'C.UTF-8',
          'SHARP_IGNORE_GLOBAL_LIBVIPS':'1'}
@@ -1913,12 +1937,28 @@ def install_safe_code_api(entry, command, options, work_python):
             if (API_DIRECTORY.is_symlink()
                 or run(['systemctl','show','-p','User','--value',API_UNIT.name]).stdout.strip()!=entry.pw_name):
                 raise RuntimeError('无法确认现有 Safe Code API 服务归属，请检查 VPS 服务配置。')
+        previous_revision = installed_gateway_revision(API_DIRECTORY/'server.py') if upgrading else None
+        authorization_only = (
+            options.get('authorizeExisting') is True and bool(options.get('cloudcli')) and upgrading
+            and previous_revision is not None and existing.get('backend') == 'cloudcli'
+            and 'cloudcliWebAccountConfigured' in existing
+        )
+        config_modules = ('configure_cloudcli.py', 'desktop_gateway.py', 'host_control_mcp.py')
+        if authorization_only:
+            secure_root_directory(API_DIRECTORY, 0o755)
+            managed_service(API_UNIT, API_DIRECTORY, entry.pw_name,
+                            '/usr/bin/python3 -B '+str(API_DIRECTORY/'server.py')+' --state '+str(work_home/API_STATE)+' serve')
+            for name in config_modules:
+                component = API_DIRECTORY/name
+                if component.is_symlink() or not component.is_file() or component.stat().st_uid != 0 or component.stat().st_mode & 0o022:
+                    raise RuntimeError('现有网关的授权组件异常，请先修复网关程序。')
         with tempfile.TemporaryDirectory(prefix='desktop-api-install-',dir=STATE) as folder:
-            gateway_install_files(options,Path(folder))
-            previous_revision=installed_gateway_revision(API_DIRECTORY/'server.py')
-            candidate_revision=installed_gateway_revision(Path(folder)/'server.py')
-            if previous_revision is not None and (candidate_revision is None or candidate_revision<previous_revision):
-                raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
+            source = API_DIRECTORY if authorization_only else Path(folder)
+            if not authorization_only:
+                gateway_install_files(options, source)
+                candidate_revision = installed_gateway_revision(source/'server.py')
+                if previous_revision is not None and (candidate_revision is None or candidate_revision < previous_revision):
+                    raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
             # Stage code under a root-owned directory and send credentials only over stdin.
             supplied = options.get('cloudcli') or {}
             if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
@@ -1938,8 +1978,8 @@ def install_safe_code_api(entry, command, options, work_python):
             with tempfile.TemporaryDirectory(prefix='safe-code-cloudcli-') as preflight:
                 path = Path(preflight)
                 path.chmod(0o755)
-                for name in ('configure_cloudcli.py','desktop_gateway.py','host_control_mcp.py'):
-                    shutil.copyfile(Path(folder)/name, path/name)
+                for name in config_modules:
+                    shutil.copyfile(source/name, path/name)
                     (path/name).chmod(0o644)
                 configure = [*work_python,'-B',str(path/'configure_cloudcli.py')]
                 config_path = work_home/'.config/safe-code/cloudcli-gateway.json'
@@ -1965,7 +2005,7 @@ def install_safe_code_api(entry, command, options, work_python):
                             time.sleep(1)
                         if probe.returncode:
                             raise RuntimeError('未能访问 CloudCLI 本机授权接口，请检查服务与监听端口。')
-                    credentials['allowRegister'] = CLOUD_UNIT.is_file()
+                    credentials['allowRegister'] = CLOUD_UNIT.is_file() and not authorization_only
                     pending = config_path.with_name('cloudcli-gateway-onboarding.json')
                     needs_websocket = needs_websocket or (not key and (json.loads(probe.stdout)['needsSetup'] or pending.is_file()))
                 if needs_websocket and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode:
@@ -2006,11 +2046,18 @@ def install_safe_code_api(entry, command, options, work_python):
                 if upgrading:
                     try:
                         if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
-                            raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                            raise RuntimeError('网关还有请求正在处理，请等网关空闲后再继续。')
                     except (OSError,RuntimeError,subprocess.TimeoutExpired):
                         rollback_config()
                         raise
-                    return installed(upgrade_safe_code_api(command, Path(folder), rollback_config, entry))
+                    if authorization_only:
+                        try:
+                            return installed(restart_gateway_and_read_status(command, previous_revision, bool(login)))
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                            rollback_config()
+                            restart_gateway_and_read_status(command, previous_revision)
+                            raise RuntimeError('网关未能加载网页授权，已恢复之前的配置。') from None
+                    return installed(upgrade_safe_code_api(command, source, rollback_config, entry))
                 try:
                     run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
                         env={**os.environ,'SAFECODE_INITIAL_API_INSTALL':'1'},timeout=250)
@@ -2034,6 +2081,21 @@ def install_safe_code_api(entry, command, options, work_python):
                     rollback_config()
                     raise
 
+def restart_gateway_and_read_status(command, revision=None, require_web_login=False):
+    run(['systemctl','restart',API_UNIT.name],timeout=30)
+    deadline = time.monotonic()+8
+    while time.monotonic()<deadline:
+        try:
+            state = safe_code_api_admin(command, {'action':'public_status'}, timeout=2)
+            if (state.get('backend') == 'cloudcli'
+                    and (revision is None or state.get('gatewayRevision') == revision)
+                    and (not require_web_login or state.get('cloudcliWebAccountConfigured') is True)):
+                return state
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(.25)
+    raise RuntimeError('CloudCLI 网关未能通过启动检查。')
+
 def upgrade_safe_code_api(command, source, rollback_config, entry):
     names = sorted(name for name in API_FILES if name.endswith('.py'))
     original = {}
@@ -2050,17 +2112,7 @@ def upgrade_safe_code_api(command, source, rollback_config, entry):
             provision_gateway_devices(entry,Path(entry.pw_dir)/API_STATE)
         except (OSError,RuntimeError,subprocess.TimeoutExpired):
             log('设备服务尚未就绪。请在网关设置中运行故障修复后配对设备。')
-        run(['systemctl','restart',API_UNIT.name],timeout=30)
-        deadline = time.monotonic()+8
-        while time.monotonic()<deadline:
-            try:
-                state = safe_code_api_admin(command,{'action':'public_status'},timeout=2)
-                if state.get('backend')=='cloudcli':
-                    return state
-            except (RuntimeError,subprocess.TimeoutExpired):
-                pass
-            time.sleep(.25)
-        raise RuntimeError('更新后的 CloudCLI 网关未能通过启动检查。')
+        return restart_gateway_and_read_status(command)
     except (OSError,RuntimeError,subprocess.TimeoutExpired):
         for name,data in original.items():
             target=API_DIRECTORY/name
@@ -2435,6 +2487,7 @@ def main():
         Path(sys.argv[1]).unlink(missing_ok=True)
     if op=='inspect':result(inspect());return
     if op=='egress_probe':
+        ensure_outbound_route()
         value=run(['curl','--noproxy','*','-4','-fsS','--connect-timeout','5','--max-time','12','https://api.ipify.org']).stdout.strip()
         result({'ip':str(ipaddress.IPv4Address(value))});return
     if os.geteuid()!=0:raise RuntimeError('安装需要 root 或免密 sudo 权限。')
@@ -2481,10 +2534,12 @@ def main():
         if options.get('password'):REDACTIONS.append(options['password'])
         if op in ('socks_enable','socks_disable'):
             import network,socks_egress
+            if op=='socks_enable':
+                proxy=socks_egress.parse_proxy(options.get('proxyUrl'))
+                if not shutil.which('nft'):
+                    apt(['nftables'])
             with network.transaction_lock():
                 if op=='socks_enable':
-                    proxy=socks_egress.parse_proxy(options.get('proxyUrl'))
-                    if not shutil.which('nft'):apt(['nftables'])
                     result(socks_egress.enable(proxy));return
                 result(socks_egress.disable());return
         if op.startswith('ip_'):

@@ -451,22 +451,38 @@ internal static class DesktopWebHistory
 
     // Windows packaged installations may read managed profiles from the package cache
     // while the running Desktop keeps its signed-in account and sessions in LocalAppData.
-    private static string? AccountRoot(string userData) => FindAccountRoot(OperatingSystem.IsWindows()
-        ? [userData, DesktopKeyAccess.WindowsUserData(false), DesktopKeyAccess.WindowsUserData(true)]
-        : [userData]);
+    private static string[] AccountDirectories(string userData) => OperatingSystem.IsWindows()
+        ? [userData, DesktopKeyAccess.WindowsUserData(null), .. DesktopKeyAccess.WindowsPackageFamilies.Select(DesktopKeyAccess.WindowsUserData)]
+        : [userData];
 
-    internal static string? FindAccountRoot(params string[] userDirectories)
+    private static string? AccountRoot(string userData) => FindAccountRoot(AccountDirectories(userData));
+
+    internal static string? FindAccountRoot(params string[] userDirectories) => AccountRoots(userDirectories).FirstOrDefault();
+
+    private static IEnumerable<string> AccountRoots(string[] userDirectories)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        Guid activeAccount = Guid.Empty;
         foreach (var directory in userDirectories.Distinct(comparer))
         {
             var path = Path.Combine(directory,"config.json");
             if (!File.Exists(path)) continue;
-            using var config = JsonDocument.Parse(File.ReadAllBytes(path));
-            if (Guid.TryParse(Text(config.RootElement,"lastKnownAccountUuid"),out var account) && account != Guid.Empty)
-                return Path.Combine(directory,"claude-code-sessions",account.ToString("D"));
+            Guid account;
+            try
+            {
+                using var config = JsonDocument.Parse(File.ReadAllBytes(path));
+                if (!Guid.TryParse(Text(config.RootElement,"lastKnownAccountUuid"),out account) || account == Guid.Empty)
+                    continue;
+            }
+            catch (Exception error) when (activeAccount != Guid.Empty &&
+                error is (IOException or UnauthorizedAccessException or JsonException))
+            {
+                continue;
+            }
+            if (activeAccount == Guid.Empty) activeAccount = account;
+            if (account == activeAccount)
+                yield return Path.Combine(directory,"claude-code-sessions",account.ToString("D"));
         }
-        return null;
     }
 
     internal static string? SessionRoot(string userData,string organization) =>
@@ -522,10 +538,12 @@ internal static class DesktopWebHistory
 
     // Native Desktop sessions may have different UI and CLI UUIDs. Scope the lookup to
     // the active account and organization, cache only paths, and reread the choice each turn.
-    internal sealed class SessionModes(string userData, string organization)
+    internal sealed class SessionModes(string userData, string organization, params string[] alternateDirectories)
     {
         private static readonly int[] ModeWriteRetryMs = [100,250,500,750,1200];
         private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,string> files = new();
+        private readonly string[] userDirectories = alternateDirectories.Length == 0
+            ? AccountDirectories(userData) : [userData, .. alternateDirectories];
 
         internal async Task<string?> ReadForSendAsync(Guid session, CancellationToken ct)
         {
@@ -547,30 +565,35 @@ internal static class DesktopWebHistory
 
         internal string? Read(Guid session)
         {
-            var root = SessionRoot(userData,organization);
-            if (root is null || !Directory.Exists(root)) return null;
-            var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
-            if (files.TryGetValue(session,out var known) && Path.GetDirectoryName(known) == root &&
-                TryRead(known,session,out var mode)) return mode;
-            if (TryRead(direct,session,out mode))
+            // A Windows package can have an account config beside its managed
+            // profile while the matching native session is in LocalAppData.
+            foreach (var account in AccountRoots(userDirectories))
             {
-                files[session]=direct;
-                return mode;
-            }
-            foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
-            {
-                if (file == direct) continue;
-                try
+                var root = Path.Combine(account,Uuid(organization));
+                if (!Directory.Exists(root)) continue;
+                var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
+                if (files.TryGetValue(session,out var known) && Path.GetDirectoryName(known) == root &&
+                    TryRead(known,session,out var mode)) return mode;
+                if (TryRead(direct,session,out mode))
                 {
-                    if (!TryRead(file,session,out mode)) continue;
+                    files[session]=direct;
+                    return mode;
                 }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+                foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
                 {
-                    // Desktop may be writing another session while this one sends.
-                    continue;
+                    if (file == direct) continue;
+                    try
+                    {
+                        if (!TryRead(file,session,out mode)) continue;
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+                    {
+                        // Desktop may be writing another session while this one sends.
+                        continue;
+                    }
+                    files[session]=file;
+                    return mode;
                 }
-                files[session]=file;
-                return mode;
             }
             return null;
         }

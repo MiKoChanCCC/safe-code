@@ -11,6 +11,48 @@ namespace SafeCode.Desktop;
 internal sealed class SshSessionUnavailableException(string message) : InvalidOperationException(message);
 internal sealed class DesktopNotReadyException() : InvalidOperationException("请先安装虚拟桌面。");
 
+internal enum KeyEnablePhase
+{
+    LocalState, Ticket, ModelCatalog, DeviceCapability, PreviousBinding,
+    DeviceRegistration, LocalSsh, Tunnel, SshVerification, Profile
+}
+
+internal static class KeyEnableDiagnosis
+{
+    private static readonly Dictionary<KeyEnablePhase,(string Code,string Label)> Phases=new()
+    {
+        [KeyEnablePhase.LocalState]=("key_local_state","读取本机接入配置"),
+        [KeyEnablePhase.Ticket]=("key_ticket","读取接入 Key"),
+        [KeyEnablePhase.ModelCatalog]=("key_model_catalog","验证签发网关和模型目录"),
+        [KeyEnablePhase.DeviceCapability]=("key_device_capability","检查网关设备授权能力"),
+        [KeyEnablePhase.PreviousBinding]=("key_previous_binding","解除原 Key 的设备绑定"),
+        [KeyEnablePhase.DeviceRegistration]=("key_device_registration","登记或验证设备授权"),
+        [KeyEnablePhase.LocalSsh]=("key_local_ssh","准备本机 SSH"),
+        [KeyEnablePhase.Tunnel]=("key_tunnel","建立设备隧道"),
+        [KeyEnablePhase.SshVerification]=("key_ssh_verification","验证网关到本机的 SSH 回连"),
+        [KeyEnablePhase.Profile]=("key_profile","应用 Claude Desktop 接入配置"),
+    };
+
+    internal static void Mark(Exception error,KeyEnablePhase phase)
+    {
+        if(error is not OperationCanceledException&&!error.Data.Contains(typeof(KeyEnableDiagnosis)))
+            error.Data[typeof(KeyEnableDiagnosis)]=phase;
+    }
+
+    internal static void MarkRpcFailure(string operation,Exception error)
+    {
+        if(operation=="desktopKey.authorizeDevice")Mark(error,KeyEnablePhase.DeviceRegistration);
+    }
+
+    private static KeyEnablePhase? Phase(Exception? error)=>
+        error?.Data[typeof(KeyEnableDiagnosis)] is KeyEnablePhase phase ? phase : null;
+
+    internal static string? Stage(Exception? error)=>Phase(error) is {} phase?Phases[phase].Code:null;
+    internal static bool IsKeyStage(string stage)=>Phases.Values.Any(phase=>phase.Code==stage);
+    internal static string Describe(Exception error,string message)=>
+        Phase(error) is {} phase ? Phases[phase].Label+"失败。"+message : message;
+}
+
 // 诊断只输出固定词表，原始日志、异常文本、堆栈和请求参数从不进入报告。
 internal sealed record DiagnosticSignal(int Seconds,string Code);
 internal sealed record DiagnosticReport(string Operation,string Outcome,string ErrorKind,string FailureSite,int DurationSeconds,DiagnosticSignal[] Signals,int OmittedLines,string Stage,
@@ -74,7 +116,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
             "resources"=>"resource_stats", "environment.assess"=>"environment_assessment",
             "bridge.start"=>"codex_bridge_start", "bridge.stop"=>"codex_bridge_stop", "codex.open"=>"codex_launch",
             "claudeDesktop.open"=>"claude_desktop_launch",
-            "desktopKey.enable"=>"desktop_key_enable", "desktopKey.disable"=>"desktop_key_disable",
+            "desktopKey.enable" or "desktopKey.authorizeDevice"=>"desktop_key_enable", "desktopKey.disable"=>"desktop_key_disable",
             "safeCodeApi.enablePublic"=>"gateway_enable", "safeCodeApi.context" or "window.gateway.open"=>"gateway_open",
             "safeCodeApi.manage"=>GatewayOperation(args), "login.restoreSaved"=>"login_restore",
             _=>null
@@ -168,6 +210,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
         if(signal!=null&&PhaseRanks.ContainsKey(signal))signal=null;
         if(signal!=null){Observe(error!.Message);kind=signal;}
         string site=FailureSite(operation,error);
-        lock(gate)return new(operation,error==null?"success":kind=="cancelled"?"cancelled":"failure",kind,site,Seconds,signals.ToArray(),omitted,stage,Gateway);
+        var keyStage=operation=="desktop_key_enable"?KeyEnableDiagnosis.Stage(error):null;
+        lock(gate)return new(operation,error==null?"success":kind=="cancelled"?"cancelled":"failure",kind,site,Seconds,signals.ToArray(),omitted,keyStage??stage,Gateway);
     }
 }

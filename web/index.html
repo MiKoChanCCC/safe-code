@@ -16,7 +16,7 @@
 
   </section>
   <section class="screen" id="login-screen" hidden>
-    <div class="login-heading"><div class="login-methods"><button type="button" class="text-button" id="desktop-key-login" hidden>API Key 接入</button></div><h1>登录服务器</h1><p>填写 VPS 控制台提供的服务器登录信息。</p>
+    <div class="login-heading"><div class="login-title-row"><h1>登录服务器</h1><div class="login-methods"><button type="button" class="text-button" data-open-services>反馈</button><button type="button" class="text-button" id="desktop-key-login" hidden>API Key 接入</button></div></div><p>填写 VPS 控制台提供的服务器登录信息。</p>
       <nav class="resource-links" aria-label="项目与社区"></nav>
     </div>
     <form id="login-form" autocomplete="off">
@@ -44,7 +44,7 @@
       <div><dt>累计费用</dt><dd id="api-spend">—</dd></div>
     </dl>
     <section class="api-usage" aria-labelledby="api-usage-title">
-      <header class="api-usage-heading"><div><h2 id="api-usage-title">模型用量</h2><p>当前 Key 累计</p></div><button class="text-button" type="button" id="api-usage-refresh">刷新用量</button></header>
+      <header class="api-usage-heading"><div><button type="button" class="text-button" id="api-usage-clear" title="隐藏当前列表，模型再次产生用量时显示累计值" disabled>清空</button><h2 id="api-usage-title">模型用量</h2><p>当前 Key 累计</p></div><button class="text-button" type="button" id="api-usage-refresh">刷新用量</button></header>
       <div class="api-usage-table" id="api-usage-content">
         <table id="api-model-table" hidden><thead><tr><th scope="col">模型</th><th scope="col">用量（Token）</th><th scope="col">费用（USD）</th></tr></thead><tbody id="api-models"></tbody></table>
         <p id="api-usage-message" role="status">正在查询用量…</p>
@@ -159,7 +159,7 @@
 <dialog id="key-list-dialog" class="config-dialog" aria-labelledby="key-list-title">
   <header class="titlebar"><span class="app-name" id="key-list-title">更换 Key</span><button class="close" type="button" id="key-list-close" aria-label="关闭"><svg viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></button></header>
   <div class="config-body key-library">
-    <div class="key-list-heading"><h2>已保存的 Key</h2><button type="button" class="text-button" id="key-add">添加 Key</button></div>
+    <div class="key-list-heading"><h2>Key 存档</h2><button type="button" class="text-button" id="key-add">添加 Key</button></div>
     <div id="key-list"></div>
     <form id="key-add-form" autocomplete="off" hidden>
       <label for="key-label">名称</label><input id="key-label" maxlength="64" placeholder="例如：测试网关" required>
@@ -177,7 +177,7 @@
     <div id="desktop-key-field"><label for="desktop-key-input">接入 Key</label><input type="password" id="desktop-key-input" placeholder="粘贴完整接入 Key" autocomplete="off" spellcheck="false" maxlength="2048" required></div>
     <p id="desktop-key-progress" role="status" aria-live="polite"></p>
     <div class="config-footer key-access-actions">
-      <button type="button" class="primary" id="key-library-entry">已保存的 Key</button>
+      <button type="button" class="primary" id="key-library-entry">Key 存档</button>
       <button type="button" class="key-secondary" id="legacy-history-entry" hidden>恢复旧会话</button>
       <button type="button" class="key-secondary" id="desktop-key-replace" hidden>更换 Key</button>
       <button type="button" class="key-secondary" id="desktop-key-refresh" hidden>刷新模型</button>

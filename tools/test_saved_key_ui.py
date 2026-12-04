@@ -37,7 +37,12 @@ with sync_playwright() as pw:
             case 'desktopKey.mode':result=true;break;
             case 'notice.state':result={accepted:true};break;
             case 'desktopKey.status':case 'desktopKey.refreshModels':result=status();break;
-            case 'desktopKey.balance':result={usedNanos:1200000000,remainingNanos:98800000000,models:[]};break;
+            case 'desktopKey.dashboardBalance':
+              result={snapshotId:'view',usedNanos:1200000000,remainingNanos:98800000000,
+                      models:window.rowsHidden?[]:[{model:'example',input:45,output:7,cacheRead:0,cacheWrite:0,costNanos:1200000000,unpricedTokens:0}]};break;
+            case 'desktopKey.clearUsageRows':
+              if(args.snapshotId!=='view')error='用量已更新';else window.rowsHidden=true;
+              break;
             case 'desktopKey.list':result=keys.map(k=>({...k,running:k.id===current,current:k.id===current}));break;
             case 'desktopKey.save':keys.push({id:'second',name:args.name});result=true;break;
             case 'desktopKey.rename':
@@ -74,6 +79,13 @@ with sync_playwright() as pw:
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(args.screenshots / "api-access.png"))
+    expect(page.locator("#api-models")).to_contain_text("example")
+    spend = page.locator("#api-spend").inner_text()
+    page.get_by_role("button", name="清空", exact=True).click()
+    expect(page.locator("#api-model-table")).to_be_hidden()
+    page.locator("#api-usage-refresh").click()
+    expect(page.locator("#api-model-table")).to_be_hidden()
+    expect(page.locator("#api-spend")).to_have_text(spend)
     page.locator("#api-manage-key").click()
     progress = page.locator("#desktop-key-progress")
     expect(progress).to_contain_text("补录 CloudCLI 网页授权")

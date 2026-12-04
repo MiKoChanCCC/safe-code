@@ -228,7 +228,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const assigned=(server.assignedIps||[]).filter(isPublicIpv4);setDetectedIpOptions(assigned);
       if(server.observedEgressIp){serverConnection.egressIp=server.observedEgressIp;$('#server-address').textContent=server.observedEgressIp;}
       if(server.ipPolicy)serverConnection.ingressIp=server.ipPolicy.ingressIp;
-      $('#ip-policy-summary').textContent=server.ipPolicy?.lockEgress?'住宅出口已固定；外部检测：'+(server.observedEgressIp||'待确认'):'未固定出口，当前实际出口：'+(server.observedEgressIp||'待确认');
+      $('#ip-policy-summary').textContent=server.ipPolicyDiagnostic || (server.ipPolicy?.lockEgress
+        ? (server.ipPolicyHealthy ? '住宅出口已固定，外部检测为 ' : '出口锁状态待检查，外部检测为 ')+(server.observedEgressIp||'待确认')
+        : '当前实际出口为 '+(server.observedEgressIp||'待确认'));
       renderDesktopCard();
       updateSocksCard(server.socksEgress);
       $('#mount-state').textContent=server.mountReady?'已安装':'未安装';$('#install-mount').disabled=server.mountReady;$('#install-mount').textContent=server.mountReady?'已安装':'安装';
@@ -964,7 +966,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       updateButton.disabled=unavailable||!updateAvailable;
       updateButton.textContent=publicGatewayNeedsCloudLogin?'保存授权并更新':'更新网关';
       $('#public-gateway-runtime').disabled=!ready;
-      $('#safe-code-api-enable').disabled=unavailable||checking||(publicGatewayEnabled&&!publicGatewayNeedsCloudKey)||updateAvailable;
+      const canReauthorize=publicGatewayEnabled&&!publicGatewayLegacy&&publicGatewayNeedsCloudKey;
+      $('#safe-code-api-enable').disabled=unavailable||checking||(publicGatewayEnabled&&!publicGatewayNeedsCloudKey)||(updateAvailable&&!canReauthorize);
       $('#safe-code-api-enable').textContent=publicGatewayNeedsCloudKey&&publicGatewayEnabled?'重新授权':publicGatewayEnabled?'已启用':'启用';
       $('#safe-code-api-manage').disabled=unavailable||!publicGatewayEnabled||publicGatewayLegacy;
       $('#safe-code-api-repair').disabled=unavailable;
@@ -1275,13 +1278,17 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(attempt!==connectionAttempt)return;
           renderPublicGatewayStatus(status);
         }
-        if(updating!==publicGatewayUpgrade)return;
+        const authorizeExisting=!updating&&!publicGatewayMissing&&!publicGatewayLegacy&&!!cloudcli;
+        if(updating!==publicGatewayUpgrade&&!authorizeExisting)return;
         if(publicGatewayMissing||publicGatewayUpgrade||cloudcli){
           clearCloudAuthorization();
-          setPublicGatewayOperation(updating?'正在更新公网网关。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
+          setPublicGatewayOperation(authorizeExisting?'正在验证 CloudCLI 授权。':updating?'正在更新公网网关。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
+          const installArgs={accepted:true};
+          if(cloudcli)installArgs.cloudcli=cloudcli;
+          if(authorizeExisting)installArgs.authorizeExisting=true;
           const status=updating&&!publicGatewayLegacy&&!cloudcli?
             await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false}):
-            await native('safeCodeApi.install',cloudcli?{accepted:true,cloudcli}:{accepted:true},{
+            await native('safeCodeApi.install',installArgs,{
             ms:13*60000,message:'等待网关部署结果超时，服务器可能仍在处理。'
           });
           if(attempt!==connectionAttempt)return;
@@ -1362,7 +1369,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function rememberApiMode(enabled){
       apiModeWrite=apiModeWrite.then(()=>native('desktopKey.mode',{enabled})).catch(()=>{});
     }
-    let apiReturn='login', apiRequest=0, apiFetching=false;
+    let apiReturn='login', apiRequest=0, apiFetching=false, usageSnapshot=null;
     const usd=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:4});
     const tokens=new Intl.NumberFormat('zh-CN');
     function money(value){
@@ -1383,10 +1390,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#api-manage-key').textContent=keyState.running?'接入设置':'恢复接入';
       setLaunchAvailability('api-open-claude',!!keyState.running&&!keyBusy);
       $('#api-usage-refresh').disabled=!keyState.running||apiFetching;
+      $('#api-usage-clear').disabled=!keyState.running||apiFetching||!usageSnapshot||apiTable.hidden;
       renderApiDuration();
     }
     function resetApiUsage(message){
-      apiRequest++;apiFetching=false;
+      apiRequest++;apiFetching=false;usageSnapshot=null;
       $('#api-balance').textContent=$('#api-spend').textContent='—';
       $('#api-models').replaceChildren();apiTable.hidden=true;
       apiUsage.hidden=false;apiUsage.textContent=message;
@@ -1396,8 +1404,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       apiFetching=true;renderApi();
       const request=++apiRequest;
       try{
-        const data=await native('desktopKey.balance');
+        const data=await native('desktopKey.dashboardBalance');
         if(request!==apiRequest)return;
+        usageSnapshot=data.snapshotId;
         $('#api-balance').textContent=data.remainingNanos===null?'不限额':money(data.remainingNanos);
         $('#api-spend').textContent=money(data.usedNanos);
         const rows=Array.isArray(data.models)?data.models:[];
@@ -1414,7 +1423,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         });
         $('#api-models').replaceChildren(...elements);
         apiTable.hidden=!rows.length;apiUsage.hidden=!!rows.length;
-        apiUsage.textContent=Array.isArray(data.models)?'当前 Key 暂无模型用量。':'当前网关版本暂不提供模型明细。';
+        apiUsage.textContent=Array.isArray(data.models)?'暂无可显示的模型用量。':'当前网关版本暂不提供模型明细。';
       }catch{
         if(request!==apiRequest)return;
         apiUsage.hidden=false;
@@ -1440,6 +1449,21 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     $('#api-server-mode').onclick=closeApiAccess;
     $('#api-usage-refresh').onclick=refreshApiUsage;
+    $('#api-usage-clear').onclick=async()=>{
+      if(!usageSnapshot||apiFetching)return;
+      const request=++apiRequest;
+      apiFetching=true;renderApi();
+      try{
+        await native('desktopKey.clearUsageRows',{snapshotId:usageSnapshot});
+        if(request!==apiRequest)return;
+        usageSnapshot=null;$('#api-models').replaceChildren();apiTable.hidden=true;
+        apiUsage.hidden=false;apiUsage.textContent='列表已清空，模型再次产生用量时会显示累计值。';
+      }catch(error){
+        if(request===apiRequest){apiUsage.hidden=false;apiUsage.textContent=error.message;}
+      }finally{
+        if(request===apiRequest){apiFetching=false;renderApi();}
+      }
+    };
     $('#api-open-claude').onclick=()=>openLocalClient($('#api-open-claude'),'claudeDesktop.open',renderApi);
     const languageButton = $('#api-client-language');
     languageButton.onclick = async () => {

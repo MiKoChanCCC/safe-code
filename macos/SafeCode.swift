@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.41"
+private let safeCodeVersion = "0.4.44"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -1114,6 +1114,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           return state.id===id&&state.count===count&&state.native===(count>0)&&state.visible &&
             (!id||document.querySelector('#'+id).classList.contains('native-dialog-front'));
         },id||'main window');
+        // Exercise the installed main WebView with deterministic balance responses in the isolated smoke session.
+        const send=chrome.webview.postMessage, byId=id=>document.getElementById(id);
+        let sampleInput=10, hiddenAt=null;
+        chrome.webview.postMessage=message=>{
+          let result;
+          if(message.op==='desktopKey.status')result={running:true,configured:true,gatewayConnected:true};
+          else if(message.op==='desktopKey.dashboardBalance'){
+            const row={model:'example',input:sampleInput,output:0,cacheRead:0,cacheWrite:0,costNanos:sampleInput*1000000,unpricedTokens:0};
+            result={snapshotId:'example-view',usedNanos:row.costNanos,remainingNanos:1000000000-row.costNanos,models:hiddenAt===sampleInput?[]:[row]};
+          }else if(message.op==='desktopKey.clearUsageRows'&&message.args.snapshotId==='example-view'){
+            hiddenAt=sampleInput;result=true;
+          }else return send(message);
+          queueMicrotask(()=>window.safeCodeNativeResponse({id:message.id,result}));
+        };
+        try{
+          showScreen('login');byId('desktop-key-login').click();
+          await waitPanel('desktop-key-dialog',1);
+          await waitFor(()=>!byId('desktop-key-open').hidden,'active key');
+          byId('desktop-key-close').click();await waitPanel('',0);
+          byId('desktop-key-login').click();
+          await waitFor(()=>!byId('api-usage-clear').disabled,'model list');
+          const spend=byId('api-spend').textContent, balance=byId('api-balance').textContent;
+          byId('api-usage-clear').click();
+          await waitFor(()=>byId('api-model-table').hidden && !byId('api-usage-refresh').disabled,'cleared model list');
+          if(byId('api-spend').textContent!==spend||byId('api-balance').textContent!==balance)throw Error('Clearing the list changed a total');
+          byId('api-usage-refresh').click();
+          await waitFor(()=>!byId('api-usage-refresh').disabled,'unchanged usage');
+          if(!byId('api-model-table').hidden)throw Error('Unchanged model returned after refresh');
+          sampleInput=17;byId('api-usage-refresh').click();
+          await waitFor(()=>byId('api-models').querySelector('td')?.textContent==='17','cumulative model usage');
+          if(byId('api-models').querySelector('td:last-child')?.textContent!=='$0.017')throw Error('Cumulative model fee missing');
+          // Restore the disconnected fixture used by the subsequent native dialog checks.
+          chrome.webview.postMessage=send;byId('api-manage-key').click();await waitPanel('desktop-key-dialog',1);
+          await waitFor(()=>byId('desktop-key-open').hidden,'disconnected key');byId('desktop-key-close').click();await waitPanel('',0);
+        }finally{chrome.webview.postMessage=send;}
         showScreen('api');
         await waitFor(()=>innerWidth===660,'API window width');
         const language=document.querySelector('#api-client-language');

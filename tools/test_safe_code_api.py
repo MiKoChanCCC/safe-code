@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 """Safe Code API management, queue and usage checks using disposable state."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -232,7 +232,8 @@ class SafeCodeApiTest(unittest.TestCase):
 
         backend = SimpleNamespace(resume_active=resume)
         queue = unittest.mock.Mock()
-        handler.server = SimpleNamespace(account=lambda *args, **kwargs: SimpleNamespace(cloudcli=backend), queue=queue)
+        handler.server = SimpleNamespace(account=lambda *args, **kwargs: SimpleNamespace(cloudcli=backend),
+                                         queue=queue, registry=self.registry)
         self.assertIs(handler.execute_message(payload, stream=unittest.mock.Mock()), response)
         handler.verify_admitted_device.assert_called_once_with()
         handler.check_model.assert_called_once_with(payload['model'])
@@ -1159,24 +1160,39 @@ if sys.stdin.buffer.read(1) == b'\r':
         handler.digest = self.digests[0]
         handler.device_failure = None
         handler.headers = {'X-SafeCode-Diagnostics': '1'}
-        for reason in ('session_unmatched', 'question_closing', 'previous_unconfirmed', 'private content'):
+        cases = (
+            ('session_route', 'session_unmatched', 'session_unmatched'),
+            ('session_route', 'question_closing', 'question_closing'),
+            ('session_route', 'previous_unconfirmed', 'previous_unconfirmed'),
+            ('session_route', 'source_session_running', 'source_session_running'),
+            ('session_route', 'source_state_unknown', 'source_state_unknown'),
+            ('session_route', 'side_reply_pending', 'side_reply_pending'),
+            ('session_route', 'private content', 'session_conflict'),
+            ('gateway_validation', 'permission_mode_missing', 'permission_mode_missing'),
+            ('gateway_validation', 'permission_mode_mismatch', 'permission_mode_mismatch'),
+            ('gateway_validation', 'private content', 'validation_conflict'),
+            ('gateway_queue', 'permission_mode_in_flight', 'permission_mode_in_flight'),
+            ('gateway_queue', 'permission_mode_mismatch', 'permission_mode_mismatch'),
+        )
+        for stage, reason, expected in cases:
             handler.route_conflict = reason
             with handler.request_diagnostic('cloudcli'):
-                server.diagnostic(stage='session_route')
+                server.diagnostic(stage=stage)
                 with self.assertLogs(server.__name__, level='WARNING') as logs:
                     report = handler.diagnostic_result(409, 'invalid_request_error')
-            expected = 'session_conflict' if reason == 'private content' else reason
             self.assertEqual([r.getMessage() for r in logs.records], [
                 f"SafeCode Desktop 409 request={report['id']} endpoint=messages "
-                f"stage=session_route reason={expected} elapsed_ms={report['gatewayMs']}"])
+                f"stage={stage} reason={expected} elapsed_ms={report['gatewayMs']}"])
             self.assertNotIn('route_reason', report)
         with self.assertNoLogs(server.__name__, level='WARNING'):
-            with handler.request_diagnostic('cloudcli'):
-                server.diagnostic(stage='device_check')
-                handler.diagnostic_result(409, 'invalid_request_error')
+            handler.route_conflict = 'private content'
+            for stage in ('device_check', 'gateway_queue'):
+                with handler.request_diagnostic('cloudcli'):
+                    server.diagnostic(stage=stage)
+                    handler.diagnostic_result(409, 'invalid_request_error')
             handler.headers.clear()
             with handler.request_diagnostic('cloudcli'):
-                server.diagnostic(stage='session_route')
+                server.diagnostic(stage='gateway_validation')
                 self.assertIsNone(handler.diagnostic_result(409, 'invalid_request_error'))
 
     def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
@@ -1193,11 +1209,51 @@ if sys.stdin.buffer.read(1) == b'\r':
                 handler.message_error(object(), 503, 'api_error', 'private error detail')
         event = handler.wfile.getvalue().decode().splitlines()
         self.assertEqual(event[0], 'event: error')
-        report = json.loads(event[1].removeprefix('data: '))['safeCodeDiagnostic']
+        payload = json.loads(event[1].removeprefix('data: '))
+        self.assertNotIn('code', payload['error'])
+        report = payload['safeCodeDiagnostic']
         self.assertEqual(report['gatewayStatus'], 503)
         self.assertEqual([r.getMessage() for r in logs.records], [
             f"SafeCode Desktop 503 request={report['id']} endpoint=messages "
             f"stage=cloudcli_response reason=api_error elapsed_ms={report['gatewayMs']}"])
+
+    def test_device_lease_expired_at_admission_reports_offline_without_dispatch(self):
+        for queued_stream in (False, True):
+            with self.subTest(queued_stream=queued_stream):
+                handler = object.__new__(server.PublicHandler)
+                handler.path = '/v1/messages'
+                handler.headers = {'X-SafeCode-Diagnostics':'1', 'X-SafeCode-Device-Proof':'fixture'}
+                handler.digest, handler.platform = self.digests[0], 'macos'
+                handler.device = {'id':'fixture-device'}
+                handler.device_failure = None
+                handler.sse_started = queued_stream
+                handler.wfile = io.BytesIO()
+                handler.reply = Mock()
+                account = Mock(return_value=None)
+                handler.server = SimpleNamespace(
+                    account=account, registry=self.registry,
+                    queue=SimpleNamespace(slot=lambda *args, **kwargs: nullcontext()),
+                    devices=SimpleNamespace(enrolled=Mock(return_value={'expires':time.time()-1})))
+                stream = Mock() if queued_stream else None
+                with handler.request_diagnostic('cloudcli'):
+                    with self.assertRaises(GatewayError) as rejected:
+                        handler.execute_message({'model':'claude-test'}, stream=stream)
+                    with self.assertLogs(server.__name__, level='WARNING') as logs:
+                        handler.message_error(stream, rejected.exception.status, 'api_error', str(rejected.exception))
+                        report = handler.diagnostic_result(503, 'api_error') if not queued_stream else None
+                self.assertEqual(rejected.exception.status, 503)
+                self.assertIn('stage=device_check reason=device_offline', logs.output[0])
+                account.assert_called_once_with(handler.digest, handler.platform, handler.device, create=False)
+                if queued_stream:
+                    handler.reply.assert_not_called()
+                    event = handler.wfile.getvalue().decode().splitlines()
+                    self.assertEqual(event[0], 'event: error')
+                    payload = json.loads(event[1].removeprefix('data: '))
+                    self.assertEqual(payload['safeCodeDiagnostic']['stage'], 'device_check')
+                else:
+                    status, payload = handler.reply.call_args.args
+                    self.assertEqual((status, report['stage']), (503, 'device_check'))
+                self.assertEqual(payload['error']['code'], 'device_offline')
 
     @patch.object(server, 'device_service_problem', return_value=None)
     @patch.object(server, 'load_cloudcli_config', return_value={'fixture': True})

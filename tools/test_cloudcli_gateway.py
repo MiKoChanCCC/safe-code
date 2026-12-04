@@ -603,7 +603,6 @@ class CloudCLIStreamTests(unittest.TestCase):
 
     def test_websocket_waits_for_confirmed_native_queue_before_first_provider_event(self):
         from websocket import WebSocketTimeoutException
-        clock = 0
         frames = [
             {'kind': 'text', 'role': 'assistant', 'content': 'Sonnet reply', 'sessionId': CLOUD_SESSION},
             {'kind': 'complete', 'exitCode': 0, 'sessionId': CLOUD_SESSION},
@@ -621,15 +620,24 @@ class CloudCLIStreamTests(unittest.TestCase):
                 clock = 20 * 60
                 return super().recv_data(control_frame=control_frame)
 
-        socket = QueuedSocket(None, frames)
-        source = gateway.CloudCliSocketEvents(socket, CLOUD_SESSION)
-        source.startup_active = lambda: clock >= 20
-        with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock):
-            with self.assertRaises(StopIteration) as completed:
-                next(gateway.cloudcli_events(source, gateway.CloudCliProgress(None, None)))
-        self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
-        self.assertEqual(completed.exception.value[1][0]['text'], 'Sonnet reply')
-        self.assertEqual(clock, 1200)
+        for active_at, expected_checks in ((1, [1]), (20, [1, 11, 21])):
+            with self.subTest(active_at=active_at):
+                clock = 0
+                checks = []
+
+                def startup_active():
+                    checks.append(clock)
+                    return clock >= active_at
+
+                source = gateway.CloudCliSocketEvents(QueuedSocket(None, frames), CLOUD_SESSION)
+                source.startup_active = startup_active
+                with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock):
+                    with self.assertRaises(StopIteration) as completed:
+                        next(gateway.cloudcli_events(source, gateway.CloudCliProgress(None, None)))
+                self.assertEqual(checks, expected_checks)
+                self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
+                self.assertEqual(completed.exception.value[1][0]['text'], 'Sonnet reply')
+                self.assertEqual(clock, 1200)
 
     def test_websocket_keeps_original_stream_open_for_background_completion(self):
         from websocket import WebSocketTimeoutException
@@ -3895,6 +3903,30 @@ class CloudCLIGatewayTests(unittest.TestCase):
             backend.prepare_project(project, workspace)
         self.assertEqual(failure.exception.status, 409)
 
+    def test_repeated_tool_progress_keeps_one_preview_and_all_actionable_notices(self):
+        progress = gateway.CloudCliProgress(None, 'https://cloud.example')
+        progress.session = CLOUD_SESSION
+        for index in range(10):
+            identifier = f'read-{index}'
+            progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': identifier})
+            progress.feed({'kind': 'tool_result', 'toolId': identifier, 'content': f'output {index}'})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'failed-read'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'failed-read', 'content': 'Missing file', 'isError': True})
+        progress.feed({'kind': 'permission_request', 'requestId': 'approval', 'toolName': 'Write'})
+        progress.feed({'kind': 'permission_resolved', 'requestId': 'approval'})
+        progress.feed({'kind': 'task_status', 'taskId': 'background', 'status': 'running', 'description': 'Read sample inputs'})
+        progress.feed({'kind': 'task_notification', 'taskId': 'background', 'status': 'completed', 'summary': 'Read sample inputs'})
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Fixture answer'})
+        visible = progress.finish()[0]['text']
+        self.assertEqual(visible.count('正在运行 `Read`'), 1)
+        self.assertEqual(visible.count('`Read` 已返回'), 1)
+        self.assertEqual(visible.count('Read sample inputs'), 1)
+        self.assertEqual(visible.count('后台任务已完成'), 1)
+        for text in ('output 0', '`Read` 失败', 'Missing file', '`Write` 等待授权',
+                     '后台任务管理', '工具调用 11 次', '后台任务 1 项', 'Fixture answer'):
+            self.assertIn(text, visible)
+        self.assertNotIn('output 9', visible)
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [
@@ -4001,6 +4033,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
             status, reply = self.request(side)
             self.assertEqual((status,reply.get('content')), (200,[{'type':'text','text':'Answer A'}]), reply)
             self.assertEqual(self.request(side), (200,reply))
+            self.assertEqual(meter.call_count, 1)
+            with closing(sqlite3.connect(self.manager.cloudcli.path)) as db, db:
+                changed = db.execute("UPDATE requests SET reply=NULL WHERE identity LIKE 'side:%'").rowcount
+                self.assertEqual(changed, 1)
+            pending, error = self.request(side)
+            self.assertEqual(pending, 409)
+            self.assertEqual(error['error']['message'], '这条侧问已提交，尚无已确认的回复。')
             self.assertEqual(meter.call_count, 1)
         send, = actions
         self.assertEqual(send['sessionId'], 'side-session-fixture')
@@ -4868,6 +4907,34 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(gateway.CloudCliError,'verified Desktop prefix'):
                 backend.fork_desktop_branch(branch, db=db)
 
+    def test_legacy_tail_with_malformed_running_row_is_a_route_conflict(self):
+        backend = self.manager.cloudcli
+        branch = ('source-scope', CLOUD_SESSION, None, '', MODEL, None, None)
+        history = [{'role':'assistant', 'content':'confirmed reply'}]
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript("CREATE TABLE sessions(scope, session, history);"
+                             "CREATE TABLE anchor_receipts(scope, session, dispatched, ended);")
+            db.execute("INSERT INTO sessions VALUES (?,?,?)", ('source-scope', CLOUD_SESSION, 'prefix'))
+            db.execute("INSERT INTO anchor_receipts VALUES (?,?,1,2)", ('source-scope', CLOUD_SESSION))
+            with patch.object(backend, 'running_sessions', return_value=[None]), \
+                    patch.object(backend, 'history_pages') as history_pages:
+                with self.assertRaises(gateway.CloudCliError) as caught:
+                    backend.legacy_tail_matches(db, branch, 'prefix', history)
+                self.assertEqual((caught.exception.status, caught.exception.route_reason), (409, 'source_state_unknown'))
+                history_pages.assert_not_called()
+
+    def test_fork_requires_an_identifiable_idle_source(self):
+        backend = self.manager.cloudcli
+        branch = ('source-scope', CLOUD_SESSION, None, None, MODEL, 'anchor', 'anchor')
+        for rows, reason in [([None], 'source_state_unknown'), ([{}], 'source_state_unknown'),
+                             ([{'sessionId': CLOUD_SESSION}], 'source_session_running')]:
+            with self.subTest(rows=rows), patch.object(backend, 'running_sessions', return_value=rows), \
+                    patch.object(backend, 'web_request') as upstream:
+                with self.assertRaises(gateway.CloudCliError) as caught:
+                    backend.fork_desktop_branch(branch)
+                self.assertEqual((caught.exception.status, caught.exception.route_reason), (409, reason))
+                upstream.assert_not_called()
+
     def test_latest_fork_waits_for_its_known_earlier_user_rows(self):
         backend = self.manager.cloudcli
         source = [cloud_user(text) for text in ('First prompt.', 'Second prompt.', 'Latest prompt.')]
@@ -5185,6 +5252,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as conflict:
                 manager.run(turn, session_header=scope, permission_mode='acceptEdits')
             self.assertEqual(conflict.exception.status, 409)
+            self.assertEqual(conflict.exception.route_reason, 'permission_mode_mismatch')
             turn['safeguards'][0]['classifier_context']['permission_mode'] = 'unsupported'
             with self.assertRaises(gateway.CloudCliError) as invalid:
                 manager.run(turn, session_header=scope)
@@ -5194,6 +5262,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as missing:
                 manager.run(turn, session_header=scope, permission_mode='native')
             self.assertEqual(missing.exception.status, 409)
+            self.assertEqual(missing.exception.route_reason, 'permission_mode_missing')
             probe = {'model':turn['model'], 'max_tokens':1, 'messages':[{'role':'user','content':'.'}]}
             for mode in ('native','plan'):
                 self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')

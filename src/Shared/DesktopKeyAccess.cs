@@ -159,6 +159,64 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return await FetchBalanceAsync(remote,ct).ConfigureAwait(false);
     }
 
+    private sealed record UsageSnapshot(string Id, string EntryId, IReadOnlyList<KeyModelUsage> Rows);
+    private UsageSnapshot? dashboardSnapshot;
+
+    internal async Task<KeyBalance> DashboardBalanceAsync(CancellationToken ct)
+    {
+        Ticket ticket;
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!Running) throw new InvalidOperationException("API Key 接入尚未启动。");
+            ticket = Load().Remote;
+        }
+        finally { gate.Release(); }
+
+        var balance = await FetchBalanceAsync(ticket, ct);
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!Running || Load().Remote != ticket) throw new InvalidOperationException("接入 Key 已切换，请刷新用量。");
+            var entries = ReadEntries();
+            var index = entries.FindIndex(entry => entry.Remote == ticket);
+            var entry = entries[index];
+            if (balance.Models == null) { dashboardSnapshot = null; return balance; }
+            var hidden = entry.HiddenUsage;
+            if (hidden != null && balance.Models.Any(row => hidden.TryGetValue(row.Model, out var old) && !row.SameUsage(old)))
+            {
+                foreach (var row in balance.Models)
+                    if (hidden.TryGetValue(row.Model, out var old) && !row.SameUsage(old)) hidden.Remove(row.Model);
+                WriteEntries(entries);
+            }
+            var visible = balance.Models.Where(row => hidden?.ContainsKey(row.Model) != true).ToArray();
+            dashboardSnapshot = new(Guid.NewGuid().ToString("N"), entry.Id, visible);
+            return balance with { Models = visible, SnapshotId = dashboardSnapshot.Id };
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task<bool> ClearDashboardRowsAsync(string snapshotId, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var snapshot = dashboardSnapshot;
+            if (!Running || snapshot == null || snapshot.Id != snapshotId)
+                throw new InvalidOperationException("用量已更新，请刷新后重试。");
+            var entries = ReadEntries();
+            var entry = FindEntry(entries, snapshot.EntryId);
+            if (entry.Remote != Load().Remote) throw new InvalidOperationException("接入 Key 已切换，请刷新用量。");
+            var hidden = entry.HiddenUsage ?? new Dictionary<string, KeyModelUsage>();
+            foreach (var row in snapshot.Rows) hidden[row.Model] = row;
+            entries[entries.IndexOf(entry)] = entry with { HiddenUsage = hidden };
+            WriteEntries(entries);
+            dashboardSnapshot = null;
+            return true;
+        }
+        finally { gate.Release(); }
+    }
+
     private static async Task<KeyBalance> FetchBalanceAsync(Ticket remote,CancellationToken ct)
     {
         using var client=Remote(remote);
@@ -185,9 +243,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     }
 
     internal sealed record KeyModelUsage(string Model,long Input,long Output,long CacheRead,long CacheWrite,
-        long CostNanos,long UnpricedTokens);
+        long CostNanos,long UnpricedTokens)
+    {
+        internal bool SameUsage(KeyModelUsage other) => Input == other.Input && Output == other.Output &&
+            CacheRead == other.CacheRead && CacheWrite == other.CacheWrite;
+    }
     internal sealed record KeyBalance(long UsedNanos,long? RemainingNanos,IReadOnlyList<KeyModelUsage>? Models)
     {
+        public string? SnapshotId { get; init; }
         private static string Usd(long nanos)=>"$"+(nanos/1_000_000_000m).ToString("0.00##",System.Globalization.CultureInfo.InvariantCulture);
         public string Used=>"已用 "+Usd(UsedNanos);
         public string Remaining=>RemainingNanos is long amount?"余额 "+Usd(amount):"不限额";
@@ -197,7 +260,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         if(profileDirectory!=null)return profileDirectory;
         if(OperatingSystem.IsWindows() && saved!=null)
         {
-            foreach(var library in new[] { WindowsProfileLibrary(true), WindowsProfileLibrary(false) })
+            foreach(var library in WindowsProfileSearchOrder().Select(root=>Path.Combine(root,"configLibrary")))
                 if(File.Exists(Path.Combine(library,saved.Profile+".json")))return library;
         }
         return ProfileLibrary();
@@ -205,28 +268,43 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal static string ProfileLibrary()
     {
         if(OperatingSystem.IsMacOS())return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Library/Application Support/Claude-3p/configLibrary");
-        return WindowsProfileLibrary(PrefersPackagedProfile());
+        return Path.Combine(WindowsProfileSearchOrder().First(),"configLibrary");
     }
 
-    private static string WindowsProfileLibrary(bool packaged) => Path.Combine(WindowsUserData(packaged),"configLibrary");
+    internal static readonly string[] WindowsPackageFamilies =
+        ["AnthropicPBC.Claude_fnn82j28hfe8t", "Claude_pzs8sxrjxfjjc"];
 
-    internal static string WindowsUserData(bool packaged)
+    internal static string WindowsUserData(string? family)
     {
-        var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(packaged?Path.Combine(local,"Packages","Claude_pzs8sxrjxfjjc","LocalCache","Local"):local,
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(family == null ? local : Path.Combine(local,"Packages",family,"LocalCache","Local"),
             "Claude-3p");
+    }
+
+    private static IEnumerable<string> WindowsProfileSearchOrder()
+    {
+        var installed = WindowsPackageFamilies.Where(IsPackageInstalled).ToArray();
+        foreach (var family in installed) yield return WindowsUserData(family);
+        yield return WindowsUserData(null);
+        // Retain an existing binding when a Store update replaced its package identity.
+        foreach (var family in WindowsPackageFamilies.Except(installed)) yield return WindowsUserData(family);
+    }
+
+    internal string? WindowsProfileFamily()
+    {
+        var library = Library(Configured ? Load() : null);
+        return WindowsPackageFamilies.FirstOrDefault(family => string.Equals(library,
+            Path.Combine(WindowsUserData(family),"configLibrary"),StringComparison.OrdinalIgnoreCase));
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
     private static extern int GetPackagesByPackageFamily(string packageFamilyName,ref uint count,IntPtr names,
         ref uint bufferLength,IntPtr buffer);
 
-    internal bool UsesPackagedProfile()=>string.Equals(Library(Load()),WindowsProfileLibrary(true),StringComparison.OrdinalIgnoreCase);
-
-    private static bool PrefersPackagedProfile()
+    private static bool IsPackageInstalled(string family)
     {
         uint count=0,length=0;
-        int result=GetPackagesByPackageFamily("Claude_pzs8sxrjxfjjc",ref count,IntPtr.Zero,ref length,IntPtr.Zero);
+        int result=GetPackagesByPackageFamily(family,ref count,IntPtr.Zero,ref length,IntPtr.Zero);
         return result==122 && count>0;
     }
     // Certificate pinning authenticates the gateway directly; proxy CONNECT tunnels only add a failure point.
@@ -771,7 +849,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         finally{CryptographicOperations.ZeroMemory(data);}
     }
 
-    private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null);
+    private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null,
+        Dictionary<string, KeyModelUsage>? HiddenUsage=null);
     private string KeyListPath=>Path.Combine(dataDirectory,"desktop-key-list.state");
     private List<KeyEntry> ReadEntries(bool includeCurrent=true)
     {
@@ -1368,22 +1447,32 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         bool checkDevice=false,SshSession? deviceSession=null,string savedId="",DevicePath? devicePath=null)
     {
         await gate.WaitAsync(ct);
+        var phase=KeyEnablePhase.LocalState;
         try
         {
             var previous=Configured?Load():null;
             if(previous?.UnbindPending==true&&(savedId==""||FindEntry(ReadEntries(),savedId).Remote==previous.Remote))throw new InvalidOperationException(UnbindPendingMessage);
             if(useSaved&&previous==null)throw new InvalidOperationException("没有保存的接入 Key，请输入新的 Key。");
             if(previous!=null&&!replace&&!useSaved)throw new InvalidOperationException("请使用「更换 Key」切换已保存的接入。");
+            if(verified==null&&savedId.Length==0&&!useSaved)phase=KeyEnablePhase.Ticket;
             var t=verified?.Remote??(savedId.Length>0?FindEntry(ReadEntries(),savedId).Remote:useSaved?previous!.Remote:Ticket.Parse(code.Trim()));
             bool controlReady=verified?.HostSession==null?device!=null:device!=null&&hostReady?.Invoke()==true;
             if(verified!=null&&(!controlReady||replace!=verified.Replace||useSaved!=verified.UseSaved||
                useSaved&&t!=previous!.Remote))
                 throw new InvalidOperationException("接入配置已变更，请重新验证设备。");
+            phase=KeyEnablePhase.ModelCatalog;
             using var client=Remote(t);using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var (models,classifier,missingWebAccount)=await FetchModelCatalogAsync(client,timeout.Token);
             if(checkDevice)
             {
+                phase=KeyEnablePhase.DeviceCapability;
+                if(previous?.Remote==t&&previous.Device!=null&&relay is {} current)
+                {
+                    await current.Connection.CheckDeviceAsync(true,timeout.Token);
+                    current.MissingWebAccount=missingWebAccount;
+                    return Status();
+                }
                 var priorDevice=previous?.Remote==t?previous.Device:null;
                 if(priorDevice?.DeviceId.StartsWith("ssh-",StringComparison.Ordinal)==true)
                 {
@@ -1398,10 +1487,13 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 {
                     if(!available.TryGetProperty("httpsTunnel",out var tunnel)||tunnel.ValueKind!=JsonValueKind.True)
                         throw new InvalidOperationException("此网关尚未支持通过 HTTPS 建立本机远程控制。");
-                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:savedId.Length>0&&previous!=null&&previous.Remote!=t);
+                    return new DeviceSetup(t,replace,useSaved,priorDevice,Switching:previous!=null&&previous.Remote!=t);
                 }
                 if(priorDevice!=null)throw new InvalidOperationException("该 Key 的设备授权已不可用，请联系网关管理员。");
+                if(previous?.Device!=null)
+                    throw new InvalidOperationException("新网关未提供设备授权。请核对新网关版本后再切换 Key。");
             }
+            phase=KeyEnablePhase.Profile;
             string lib=Library(previous),profileId=previous?.Profile??Guid.NewGuid().ToString();
             string metaPath=Path.Combine(lib,"_meta.json"),profilePath=Path.Combine(lib,profileId+".json");
             byte[]? originalMeta=ReadOptionalFile(metaPath),originalProfile=ReadOptionalFile(profilePath);
@@ -1481,7 +1573,23 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     dataDirectory,historyOrganization,protect,token,historySource));
             return Status();
         }
-        catch(Exception error)when(IsProfileAccessError(error)){throw ProfileError(error);}
+        catch(OperationCanceledException error) when(!ct.IsCancellationRequested)
+        {
+            var timeout=new TimeoutException("等待 Key 验证或设备检查超时，请重试。",error);
+            KeyEnableDiagnosis.Mark(timeout,phase);
+            throw timeout;
+        }
+        catch(Exception error)when(IsProfileAccessError(error))
+        {
+            var failure=ProfileError(error);
+            KeyEnableDiagnosis.Mark(failure,phase);
+            throw failure;
+        }
+        catch(Exception error)
+        {
+            KeyEnableDiagnosis.Mark(error,phase);
+            throw;
+        }
         finally{gate.Release();}
     }
 
