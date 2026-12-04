@@ -1953,10 +1953,18 @@ class CloudCliProgress:
             if not quiet:
                 self.notice('正在执行工具操作')
 
-    def bash_activity(self, parent):
+    def bash_activity(self, parent, data=None):
         self.flush_answer()
-        self.activity(quiet=self.has_assistant_text or bool(self.pending[:self.sent].strip()))
-        if not parent:
+        # Native-like trace: the start line carries the command itself. Trace content
+        # never re-enters the model request (the gateway strips Desktop history), so
+        # showing it here does not expose the relay upstream.
+        self.activity(quiet=True)
+        detail = self.preview(self.fields(data, {'description': '说明', 'command': '命令'}), 600)
+        if parent:
+            owner = self.agent_labels.get(parent, self.tools.get(parent, 'CloudCLI'))
+            self.activity_detail('子任务 · 正在运行命令', owner+('\n'+detail if detail else ''))
+        else:
+            self.activity_detail('正在运行命令', detail)
             self.separate_answer_after_bash = True
 
     def activity_detail(self, title, output):
@@ -2049,17 +2057,19 @@ class CloudCliProgress:
             return
         self.reported_results.add(identifier)
         tool = self.tools[identifier]
-        if tool in ('AskUserQuestion','CloudCLI') or (tool == 'Bash' and not failed):
+        if tool in ('AskUserQuestion','CloudCLI'):
             return
-        state = '失败' if failed else '已返回'
+        # Native trace shows every step's lifecycle. Bash gets a compact done/failed
+        # marker with no terminal output, so the command and its stdout/stderr stay private.
+        state = '失败' if failed else ('已完成' if tool == 'Bash' else '已返回')
         if parent:
             if tool in ('ToolSearch', 'TaskStop'):
                 return
             owner = self.agent_labels.get(parent,self.tools[parent])
-            detail = self.result_preview(output) if tool != 'Bash' else None
+            detail = self.result_preview(output)
             self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+detail if detail else ''))
         else:
-            detail = None if tool == 'Bash' else self.result_preview(output)
+            detail = self.result_preview(output)
             self.activity_detail(f'`{tool}` {state}', detail)
 
     def incomplete(self, message, status=502):
@@ -2150,7 +2160,7 @@ class CloudCliProgress:
             if tool in ('Agent', 'Task') and isinstance(data, dict) and isinstance(data.get('description'), str):
                 self.agent_labels[identifier] = self.preview(data['description'].strip(), 160) or tool
             if tool == 'Bash':
-                self.bash_activity(parent)
+                self.bash_activity(parent, data)
                 self.track_device_command(identifier, data)
             elif tool == 'AskUserQuestion':
                 if tool in self.native_tools:
@@ -2232,7 +2242,7 @@ class CloudCliSideProgress(CloudCliProgress):
     def notice(self, title, output=None, *, action=None):
         pass
 
-    def bash_activity(self, parent):
+    def bash_activity(self, parent, data=None):
         self.activity()
 
 

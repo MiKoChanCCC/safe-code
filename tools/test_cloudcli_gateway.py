@@ -247,25 +247,32 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
         self.assertIn('printf hello', content['text'])
 
-    def test_quiet_bash_flushes_translated_progress_before_the_result(self):
+    def test_bash_start_line_flushes_translated_progress_first(self):
         from unittest.mock import Mock
 
         translator = Mock(side_effect=['正在检查。', '检查完成。'])
         stream = Mock()
         progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
         progress.feed({'kind': 'stream_delta', 'content': 'Checking.'})
-        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'check'})
-        stream.text.assert_called_once_with('正在检查。')
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'check',
+                       'toolInput': {'description': 'Check the fixture', 'command': 'secret command'}})
+        self.assertEqual(stream.text.call_args_list[0].args[0], '正在检查。')
+        self.assertIn('正在运行命令', stream.text.call_args_list[1].args[0])
         progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Checking.'})
         progress.feed({'kind': 'tool_result', 'toolId': 'check', 'content': 'private stdout'})
         progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Done.'})
         content, = progress.finish()
-        self.assertTrue(content['text'].startswith('正在检查。\n\n检查完成。'))
-        self.assertNotIn('private stdout', content['text'])
-        self.assertEqual(content['text'].count('工具调用 1 次'), 1)
+        text = content['text']
+        self.assertLess(text.index('正在检查。'), text.index('正在运行命令'))
+        self.assertLess(text.index('正在运行命令'), text.index('`Bash` 已完成'))
+        self.assertLess(text.index('`Bash` 已完成'), text.index('检查完成。'))
+        self.assertIn('secret command', text)
+        self.assertIn('private stdout', text)
+        self.assertNotIn('已返回', text)
+        self.assertEqual(text.count('工具调用 1 次'), 1)
         self.assertEqual([args[0] for args, _ in translator.call_args_list], ['Checking.', 'Done.'])
 
-    def test_bash_without_assistant_text_shows_one_running_notice(self):
+    def test_bash_without_assistant_text_shows_start_and_done_each(self):
         from unittest.mock import Mock
 
         stream = Mock()
@@ -273,11 +280,32 @@ class CloudCLIStreamTests(unittest.TestCase):
         for identifier in ('check', 'retry'):
             progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': identifier})
             progress.feed({'kind': 'tool_result', 'toolId': identifier})
-        stream.text.assert_called_once()
-        self.assertIn('正在执行工具操作', stream.text.call_args.args[0])
+        joined = ''.join(call.args[0] for call in stream.text.call_args_list)
+        self.assertEqual(joined.count('正在运行命令'), 2)
+        self.assertEqual(joined.count('`Bash` 已完成'), 2)
+        self.assertNotIn('正在执行工具操作', joined)
         content, = progress.finish()
         self.assertEqual(content['text'].count('工具调用 2 次'), 1)
         self.assertIn('未返回额外的助手文字', content['text'])
+
+    def test_nested_bash_reports_start_and_done_with_command_and_output(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'Agent', 'toolId': 'parent',
+                       'toolInput': {'description': 'Fixture subagent'}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'child', 'parentToolUseId': 'parent',
+                       'toolInput': {'command': 'secret command'}})
+        progress.feed({'kind': 'tool_result', 'toolId': 'child', 'parentToolUseId': 'parent', 'content': 'secret stdout'})
+        content, = progress.finish()
+        text = content['text']
+        self.assertIn('子任务 · 正在运行命令', text)
+        self.assertIn('子任务 · `Bash` 已完成', text)
+        self.assertIn('Fixture subagent', text)
+        self.assertIn('secret command', text)
+        self.assertIn('secret stdout', text)
+        self.assertNotIn('已返回', text)
 
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
@@ -769,13 +797,18 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 self.assertNotIn('message_stop', [event['type'] for event in decoded])
                 prefix = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
                 self.assertEqual(prefix.count('Checking the fixture.'), 1)
+                self.assertEqual(prefix.count('正在运行命令'), 3)
+                self.assertEqual(prefix.count('`Bash` 已完成'), 2)
+                self.assertLess(prefix.index('Checking the fixture.'), prefix.index('正在运行命令'))
+                self.assertLess(prefix.index('正在运行命令'), prefix.index('`Bash` 已完成'))
                 self.assertLess(prefix.index('Checking the fixture.'), prefix.index('`Bash` 失败'))
                 self.assertLess(prefix.index('`Bash` 失败'), prefix.index('Retrying the fixture.'))
                 self.assertIn('`Bash` 等待授权', prefix)
                 self.assertNotIn('Fixture reply', prefix)
-                for notice in ('正在执行工具操作', '正在运行 `Bash`', '`Bash` 已返回', 'private stderr'):
+                for notice in ('正在执行工具操作', '正在运行 `Bash`', '`Bash` 已返回'):
                     self.assertNotIn(notice, prefix)
-                self.assertNotIn('fixture command', prefix)
+                self.assertIn('fixture command', prefix)
+                self.assertIn('private stderr', prefix)
                 self.assertNotIn('bash_code_execution', json.dumps(decoded))
                 self.assertNotIn('Reasoning excerpt from the fixture', prefix)
                 self.assertEqual([(event['index'], event['content_block']['type']) for event in decoded
@@ -3303,7 +3336,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         ]))[0], 200)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
 
-    def test_nested_results_follow_their_agent_and_do_not_expose_terminal_output(self):
+    def test_nested_results_follow_their_agent_and_show_bash_command_and_output(self):
         progress = gateway.CloudCliProgress(None, None)
         def tool(name, ident, parent=None, **data):
             progress.feed(dict(kind='tool_use', toolName=name, toolId=ident, parentToolUseId=parent, toolInput=data))
@@ -3324,9 +3357,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
             progress.feed(dict(kind='task_notification', taskId=ident, status='completed'))
             progress.feed(dict(kind='task_status', taskId=ident, event='progress', status='running'))
         visible = progress.finish()[0]['text']
-        for text in ('Read sample A','Read sample B','output A','output B','t1','t2'):
+        for text in ('Read sample A','Read sample B','output A','output B','t1','t2','secret cmd','secret stdout'):
             self.assertIn(text, visible)
-        for text in ('secret cmd','secret stdout','wrong sibling','duplicate'):
+        for text in ('wrong sibling','duplicate'):
             self.assertNotIn(text, visible)
         self.assertEqual(visible.count('output A'), 1)
         self.assertEqual(progress.tasks, {'t1':'completed','t2':'completed'})
