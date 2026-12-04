@@ -14,7 +14,7 @@ internal static class WindowsClaudeDesktop
     // not an installed app, and the installer file name doesn't identify its format.
     private sealed record Registration(string AppId, string Family, string? InstallPath);
 
-    private static Registration? RegisteredApp(string? preferredFamily)
+    private static Registration? RegisteredApp()
     {
         var shellType = Type.GetTypeFromProgID("Shell.Application", throwOnError: true)!;
         dynamic shell = Activator.CreateInstance(shellType)!;
@@ -30,8 +30,8 @@ internal static class WindowsClaudeDesktop
             if (family != null)
                 found.Add(new Registration(id, family, item.ExtendedProperty("System.AppUserModel.PackageInstallPath") as string));
         }
-        return found.FirstOrDefault(app => app.Family == preferredFamily)
-            ?? DesktopKeyAccess.WindowsPackageFamilies.Select(family => found.FirstOrDefault(app => app.Family == family))
+        // Store upgrades can leave the old registration and its active profile behind.
+        return DesktopKeyAccess.WindowsPackageFamilies.Select(family => found.FirstOrDefault(app => app.Family == family))
                 .FirstOrDefault(app => app != null);
     }
 
@@ -136,7 +136,7 @@ internal static class WindowsClaudeDesktop
         var exe = ExecutableCandidates().FirstOrDefault(IsDesktopExecutable);
         var preferred = access.WindowsProfileFamily();
         Registration? package;
-        try { package = RegisteredApp(preferred); }
+        try { package = RegisteredApp(); }
         catch (COMException) when (exe != null) { package = null; }
         return package != null && (exe == null || preferred != null)
             ? (null, package) : (exe, null);
