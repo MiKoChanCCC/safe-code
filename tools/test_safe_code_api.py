@@ -232,7 +232,8 @@ class SafeCodeApiTest(unittest.TestCase):
 
         backend = SimpleNamespace(resume_active=resume)
         queue = unittest.mock.Mock()
-        handler.server = SimpleNamespace(account=lambda *args, **kwargs: SimpleNamespace(cloudcli=backend), queue=queue)
+        handler.server = SimpleNamespace(account=lambda *args, **kwargs: SimpleNamespace(cloudcli=backend),
+                                         queue=queue, registry=self.registry)
         self.assertIs(handler.execute_message(payload, stream=unittest.mock.Mock()), response)
         handler.verify_admitted_device.assert_called_once_with()
         handler.check_model.assert_called_once_with(payload['model'])

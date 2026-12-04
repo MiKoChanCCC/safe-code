@@ -46,6 +46,13 @@ class KeyRegistry:
                 );
                 CREATE INDEX IF NOT EXISTS request_log_time ON request_log(at, id);
                 CREATE INDEX IF NOT EXISTS request_log_key ON request_log(key_id, at, id);
+                CREATE TABLE IF NOT EXISTS live_usage_receipts (
+                    session TEXT NOT NULL, message TEXT NOT NULL, key_id TEXT NOT NULL,
+                    model TEXT NOT NULL, counts TEXT NOT NULL, updated INTEGER NOT NULL,
+                    PRIMARY KEY (session, message)
+                );
+                CREATE INDEX IF NOT EXISTS live_usage_receipts_key ON live_usage_receipts(key_id);
+                CREATE INDEX IF NOT EXISTS live_usage_receipts_updated ON live_usage_receipts(updated);
                 CREATE TABLE IF NOT EXISTS desktop_history_devices (
                     key_id TEXT NOT NULL, platform TEXT NOT NULL, machine TEXT NOT NULL, device TEXT NOT NULL,
                     PRIMARY KEY (key_id, platform, machine)
@@ -133,10 +140,18 @@ class KeyRegistry:
         return row['rpm'] if row else 0
 
     def balance_exhausted(self, key_id):
+        budgeted, exhausted = self.admission_balance(key_id)
+        return budgeted and exhausted
+
+    def admission_balance(self, key_id):
         with self.connect() as db:
-            return db.execute('''SELECT 1 FROM keys WHERE id=? AND budget_nanos IS NOT NULL
-                AND budget_nanos <= (SELECT COALESCE(SUM(cost_nanos),0) FROM usage WHERE key_id=?)''',
-                (key_id, key_id)).fetchone() is not None
+            row = db.execute('''SELECT budget_nanos,
+                    CASE WHEN budget_nanos IS NOT NULL THEN budget_nanos <=
+                        (SELECT COALESCE(SUM(cost_nanos),0) FROM usage WHERE key_id=keys.id)
+                    END AS exhausted FROM keys WHERE id=?''', (key_id,)).fetchone()
+            if row is None or row['budget_nanos'] is None:
+                return False, False
+            return True, bool(row['exhausted'])
 
     def balance(self, key_id):
         with self.connect() as db:
@@ -214,26 +229,57 @@ class KeyRegistry:
                 raise ValueError('请先撤销密钥，再彻底删除。')
             db.execute('DELETE FROM request_log WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM usage WHERE key_id=?', (key_id,))
+            db.execute('DELETE FROM live_usage_receipts WHERE key_id=?', (key_id,))
             db.execute('DELETE FROM keys WHERE id=?', (key_id,))
 
-    def record(self, key_id, model, failed, tokens, *, request=None):
+    def record(self, key_id, model, failed, tokens, *, request=None, metered_tokens=0):
         counts = [tokens.get(k, 0) for k in TOKEN_FIELDS]
         cost, unpriced = usage_price(model, tokens)
         now = int(time.time())
         with self.connect() as db:
-            db.execute("""
+            self._upsert_usage(db, key_id, model, 1, int(failed), counts, now, cost, unpriced)
+            if request is not None:
+                self._insert_request(db, key_id, now, request, sum(counts) + metered_tokens)
+
+    @staticmethod
+    def _upsert_usage(db, key_id, model, requests, failures, counts, now, cost, unpriced):
+        db.execute("""
                 INSERT INTO usage(key_id,model,requests,failures,input,output,cache_read,cache_write,last_used,cost_nanos,unpriced_tokens)
-                SELECT ?,?,1,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM keys WHERE id=?)
+                SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM keys WHERE id=?)
                 ON CONFLICT(key_id,model) DO UPDATE SET
-                    requests=requests+1,failures=failures+excluded.failures,
+                    requests=requests+excluded.requests,failures=failures+excluded.failures,
                     input=input+excluded.input,output=output+excluded.output,
                     cache_read=cache_read+excluded.cache_read,cache_write=cache_write+excluded.cache_write,
                     last_used=MAX(last_used,excluded.last_used),
                     cost_nanos=cost_nanos+excluded.cost_nanos,
                     unpriced_tokens=unpriced_tokens+excluded.unpriced_tokens
-            """, (key_id, model, int(failed), *counts, now, cost, unpriced, key_id))
-            if request is not None:
-                self._insert_request(db, key_id, now, request, sum(tokens.get(k, 0) for k in TOKEN_FIELDS))
+            """, (key_id, model, requests, failures, *counts, now, cost, unpriced, key_id))
+
+    def record_live_usage(self, key_id, session, samples):
+        now = int(time.time())
+        added_tokens = 0
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM keys WHERE id=?', (key_id,)).fetchone():
+                return 0
+            for (message, model), sample in samples.items():
+                row = db.execute('SELECT key_id,model,counts FROM live_usage_receipts WHERE session=? AND message=?',
+                                 (session, message)).fetchone()
+                if row and (row['key_id'], row['model']) != (key_id, model):
+                    continue
+                previous = json.loads(row['counts']) if row else {}
+                counts = {key: max(previous.get(key, 0), value) for key, value in sample.items()}
+                delta = [counts[key] - previous.get(key, 0) for key in TOKEN_FIELDS]
+                if counts == previous:
+                    continue
+                cost, unpriced = usage_price(model, counts)
+                prior_cost, prior_unpriced = usage_price(model, previous)
+                self._upsert_usage(db, key_id, model, 0, 0, delta, now, cost-prior_cost, unpriced-prior_unpriced)
+                db.execute('''INSERT INTO live_usage_receipts VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(session,message) DO UPDATE SET counts=excluded.counts,updated=excluded.updated''',
+                           (session, message, key_id, model, json.dumps(counts, sort_keys=True), now))
+                added_tokens += sum(delta)
+        return added_tokens
 
     @staticmethod
     def _insert_request(db, key_id, now, request, tokens):
@@ -249,7 +295,9 @@ class KeyRegistry:
 
     def prune_requests(self):
         with self.connect() as db:
-            db.execute('DELETE FROM request_log WHERE at < ?', (int(time.time()) - LOG_RETENTION_SECONDS,))
+            cutoff = int(time.time()) - LOG_RETENTION_SECONDS
+            db.execute('DELETE FROM request_log WHERE at < ?', (cutoff,))
+            db.execute('DELETE FROM live_usage_receipts WHERE updated < ?', (cutoff,))
 
     def list(self, *, include_project_bindings=False):
         with self.connect() as db:
@@ -447,11 +495,17 @@ class RequestQueue:
                 'release_in': max(0, int(self.key_release-now+0.999)) if self.key_release is not None else None,
             }
 
-    def eligible(self, ticket, now):
+    def eligible(self, ticket, now, budgeted):
         if self.concurrency and len(self.active) >= self.concurrency:
             return False
+        if budgeted and ticket[1] in self.active.values():
+            return False
+        active_keys = set(self.active.values())
+        def available(waiter):
+            key = waiter[1]
+            return key not in active_keys or not self.registry.admission_balance(key)[0]
         if not self.key_mode:
-            return self.waiters[0] == ticket
+            return next((waiter for waiter in self.waiters if available(waiter)), None) == ticket
         self.expire_key_owner(now)
         if self.key_owner is None:
             # When enabled during concurrent traffic, let the existing batch drain.
@@ -465,7 +519,8 @@ class RequestQueue:
         with self.changed:
             threshold = time.monotonic()-60
             self.recent = defaultdict(deque, ((k,t) for k,t in self.recent.items() if t and t[-1]>threshold))
-            if (self.concurrency or self.key_mode) and (len(self.waiters) >= self.max_queue or
+            budgeted, _ = self.registry.admission_balance(key)
+            if (self.concurrency or self.key_mode or budgeted) and (len(self.waiters) >= self.max_queue or
                                      sum(k == key for _, k in self.waiters) >= self.per_key):
                 raise GatewayError('Safe Code API queue is full; retry later', 429)
             self.waiters.append(ticket)
@@ -481,9 +536,10 @@ class RequestQueue:
                         raise ConnectionAbortedError()
                     if deadline is not None and now >= deadline:
                         raise GatewayError('Safe Code API queue wait timed out; retry later', 429)
-                    if self.eligible(ticket, now):
-                        if self.registry.balance_exhausted(key):
-                            raise GatewayError('Safe Code API Key balance exhausted', 402)
+                    budgeted, exhausted = self.registry.admission_balance(key)
+                    if exhausted:
+                        raise GatewayError('Safe Code API Key balance exhausted', 402)
+                    if self.eligible(ticket, now, budgeted):
                         recent = self.recent[key]
                         while recent and recent[0]<=now-60:
                             recent.popleft()

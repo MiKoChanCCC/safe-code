@@ -37,11 +37,12 @@ from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, Di
                                installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptBlocked, PromptReviewer
+from realtime_usage import RealtimeUsage, USAGE_FIELDS
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 86
+GATEWAY_REVISION = 88
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -129,6 +130,22 @@ class PublicManager(Manager):
             self.accounting.finished = self.take_usage()
             if not conversation.pending:
                 self.clear_turn_usage(conversation.turn_id)
+
+    def take_metered_usage(self, summary):
+        # CloudCLI's final aggregate can arrive before every native record is indexed.
+        # Only the uncovered portion falls back to that aggregate.
+        if not self.accounting.live_usage:
+            return summary, 0
+        covered = dict.fromkeys(USAGE_FIELDS, 0)
+        metered_tokens = 0
+        for meter in self.accounting.live_usage:
+            added, observed = meter.take_settlement()
+            metered_tokens += added
+            for field, count in observed.items():
+                covered[field] += count
+        remainder = {field: max(0, summary.get(field, 0) - covered[field]) for field in covered}
+        remainder['one_hour_cache_writes'] = min(remainder['one_hour_cache_writes'], remainder['cache_creation_input_tokens'])
+        return remainder, metered_tokens
 
 
 class AdminServer(socketserver.ThreadingUnixStreamServer):
@@ -511,7 +528,8 @@ class PublicHandler(Handler):
 
     def message_error(self, stream, code, error_type, message):
         super().message_error(stream, code, error_type, message,
-                              error_code=self.device_failure if code == 503 else None)
+                              error_code=('balance_exhausted' if code == 402 else
+                                          self.device_failure if code == 503 else None))
 
     def reject_device_message(self, status, message, code=None):
         if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):
@@ -629,11 +647,15 @@ class PublicHandler(Handler):
         diagnostic(stage='gateway_queue')
         try:
             stream = options.get('stream')
+            if self.server.registry.balance_exhausted(self.digest):
+                raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
             if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
                 def authorize_resume(resolved_model):
                     self.verify_admitted_device()
                     self.check_model(resolved_model)
+                    if self.server.registry.balance_exhausted(self.digest):
+                        raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
                 resumed = manager.cloudcli.resume_active(data, authorize=authorize_resume, **options)
                 if resumed is not None:
                     return resumed
@@ -650,6 +672,7 @@ class PublicHandler(Handler):
                 manager.accounting.before = {}
                 manager.accounting.model = model
                 manager.accounting.finished = None
+                manager.accounting.live_usage = []
                 try:
                     try:
                         encoded = self.headers.get('X-SafeCode-Desktop-User','')
@@ -669,7 +692,7 @@ class PublicHandler(Handler):
                     record.update(outcome='blocked', status=200)
                     raise
                 except GatewayError as error:
-                    record.update(outcome='failed', status=error.status)
+                    record.update(outcome='limited' if error.status == 402 else 'failed', status=error.status)
                     raise
                 except ConnectionAbortedError:
                     record.update(outcome='canceled', status=None)
@@ -681,18 +704,23 @@ class PublicHandler(Handler):
                     usage = manager.accounting.finished
                     if usage is None:
                         usage = manager.take_usage()
+                    usage, metered_tokens = manager.take_metered_usage(usage)
+                    del manager.accounting.live_usage
                     del manager.accounting.before
                     record['wait_ms'] = round((started - enqueued) * 1000)
                     record['duration_ms'] = round((time.monotonic() - started) * 1000)
                     record['model'] = getattr(manager.accounting, 'model', model)
                     self.server.registry.record(self.digest, record['model'],
-                                                record['outcome'] != 'success', usage, request=record)
+                                                record['outcome'] not in ('success', 'limited'), usage, request=record,
+                                                metered_tokens=metered_tokens)
         except PromptBlocked as error:
             record.update(outcome='blocked', status=200)
             return self.blocked_message(requested, str(error))
         except GatewayError as error:
             if started is None:
                 record.update(status=error.status, outcome='limited' if error.status in (402, 429) else 'canceled')
+                if error.status == 402 and not isinstance(error, CloudCliError):
+                    raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted') from error
             raise
         except ConnectionAbortedError:
             record.update(outcome='canceled', status=None)
@@ -819,6 +847,22 @@ class PublicServer(ThreadingHTTPServer):
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
                     m.cloudcli.parallel = True
+
+                    def attach_usage(meter):
+                        meters = getattr(m.accounting, 'live_usage', None)
+                        if meters is not None and meter not in meters:
+                            meters.append(meter)
+
+                    def open_usage():
+                        if not hasattr(m.accounting, 'live_usage'):
+                            return None
+                        meter = RealtimeUsage(self.registry, digest, Path.home())
+                        attach_usage(meter)
+                        return meter
+
+                    m.cloudcli.open_live_usage = open_usage
+                    m.cloudcli.attach_live_usage = attach_usage
+                    m.cloudcli.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
                     m.cloudcli.project_bindings = lambda: self.registry.project_bindings(digest)
                     m.cloudcli.desktop_policy = lambda: self.registry.desktop_policy(digest)
                     if device and device.get('workspace_machine'):

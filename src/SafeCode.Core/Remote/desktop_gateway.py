@@ -1216,6 +1216,11 @@ class CloudCliNativeStop(CloudCliError):
     """The upstream response confirmed a stop initiated outside this gateway."""
 
 
+class CloudCliBalanceStop(CloudCliNativeStop):
+    def __init__(self):
+        super().__init__('余额不足，已停止本轮对话。', 402, route_reason='balance_exhausted')
+
+
 class CloudCliRejected(CloudCliError):
     """CloudCLI explicitly refused the request before starting it."""
 
@@ -1700,6 +1705,8 @@ class CloudCliProgress:
         self.on_session = None
         self.on_disconnect = None
         self.turn_watch = None
+        self.live_usage = None
+        self.budget_exhausted = False
         self.stop_requested = threading.Event()
         self.client_detached = threading.Event()
         self.output_closed = False
@@ -2280,6 +2287,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
             raise CloudCliError('CloudCLI returned an invalid event')
         kind, event_type = event.get('kind'), event.get('type')
         if kind == 'error' or event_type == 'error' or (kind != 'tool_result' and event.get('is_error') is True):
+            if progress.budget_exhausted and progress.stopping.is_set():
+                raise CloudCliBalanceStop()
             if complete and isinstance(response, CloudCliSocketEvents) and response.following:
                 progress.notice('CloudCLI 的后台阶段返回了错误', event.get('message') or event.get('content'))
                 continue
@@ -2324,6 +2333,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                               if type(budget.get(src)) is int and budget[src] >= 0})
         if kind == 'complete':
             if event.get('aborted') is True:
+                if progress.budget_exhausted and progress.stopping.is_set():
+                    raise CloudCliBalanceStop()
                 if progress.stopping.is_set():
                     raise CloudCliStopped('Desktop stopped its CloudCLI turn')
                 if progress.session and progress.dispatched:
@@ -2333,6 +2344,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 raise cloudcli_failure(possible_error or event, progress)
             complete = True
         if event_type == 'done':
+            if progress.budget_exhausted and progress.stopping.is_set():
+                raise CloudCliBalanceStop()
             if progress.session and complete:
                 if progress.awaiting_decision:
                     raise CloudCliError('CloudCLI did not confirm the Desktop answer', 409)
@@ -2373,6 +2386,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                     yield question
                 continue
         progress.feed(event)
+    if progress.budget_exhausted and progress.stopping.is_set():
+        raise CloudCliBalanceStop()
     if possible_error is not None:
         raise cloudcli_failure(possible_error, progress)
     raise progress.incomplete('CloudCLI ended without a confirmed assistant reply')
@@ -2579,6 +2594,11 @@ class CloudCliSocketEvents:
 
 
 class CloudCliStopWatch:
+    settlement_poll_seconds = .2
+    settlement_seconds = .6
+    stopped_settlement_seconds = 2
+    settlement_limit_seconds = 6
+
     def __init__(self, backend, progress, dispatch_ms):
         self.backend = backend
         self.progress = progress
@@ -2590,6 +2610,7 @@ class CloudCliStopWatch:
         self.opened_ms = None
         self.started_at = None
         self.attempted = False
+        self.usage_check_at = 0
 
     def start(self, session):
         self.session = session
@@ -2611,14 +2632,52 @@ class CloudCliStopWatch:
                 pass
         while not self.finished.wait(.25):
             stream = self.progress.stream
-            if stream is None:
-                continue
+            if self.progress.live_usage is not None and time.monotonic() >= self.usage_check_at:
+                self.usage_check_at = time.monotonic() + 1
+                if self.poll_usage() and self.can_abort:
+                    self.progress.budget_exhausted = True
+                    self.progress.stop_requested.set()
             if self.progress.stop_requested.is_set():
                 self.stop(stream)
-                return
+                if self.progress.live_usage is None:
+                    return
+                continue
+            if stream is None:
+                continue
             if not self.progress.client_detached.is_set() and (stream.disconnected()
                     or not stream.ping_if_idle(self.finished)):
                 self.detach(stream)
+
+    def poll_usage(self):
+        if self.progress.live_usage is None or self.session is None:
+            return False
+        try:
+            return self.progress.live_usage.poll(self.session, self.dispatch_ms)
+        except (OSError, sqlite3.Error):
+            try:
+                meter = self.progress.live_usage
+                return meter.registry.balance_exhausted(meter.key_id)
+            except sqlite3.Error:
+                return False
+
+    def settle_usage(self):
+        meter = self.progress.live_usage
+        if meter is None or self.session is None:
+            return
+        # Native abort precedes the final transcript writes. Keep the Key's queue
+        # slot until those writes have had a chance to arrive and be billed.
+        quiet = self.stopped_settlement_seconds if self.progress.stop_requested.is_set() else self.settlement_seconds
+        start = time.monotonic()
+        deadline = start + self.settlement_limit_seconds
+        last_change, previous = start, meter.billed_pending()
+        while True:
+            self.poll_usage()
+            now, billed = time.monotonic(), meter.billed_pending()
+            if billed != previous:
+                last_change, previous = now, billed
+            if now >= deadline or now - last_change >= quiet:
+                return
+            time.sleep(self.settlement_poll_seconds)
 
     def detach(self, stream):
         if not self.inactive(stream):
@@ -2635,11 +2694,13 @@ class CloudCliStopWatch:
         with self.lock:
             if self.attempted or self.session is None or self.inactive(stream):
                 return
-            self.attempted = True
             if not self.can_abort:
                 # The Agent API has no cancel operation. Keep reading this response
                 # so its owner can recover the result without dispatching it again.
+                self.attempted = True
                 return
+            if not self.progress.budget_exhausted:
+                self.attempted = True
         try:
             connect, websocket_error = cloudcli_websocket()
         except CloudCliError:
@@ -2656,8 +2717,11 @@ class CloudCliStopWatch:
                     return
                 self.progress.stopping.set()
                 ws.send(json.dumps({'type': 'chat.abort', 'sessionId': self.session}))
+                self.attempted = True
                 self.progress.output_closed = True
         except (OSError, CloudCliError, websocket_error):
+            if self.progress.budget_exhausted and not self.attempted:
+                self.progress.stopping.clear()
             return
 
 
@@ -2829,6 +2893,9 @@ class CloudCliBackend:
 
     def __init__(self, directory, config, device=None):
         self.config = config
+        self.open_live_usage = None
+        self.attach_live_usage = None
+        self.requires_budget_abort = None
         self.device = device
         self.project_bindings = None
         self.desktop_policy = None
@@ -3941,7 +4008,9 @@ class CloudCliBackend:
 
     @contextmanager
     def observe_turn(self, progress, dispatch_ms):
-        if progress.stream is None:
+        if self.open_live_usage is not None:
+            progress.live_usage = self.open_live_usage()
+        if progress.stream is None and progress.live_usage is None:
             yield
             return
         observer = CloudCliStopWatch(self, progress, dispatch_ms)
@@ -3952,6 +4021,7 @@ class CloudCliBackend:
             yield
         finally:
             observer.finished.set()
+            observer.settle_usage()
             if progress.stream is not None:
                 # Let an in-flight ping finish before the response writes its final event.
                 with progress.stream.wire_lock:
@@ -4443,6 +4513,8 @@ class CloudCliBackend:
 
     def advance(self, manager, data, messages, stream, namespace, identity, events, progress,
                 previous_history, project, workspace, *, bare_answer=None, skipped_form=False):
+        if progress.live_usage is not None and self.attach_live_usage is not None:
+            self.attach_live_usage(progress.live_usage)
         try:
             question = next(events)
         except (CloudCliStopped, CloudCliNativeStop):
@@ -5670,6 +5742,8 @@ class CloudCliBackend:
                 desktop_project = bool(automatic and (portable or Path(project).parent.name == automatic))
                 chat_mode = (chat_mode or bool(native_tools) or edit is not None or tool_approvals
                              or desktop_mode is not None or existing_project or desktop_project
+                             or bool(self.requires_budget_abort and self.config.get('desktopQuestions')
+                                     and self.requires_budget_abort())
                              or bool(scope and self.desktop_key and self.config.get('desktopQuestions')))
                 if chat_mode:
                     cloudcli_websocket()
@@ -5787,8 +5861,9 @@ class CloudCliBackend:
                         self.web_request('PUT', f'/api/providers/sessions/{progress.session}',
                                          json.dumps({'summary':label}).encode(), timeout=3)
                 return result
-            except (CloudCliStopped, CloudCliNativeStop):
-                active_turn.complete(error=CloudCliError('原任务已停止。', 409))
+            except (CloudCliStopped, CloudCliNativeStop) as error:
+                active_turn.complete(error=error if isinstance(error, CloudCliBalanceStop)
+                                     else CloudCliError('原任务已停止。', 409))
                 raise
             except Exception as error:
                 if isinstance(error, GatewayError):
