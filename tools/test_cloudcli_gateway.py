@@ -247,6 +247,38 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
         self.assertIn('printf hello', content['text'])
 
+    def test_quiet_bash_flushes_translated_progress_before_the_result(self):
+        from unittest.mock import Mock
+
+        translator = Mock(side_effect=['正在检查。', '检查完成。'])
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        progress.feed({'kind': 'stream_delta', 'content': 'Checking.'})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'check'})
+        stream.text.assert_called_once_with('正在检查。')
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Checking.'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'check', 'content': 'private stdout'})
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Done.'})
+        content, = progress.finish()
+        self.assertTrue(content['text'].startswith('正在检查。\n\n检查完成。'))
+        self.assertNotIn('private stdout', content['text'])
+        self.assertEqual(content['text'].count('工具调用 1 次'), 1)
+        self.assertEqual([args[0] for args, _ in translator.call_args_list], ['Checking.', 'Done.'])
+
+    def test_bash_without_assistant_text_shows_one_running_notice(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        for identifier in ('check', 'retry'):
+            progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': identifier})
+            progress.feed({'kind': 'tool_result', 'toolId': identifier})
+        stream.text.assert_called_once()
+        self.assertIn('正在执行工具操作', stream.text.call_args.args[0])
+        content, = progress.finish()
+        self.assertEqual(content['text'].count('工具调用 2 次'), 1)
+        self.assertIn('未返回额外的助手文字', content['text'])
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()
@@ -697,15 +729,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_live_stream_shows_intermediate_events_before_completion_and_can_resume(self):
         first_prompt = 'Run a harmless fixture command'
-        self.cloud.pause_after_frame = 4
+        self.cloud.pause_after_frame = 14
         self.cloud.release_stream = threading.Event()
         self.cloud.reply = (200, [
             {'type': 'session-id', 'sessionId': CLOUD_SESSION},
             {'kind': 'thinking', 'content': 'Reasoning excerpt from the fixture'},
+            {'kind': 'stream_delta', 'content': 'Checking '},
+            {'kind': 'stream_delta', 'content': 'the fixture.'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Checking the fixture.'},
             {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'upstream-tool', 'toolInput': {'command': 'fixture command'}},
             {'kind': 'tool_result', 'toolId': 'upstream-tool', 'content': 'fixture command output'},
-            {'kind': 'stream_delta', 'content': 'Fixture '},
-            {'kind': 'stream_end'},
+            {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'failed-tool'},
+            {'kind': 'tool_result', 'toolId': 'failed-tool', 'content': 'private stderr', 'isError': True},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Retrying the fixture.'},
+            {'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'retry-tool'},
+            {'kind': 'tool_result', 'toolId': 'retry-tool'},
+            {'kind': 'permission_request', 'requestId': 'fixture-approval', 'toolName': 'Bash'},
+            {'kind': 'permission_resolved', 'requestId': 'fixture-approval'},
+            {'kind': 'task_notification', 'taskId': 'fixture-task', 'status': 'completed', 'summary': 'Background check finished.'},
+            {'kind': 'stream_delta', 'content': 'Fixture '}, {'kind': 'stream_end'},
             {'kind': 'text', 'role': 'assistant', 'content': 'Fixture reply'},
             {'kind': 'complete', 'exitCode': 0}, {'type': 'done'},
         ])
@@ -721,14 +763,18 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertTrue(line)
                     if line.startswith(b'data: '):
                         decoded.append(json.loads(line[6:]))
-                        if decoded[-1].get('delta', {}).get('text') == 'Fixture ':
+                        if 'Background check finished.' in decoded[-1].get('delta', {}).get('text', ''):
                             break
                 self.assertFalse(self.cloud.release_stream.is_set())
                 self.assertNotIn('message_stop', [event['type'] for event in decoded])
                 prefix = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
-                self.assertIn('正在执行工具操作', prefix)
-                self.assertIn('正在运行 `Bash`', prefix)
-                self.assertLess(prefix.index('`Bash` 已返回'), prefix.index('Fixture '))
+                self.assertEqual(prefix.count('Checking the fixture.'), 1)
+                self.assertLess(prefix.index('Checking the fixture.'), prefix.index('`Bash` 失败'))
+                self.assertLess(prefix.index('`Bash` 失败'), prefix.index('Retrying the fixture.'))
+                self.assertIn('`Bash` 等待授权', prefix)
+                self.assertNotIn('Fixture reply', prefix)
+                for notice in ('正在执行工具操作', '正在运行 `Bash`', '`Bash` 已返回', 'private stderr'):
+                    self.assertNotIn(notice, prefix)
                 self.assertNotIn('fixture command', prefix)
                 self.assertNotIn('bash_code_execution', json.dumps(decoded))
                 self.assertNotIn('Reasoning excerpt from the fixture', prefix)
@@ -743,7 +789,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         visible = prefix + ''.join(event['delta'].get('text', '') for event in tail if event['type'] == 'content_block_delta')
         self.assertEqual(tail[-1]['type'], 'message_stop')
         self.assertEqual(visible.count('Fixture reply'), 1)
-        self.assertEqual(visible.count('工具调用 1 次'), 1)
+        self.assertEqual(visible.count('工具调用 3 次'), 1)
+        self.assertIn('后台任务 1 项', visible)
+        self.assertIn('其中 1 项操作未成功', visible)
+        self.assertEqual(len(self.cloud.requests), 1)
         self.assertIn(CLOUD_SESSION, visible)
         self.assertEqual([event['index'] for event in decoded+tail if event['type'] == 'content_block_stop'], [0, 1, 2])
         self.assertEqual(self.request(conversation('unused', messages=[

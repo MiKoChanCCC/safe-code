@@ -1718,6 +1718,7 @@ class CloudCliProgress:
         self.sent = 0
         self.translate_answer = translate_answer
         self.answer_parts = []
+        self.separate_answer_after_bash = False
         self.has_assistant_text = False
         self.notice_chars = {False: 0, True: 0}
         self.thinking_chars = 0
@@ -1755,7 +1756,7 @@ class CloudCliProgress:
 
     def write_answer(self, text):
         if self.translate_answer is None:
-            self.write_part(text)
+            self.write_answer_part(text)
         elif text and not self.output_closed:
             self.answer_parts.append(text)
 
@@ -1765,7 +1766,17 @@ class CloudCliProgress:
         text = ''.join(self.answer_parts)
         self.answer_parts.clear()
         if not self.output_closed:
-            self.write_part(self.translate_answer(text))
+            self.write_answer_part(self.translate_answer(text))
+
+    def write_answer_part(self, text):
+        if text and self.separate_answer_after_bash:
+            self.separate_answer_after_bash = False
+            if self.parts and self.parts[-1]['type'] == 'text':
+                previous = self.parts[-1]['text']
+                if not previous.endswith('\n\n') and not text.startswith('\n\n'):
+                    missing = 2 - previous.endswith('\n') - text.startswith('\n')
+                    text = '\n' * missing + text
+        self.write_part(text)
 
     def write_part(self, text, kind='text'):
         if not text or self.output_closed:
@@ -1936,10 +1947,17 @@ class CloudCliProgress:
             self.task_page_shown = True
             self.notice('后台任务管理', action=self.open_session()+'查看任务或停止其中一项。')
 
-    def activity(self):
+    def activity(self, *, quiet=False):
         if not self.activity_reported:
             self.activity_reported = True
-            self.notice('正在执行工具操作')
+            if not quiet:
+                self.notice('正在执行工具操作')
+
+    def bash_activity(self, parent):
+        self.flush_answer()
+        self.activity(quiet=self.has_assistant_text or bool(self.pending[:self.sent].strip()))
+        if not parent:
+            self.separate_answer_after_bash = True
 
     def activity_detail(self, title, output):
         # Keep room for the assistant reply, decisions and completion notices.
@@ -2031,7 +2049,7 @@ class CloudCliProgress:
             return
         self.reported_results.add(identifier)
         tool = self.tools[identifier]
-        if tool in ('AskUserQuestion','CloudCLI'):
+        if tool in ('AskUserQuestion','CloudCLI') or (tool == 'Bash' and not failed):
             return
         state = '失败' if failed else '已返回'
         if parent:
@@ -2132,8 +2150,9 @@ class CloudCliProgress:
             if tool in ('Agent', 'Task') and isinstance(data, dict) and isinstance(data.get('description'), str):
                 self.agent_labels[identifier] = self.preview(data['description'].strip(), 160) or tool
             if tool == 'Bash':
+                self.bash_activity(parent)
                 self.track_device_command(identifier, data)
-            if tool == 'AskUserQuestion':
+            elif tool == 'AskUserQuestion':
                 if tool in self.native_tools:
                     self.deferred_questions.append(data)
                 else:
@@ -2143,10 +2162,8 @@ class CloudCliProgress:
                     self.plan_candidate = data
                 self.activity()
                 if not parent:
-                    detail = None
-                    if tool != 'Bash':
-                        detail = self.fields(data, {'description': '说明', 'command': '命令', 'file_path': '文件'})
-                        detail = self.preview(detail, 600)
+                    detail = self.fields(data, {'description': '说明', 'command': '命令', 'file_path': '文件'})
+                    detail = self.preview(detail, 600)
                     self.activity_detail(f'正在运行 `{tool}`', detail)
         elif kind == 'tool_result':
             self.tool_result(event)
@@ -2214,6 +2231,9 @@ class CloudCliSideProgress(CloudCliProgress):
     # The SDK shows only the answer in its side window. Activity belongs to its own run.
     def notice(self, title, output=None, *, action=None):
         pass
+
+    def bash_activity(self, parent):
+        self.activity()
 
 
 def cloudcli_events(response, progress, expected_session=None, *, transport_socket=None):
