@@ -3439,6 +3439,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
         app1 = b'\xff\xe1' + struct.pack('>H', 10) + b'Exif\x00\x00' + b'gg'
         jpeg = b'\xff\xd8' + app1 + b'\xff\xd9'
         self.assertNotIn(b'Exif', cua_proxy.strip_jpeg_exif(jpeg))
+        sos = b'\xff\xda' + struct.pack('>H', 4) + b'\x00\x00' + b'\x01\x02\x03entropy'
+        jpeg2 = b'\xff\xd8' + app1 + sos
+        out2 = cua_proxy.strip_jpeg_exif(jpeg2)
+        self.assertNotIn(b'Exif', out2)
+        self.assertTrue(out2.endswith(b'\x01\x02\x03entropy'))
+
+    def test_bound_mounted_project_gets_mount_instruction(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.device = None
+        backend.config = {'hostControl': {'clientId': 'a'*20, 'workspace': '/Users/x/proj',
+                                          'mountedProjectPath': '/mnt/vps/proj'}}
+        text = backend.host_instruction('/mnt/vps/proj', '')
+        self.assertIn('mounted on the VPS', text)
+        self.assertIn('/Users/x/proj', text)
 
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'

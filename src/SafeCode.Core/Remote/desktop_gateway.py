@@ -3802,8 +3802,9 @@ class CloudCliBackend:
 
     def host_instruction(self, project, workspace):
         host = self.config.get('hostControl')
-        if host and workspace and host.get('mountedProjectPath') == project:
-            return (f"The user's local workspace `{workspace}` is mounted on the VPS at `{project}`. "
+        ws = workspace or (host or {}).get('workspace')
+        if host and ws and host.get('mountedProjectPath') == project:
+            return (f"The user's local workspace `{ws}` is mounted on the VPS at `{project}`. "
                     'Native Read, Write, Edit, Glob, Grep, NotebookEdit and Bash tools run on the VPS '
                     "against this mount, which mirrors the user's computer. Project instructions, skills "
                     'and memory under the mount (CLAUDE.md, .claude/) apply. Treat it as the project root.')

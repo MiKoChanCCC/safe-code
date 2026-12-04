@@ -41,6 +41,9 @@ def strip_jpeg_exif(data):
             out += data[i:i+2]
             i += 2
             continue
+        if marker == 0xDA:
+            out += data[i:]
+            break
         length = struct.unpack('>H', data[i+2:i+4])[0]
         end = i + 2 + length
         if marker == 0xE1 and data[i+4:i+10] == b'Exif\x00\x00':
