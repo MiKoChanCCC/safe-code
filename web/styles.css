@@ -747,7 +747,12 @@ html.macos-client .window:has(.workspace:not([hidden]):is([data-phase="connectin
 .login-heading { position: relative; }
 .login-heading h1, .api-heading h1 { color: var(--ink); font-weight: 640; letter-spacing: -.035em; }
 .login-methods { justify-content: flex-end; }
-.login-heading .login-methods { float: right; }
+.login-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.login-methods .text-button { color: #000; }
+.login-methods .text-button:hover { text-decoration: underline; text-underline-offset: 3px; }
+#key-library-entry { white-space: nowrap; }
+#api-usage-clear { padding-block: 0; color: var(--green); }
+#api-usage-clear:disabled { color: var(--muted); opacity: .55; }
 #login-form label { color: var(--ink); }
 #login-form input, .config-body input:not([type="checkbox"]):not([type="radio"]) { border-color: #d5d5d5; border-radius: 5px; }
 #login-form #advanced-connect { color: var(--green); background: white; border: 1px solid #cccccc; }

@@ -1362,7 +1362,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function rememberApiMode(enabled){
       apiModeWrite=apiModeWrite.then(()=>native('desktopKey.mode',{enabled})).catch(()=>{});
     }
-    let apiReturn='login', apiRequest=0, apiFetching=false;
+    let apiReturn='login', apiRequest=0, apiFetching=false, usageSnapshot=null;
     const usd=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:4});
     const tokens=new Intl.NumberFormat('zh-CN');
     function money(value){
@@ -1383,10 +1383,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#api-manage-key').textContent=keyState.running?'接入设置':'恢复接入';
       setLaunchAvailability('api-open-claude',!!keyState.running&&!keyBusy);
       $('#api-usage-refresh').disabled=!keyState.running||apiFetching;
+      $('#api-usage-clear').disabled=!keyState.running||apiFetching||!usageSnapshot||apiTable.hidden;
       renderApiDuration();
     }
     function resetApiUsage(message){
-      apiRequest++;apiFetching=false;
+      apiRequest++;apiFetching=false;usageSnapshot=null;
       $('#api-balance').textContent=$('#api-spend').textContent='—';
       $('#api-models').replaceChildren();apiTable.hidden=true;
       apiUsage.hidden=false;apiUsage.textContent=message;
@@ -1396,8 +1397,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       apiFetching=true;renderApi();
       const request=++apiRequest;
       try{
-        const data=await native('desktopKey.balance');
+        const data=await native('desktopKey.dashboardBalance');
         if(request!==apiRequest)return;
+        usageSnapshot=data.snapshotId;
         $('#api-balance').textContent=data.remainingNanos===null?'不限额':money(data.remainingNanos);
         $('#api-spend').textContent=money(data.usedNanos);
         const rows=Array.isArray(data.models)?data.models:[];
@@ -1414,7 +1416,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         });
         $('#api-models').replaceChildren(...elements);
         apiTable.hidden=!rows.length;apiUsage.hidden=!!rows.length;
-        apiUsage.textContent=Array.isArray(data.models)?'当前 Key 暂无模型用量。':'当前网关版本暂不提供模型明细。';
+        apiUsage.textContent=Array.isArray(data.models)?'暂无可显示的模型用量。':'当前网关版本暂不提供模型明细。';
       }catch{
         if(request!==apiRequest)return;
         apiUsage.hidden=false;
@@ -1440,6 +1442,21 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     }
     $('#api-server-mode').onclick=closeApiAccess;
     $('#api-usage-refresh').onclick=refreshApiUsage;
+    $('#api-usage-clear').onclick=async()=>{
+      if(!usageSnapshot||apiFetching)return;
+      const request=++apiRequest;
+      apiFetching=true;renderApi();
+      try{
+        await native('desktopKey.clearUsageRows',{snapshotId:usageSnapshot});
+        if(request!==apiRequest)return;
+        usageSnapshot=null;$('#api-models').replaceChildren();apiTable.hidden=true;
+        apiUsage.hidden=false;apiUsage.textContent='列表已清空，模型再次产生用量时会显示累计值。';
+      }catch(error){
+        if(request===apiRequest){apiUsage.hidden=false;apiUsage.textContent=error.message;}
+      }finally{
+        if(request===apiRequest){apiFetching=false;renderApi();}
+      }
+    };
     $('#api-open-claude').onclick=()=>openLocalClient($('#api-open-claude'),'claudeDesktop.open',renderApi);
     const languageButton = $('#api-client-language');
     languageButton.onclick = async () => {

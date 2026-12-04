@@ -663,6 +663,8 @@ public sealed class MainWindow : Window
                 return await AuthorizeKeyDeviceAsync(lifetime.Token);
             case "desktopKey.refreshModels": return await KeyAccess.RefreshModelsAsync(lifetime.Token);
             case "desktopKey.balance": return await KeyAccess.ReadBalanceAsync(lifetime.Token);
+            case "desktopKey.dashboardBalance": return await KeyAccess.DashboardBalanceAsync(lifetime.Token);
+            case "desktopKey.clearUsageRows": return await KeyAccess.ClearDashboardRowsAsync(Read("snapshotId"),lifetime.Token);
             case "desktopKey.cancelDevice":
                 pendingKeyDevice=null;
                 return true;

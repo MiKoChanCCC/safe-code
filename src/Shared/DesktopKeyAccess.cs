@@ -159,6 +159,64 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         return await FetchBalanceAsync(remote,ct).ConfigureAwait(false);
     }
 
+    private sealed record UsageSnapshot(string Id, string EntryId, IReadOnlyList<KeyModelUsage> Rows);
+    private UsageSnapshot? dashboardSnapshot;
+
+    internal async Task<KeyBalance> DashboardBalanceAsync(CancellationToken ct)
+    {
+        Ticket ticket;
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!Running) throw new InvalidOperationException("API Key 接入尚未启动。");
+            ticket = Load().Remote;
+        }
+        finally { gate.Release(); }
+
+        var balance = await FetchBalanceAsync(ticket, ct);
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (!Running || Load().Remote != ticket) throw new InvalidOperationException("接入 Key 已切换，请刷新用量。");
+            var entries = ReadEntries();
+            var index = entries.FindIndex(entry => entry.Remote == ticket);
+            var entry = entries[index];
+            if (balance.Models == null) { dashboardSnapshot = null; return balance; }
+            var hidden = entry.HiddenUsage;
+            if (hidden != null && balance.Models.Any(row => hidden.TryGetValue(row.Model, out var old) && !row.SameUsage(old)))
+            {
+                foreach (var row in balance.Models)
+                    if (hidden.TryGetValue(row.Model, out var old) && !row.SameUsage(old)) hidden.Remove(row.Model);
+                WriteEntries(entries);
+            }
+            var visible = balance.Models.Where(row => hidden?.ContainsKey(row.Model) != true).ToArray();
+            dashboardSnapshot = new(Guid.NewGuid().ToString("N"), entry.Id, visible);
+            return balance with { Models = visible, SnapshotId = dashboardSnapshot.Id };
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task<bool> ClearDashboardRowsAsync(string snapshotId, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var snapshot = dashboardSnapshot;
+            if (!Running || snapshot == null || snapshot.Id != snapshotId)
+                throw new InvalidOperationException("用量已更新，请刷新后重试。");
+            var entries = ReadEntries();
+            var entry = FindEntry(entries, snapshot.EntryId);
+            if (entry.Remote != Load().Remote) throw new InvalidOperationException("接入 Key 已切换，请刷新用量。");
+            var hidden = entry.HiddenUsage ?? new Dictionary<string, KeyModelUsage>();
+            foreach (var row in snapshot.Rows) hidden[row.Model] = row;
+            entries[entries.IndexOf(entry)] = entry with { HiddenUsage = hidden };
+            WriteEntries(entries);
+            dashboardSnapshot = null;
+            return true;
+        }
+        finally { gate.Release(); }
+    }
+
     private static async Task<KeyBalance> FetchBalanceAsync(Ticket remote,CancellationToken ct)
     {
         using var client=Remote(remote);
@@ -185,9 +243,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     }
 
     internal sealed record KeyModelUsage(string Model,long Input,long Output,long CacheRead,long CacheWrite,
-        long CostNanos,long UnpricedTokens);
+        long CostNanos,long UnpricedTokens)
+    {
+        internal bool SameUsage(KeyModelUsage other) => Input == other.Input && Output == other.Output &&
+            CacheRead == other.CacheRead && CacheWrite == other.CacheWrite;
+    }
     internal sealed record KeyBalance(long UsedNanos,long? RemainingNanos,IReadOnlyList<KeyModelUsage>? Models)
     {
+        public string? SnapshotId { get; init; }
         private static string Usd(long nanos)=>"$"+(nanos/1_000_000_000m).ToString("0.00##",System.Globalization.CultureInfo.InvariantCulture);
         public string Used=>"已用 "+Usd(UsedNanos);
         public string Remaining=>RemainingNanos is long amount?"余额 "+Usd(amount):"不限额";
@@ -786,7 +849,8 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         finally{CryptographicOperations.ZeroMemory(data);}
     }
 
-    private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null);
+    private sealed record KeyEntry(string Id,string Name,Ticket Remote,bool Authorized,string? HistoryOrganization=null,
+        Dictionary<string, KeyModelUsage>? HiddenUsage=null);
     private string KeyListPath=>Path.Combine(dataDirectory,"desktop-key-list.state");
     private List<KeyEntry> ReadEntries(bool includeCurrent=true)
     {
