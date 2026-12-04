@@ -685,7 +685,8 @@ public sealed class MainWindow : Window
                 var installSession=RequireGatewaySession();
                 deploying=true;activeStep="gateway_install";
                 try{return await installSession.InstallPublicGatewayAsync(lifetime.Token,
-                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null);}
+                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null,
+                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.repair":
                 if (!args.TryGetProperty("accepted",out var repairAccepted) || repairAccepted.ValueKind!=JsonValueKind.True)

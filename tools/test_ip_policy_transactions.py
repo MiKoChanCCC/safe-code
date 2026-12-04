@@ -51,8 +51,67 @@ class Transactions(unittest.TestCase):
             if args==['systemctl','enable',n.SERVICE] and self.fail_enable:
                 self.fail_enable=False;raise RuntimeError('fixture enable failure')
             return subprocess.CompletedProcess(args,0,'enabled\n' if args[:2]==['systemctl','is-enabled'] else '198.18.0.12' if args[0]=='curl' else '', '')
-        for name,value in [('ROOT',self.state),('Path',local_path),('run',run),('route',lambda:self.route),('valid_policy',lambda p:p),('existing_table',lambda:'table inet safe_code_ip { comment "Safe Code managed"; }')]:
+        for name,value in [('ROOT',self.state),('Path',local_path),('run',run),('route',lambda:self.route),('valid_policy',lambda p,*_:p),('existing_table',lambda:'table inet safe_code_ip { comment "Safe Code managed"; }')]:
             handle=patch.object(n,name,value);handle.start();self.addCleanup(handle.stop)
+    def test_route_drift_restores_only_the_preferred_source(self):
+        (self.state/'ip-policy.json').write_text(json.dumps(self.policy))
+        self.route['tokens'] = ['default','via','198.18.0.1','dev','ens18','proto','static','metric','100']
+        self.route['source'] = ''
+        original_run = n.run
+
+        def replace(args, *rest, **kwargs):
+            if args[:4] == ['ip', '-4', 'route', 'replace']:
+                self.route.update(tokens=args[4:], source=args[-1])
+            return original_run(args, *rest, **kwargs)
+
+        with patch.object(n, 'existing_table', return_value=n.rules(self.policy)), patch.object(n, 'run', side_effect=replace):
+            self.assertTrue(n.reconcile_egress())
+            self.assertFalse(n.reconcile_egress())
+        self.assertEqual(self.commands, [(
+            ['ip','-4','route','replace','default','via','198.18.0.1','dev','ens18',
+             'proto','static','metric','100','src','198.18.0.12'], None)])
+
+    def test_recovery_does_not_take_over_an_unverified_network_change(self):
+        (self.state/'ip-policy.json').write_text(json.dumps(self.policy))
+        pending = self.state/('ip-pending-'+'d'*24+'.json')
+        pending.write_text(json.dumps({'scheduled':True, 'created':time.time()}))
+        self.assertFalse(n.reconcile_egress(background=True))
+        with self.assertRaisesRegex(n.PolicyError, '正在验证'):
+            n.reconcile_egress()
+        pending.unlink()
+        (self.state/'socks-egress.json').write_text('{}')
+        self.assertFalse(n.reconcile_egress())
+        self.assertEqual(self.commands, [])
+
+    def test_missing_guard_stops_recovery_before_changing_a_route(self):
+        (self.state/'ip-policy.json').write_text(json.dumps(self.policy))
+        with patch.object(n, 'existing_table', return_value=None):
+            with self.assertRaisesRegex(n.PolicyError, '防火墙规则异常'):
+                n.reconcile_egress()
+        self.assertEqual(self.commands, [])
+
+    def test_existing_policy_can_provision_a_periodic_recovery(self):
+        (self.state/'ip-policy.json').write_text(json.dumps(self.policy))
+        original_run = n.run
+        enabled = False
+
+        def systemctl(args, *rest, **kwargs):
+            nonlocal enabled
+            if args == ['systemctl', 'is-enabled', '--quiet', n.RECOVERY_TIMER] and not enabled:
+                return subprocess.CompletedProcess(args,1,'','')
+            if args == ['systemctl', 'enable', '--now', n.RECOVERY_TIMER]:
+                enabled = True
+            return original_run(args, *rest, **kwargs)
+
+        with patch.object(n, 'existing_table', return_value=n.rules(self.policy)), patch.object(n, 'run', side_effect=systemctl):
+            self.assertFalse(n.reconcile_egress(provision=True))
+            self.assertFalse(n.reconcile_egress(provision=True))
+        recorded = [args for args,_ in self.commands]
+        self.assertEqual(recorded.count(['systemctl', 'enable', '--now', n.RECOVERY_TIMER]), 1)
+        self.assertEqual(recorded.count(['systemctl', 'daemon-reload']), 1)
+        self.assertIn('OnUnitActiveSec=15s', (self.unit.parent/n.RECOVERY_TIMER).read_text())
+        self.assertIn(n.RECOVERY_MODULE, (self.unit.parent/n.RECOVERY_SERVICE).read_text())
+
     def test_invalid_policy_uses_existing_protocol_error_code(self):
         with patch.object(n,'assigned',return_value={'198.18.0.11':'ens18'}),patch.object(n,'route',return_value=self.route):
             with self.assertRaises(n.PolicyError) as raised:self.original_valid_policy({**self.policy,'egressIp':'198.18.0.99'})

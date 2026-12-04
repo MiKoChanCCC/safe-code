@@ -192,10 +192,10 @@ public sealed partial class SshSession
         });
     }
 
-    public async Task<JsonElement> InstallPublicGatewayAsync(CancellationToken ct, JsonElement? cloudcli = null)
+    public async Task<JsonElement> InstallPublicGatewayAsync(CancellationToken ct, JsonElement? cloudcli = null, bool authorizeExisting = false)
     {
         var files = await LoadGatewayPackageAsync(ct);
-        var result = await RequestGatewayAsync(new { action = "install", accepted = true, files, cloudcli }, ct,
+        var result = await RequestGatewayAsync(new { action = "install", accepted = true, files, cloudcli, authorizeExisting }, ct,
             timeout: TimeSpan.FromMinutes(12));
         if (Server is { } server
             && (result.TryGetProperty("backend", out var backend) && backend.GetString() == "cloudcli"

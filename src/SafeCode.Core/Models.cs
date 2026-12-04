@@ -28,6 +28,7 @@ public sealed class ServerInfo
     public string Timezone { get; set; } = "";
     public string SystemLocale { get; set; } = "";
     public bool IpPolicyHealthy { get; set; }
+    public string IpPolicyDiagnostic { get; set; } = "";
     public string ClaudeVersion { get; set; } = "";
     public bool RebootRequired { get; set; }
     public bool InputManaged { get; set; }

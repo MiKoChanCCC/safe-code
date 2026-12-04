@@ -359,7 +359,7 @@ internal sealed class MacBackend : IDisposable
             case "safeCodeApi.install":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先确认安装 Safe Code API 服务。");
                 return await RequireGatewaySession().InstallPublicGatewayAsync(ct,
-                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null);
+                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null, Flag("authorizeExisting"));
             case "safeCodeApi.repair":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先确认故障修复范围。");
                 step="gateway_repair";
