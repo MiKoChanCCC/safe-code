@@ -242,6 +242,7 @@ DEFAULT_CLOUDCLI_PROJECT = Path('.local/share/safe-code/cloudcli-workspace')
 DEFAULT_CLOUDCLI_MODELS = ('claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5')
 CLOUDCLI_REQUIRED = '请先在当前 VPS 配置 CloudCLI 后端。Safe Code 的 Claude Desktop 接入需要 CloudCLI。'
 CLOUDCLI_MCP_SCRIPT = '/opt/safe-code/desktop-api/host_control_mcp.py'
+MCP_PROXY_SCRIPT = '/opt/safe-code/desktop-api/mcp_proxy.py'
 CLOUDCLI_SESSION_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}')
 IMPORTED_SESSION_NAMESPACE = uuid.UUID('d964ec67-6066-452b-8ae5-b8c59ad94a10')
 IMPORTED_SESSIONS_FILE = 'imported-cloudcli-sessions.json'
@@ -394,6 +395,16 @@ def cloudcli_config(value):
             host['projectWorkspaces'] = roots
         if allow_ssh_shell:
             host['allowSshShell'] = True
+    proxy = value.get('mcpProxy')
+    if proxy is not None:
+        if not isinstance(proxy, dict) or type(proxy.get('enabled', False)) is not bool:
+            raise ValueError()
+        servers = proxy.get('servers', [])
+        if (not isinstance(servers, list) or len(servers) > 32
+                or any(not isinstance(s, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', s) for s in servers)
+                or len(set(servers)) != len(servers)):
+            raise ValueError()
+        value['mcpProxy'] = {'enabled': proxy.get('enabled', False), 'servers': servers}
     questions = value.get('desktopQuestions')
     if questions is not None:
         if not isinstance(questions, dict):
@@ -3726,8 +3737,11 @@ class CloudCliBackend:
             if workspace is not None and not self.device:
                 entry = self.host_tool_entry(workspace)
                 entry['args'].append('--managed-project')
+                servers = {'safecode_host': entry}
+                if (self.config.get('mcpProxy') or {}).get('enabled'):
+                    servers['safecode_mcp_proxy'] = self.proxy_tool_entry()
                 with self.project_lock:
-                    self.project_settings(path/'.mcp.json', {'mcpServers': {'safecode_host': entry}},
+                    self.project_settings(path/'.mcp.json', {'mcpServers': servers},
                                           remove=self.config['hostControl'].get('allowSshShell', False))
         except (OSError, ValueError):
             raise CloudCliError('SafeCode could not prepare the CloudCLI project directory', 409) from None
@@ -3736,6 +3750,11 @@ class CloudCliBackend:
         return {'type': 'stdio', 'command': '/usr/bin/python3',
                 'args': ['-I', '-B', CLOUDCLI_MCP_SCRIPT, '--client-id', self.config['hostControl']['clientId'],
                          '--workspace', workspace]}
+
+    def proxy_tool_entry(self):
+        return {'type': 'stdio', 'command': '/usr/bin/python3',
+                'args': ['-I', '-B', MCP_PROXY_SCRIPT,
+                         '--servers', ','.join((self.config.get('mcpProxy') or {}).get('servers', []))]}
 
     @staticmethod
     def ssh_workspace_instruction(target, system, workspace, command):

@@ -3346,6 +3346,40 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('CLAUDE.md', text)
         self.assertNotIn('ssh', text.lower())
 
+    def test_mcp_proxy_prefix_filter_and_errors(self):
+        import mcp_proxy
+
+        class FakeTransport:
+            def servers(self):
+                return ['a', 'b', 'c']
+
+            def tools(self, s):
+                return [{'name': 't1'}]
+
+            def call(self, s, t, args, timeout):
+                if s == 'b':
+                    raise TimeoutError()
+                return {'content': [{'type': 'text', 'text': s + ':' + t}]}
+
+        p = mcp_proxy.McpProxy(FakeTransport(), ['a', 'b'])
+        self.assertEqual([t['name'] for t in p.list_tools()],
+                         ['mcp__local__a__t1', 'mcp__local__b__t1'])
+        self.assertEqual(mcp_proxy.parse_prefixed('mcp__local__a__t1'), ('a', 't1'))
+        self.assertIsNone(mcp_proxy.parse_prefixed('bogus'))
+        self.assertEqual(p.call_tool('mcp__local__a__t1', {})['content'][0]['text'], 'a:t1')
+        self.assertTrue(p.call_tool('mcp__local__b__t1', {})['isError'])
+        self.assertTrue(p.call_tool('mcp__local__c__t1', {})['isError'])
+        self.assertTrue(p.call_tool('nope', {})['isError'])
+
+    def test_mcp_proxy_entry_registered_when_enabled(self):
+        backend = object.__new__(gateway.CloudCliBackend)
+        backend.config = {'mcpProxy': {'enabled': True, 'servers': ['a']},
+                          'hostControl': {'clientId': 'a'*20}}
+        entry = backend.proxy_tool_entry()
+        self.assertEqual(entry['type'], 'stdio')
+        self.assertIn('mcp_proxy.py', ' '.join(entry['args']))
+        self.assertIn('a', entry['args'])
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [
