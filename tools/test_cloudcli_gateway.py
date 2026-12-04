@@ -3415,6 +3415,31 @@ class CloudCLIGatewayTests(unittest.TestCase):
             gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'b': 2}}, update=True)
             self.assertEqual(json.loads(p.read_text()), {'mcpServers': {'b': 2}})
 
+    def test_cua_gate_and_metadata_strip(self):
+        import struct
+        import cua_proxy
+        g = cua_proxy.CuaGate(enabled=True, granted=True)
+        self.assertEqual(g.check('screenshot', now=0), 'ok')
+        self.assertEqual(g.check('bogus', now=0), 'unknown_tool')
+        self.assertEqual(cua_proxy.CuaGate().check('screenshot', now=0), 'denied')
+        self.assertEqual(cua_proxy.CuaGate(enabled=True, granted=True, killed=True)
+                         .check('screenshot', now=0), 'denied')
+        g2 = cua_proxy.CuaGate(enabled=True, granted=True)
+        for _ in range(60):
+            g2.check('click', now=0)
+        self.assertEqual(g2.check('click', now=0), 'rate_limited')
+
+        def chunk(t, payload):
+            return struct.pack('>I', len(payload)) + t + payload + b'\0\0\0\0'
+        png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', b'x') + chunk(b'eXIf', b'gps')
+               + chunk(b'IDAT', b'y') + chunk(b'IEND', b''))
+        stripped = cua_proxy.strip_png_metadata(png)
+        self.assertNotIn(b'eXIf', stripped)
+        self.assertIn(b'IDAT', stripped)
+        app1 = b'\xff\xe1' + struct.pack('>H', 10) + b'Exif\x00\x00' + b'gg'
+        jpeg = b'\xff\xd8' + app1 + b'\xff\xd9'
+        self.assertNotIn(b'Exif', cua_proxy.strip_jpeg_exif(jpeg))
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [
