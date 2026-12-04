@@ -941,6 +941,8 @@ def recovery_transcript(history, attachments=None):
         parts = []
         for block in blocks(message.get('content', [])):
             kind = block.get('type')
+            if gateway_activity_block(block):
+                continue
             if kind in ('thinking', 'redacted_thinking'):
                 continue
             if kind == 'text':

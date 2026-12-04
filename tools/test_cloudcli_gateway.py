@@ -328,6 +328,9 @@ class CloudCLIStreamTests(unittest.TestCase):
         for block in progress.parts:
             self.assertTrue(gateway.gateway_activity_block(block))
         self.assertEqual(list(gateway.visible_history([{'role': 'assistant', 'content': progress.parts}])), [])
+        transcript = gateway.recovery_transcript([{'role': 'assistant', 'content': progress.parts}])
+        self.assertNotIn('bash_code_execution', transcript)
+        self.assertNotIn('echo hi', transcript)
 
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
