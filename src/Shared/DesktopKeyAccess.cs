@@ -197,7 +197,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         if(profileDirectory!=null)return profileDirectory;
         if(OperatingSystem.IsWindows() && saved!=null)
         {
-            foreach(var library in new[] { WindowsProfileLibrary(true), WindowsProfileLibrary(false) })
+            foreach(var library in WindowsProfileSearchOrder().Select(root=>Path.Combine(root,"configLibrary")))
                 if(File.Exists(Path.Combine(library,saved.Profile+".json")))return library;
         }
         return ProfileLibrary();
@@ -205,28 +205,43 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal static string ProfileLibrary()
     {
         if(OperatingSystem.IsMacOS())return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Library/Application Support/Claude-3p/configLibrary");
-        return WindowsProfileLibrary(PrefersPackagedProfile());
+        return Path.Combine(WindowsProfileSearchOrder().First(),"configLibrary");
     }
 
-    private static string WindowsProfileLibrary(bool packaged) => Path.Combine(WindowsUserData(packaged),"configLibrary");
+    internal static readonly string[] WindowsPackageFamilies =
+        ["AnthropicPBC.Claude_fnn82j28hfe8t", "Claude_pzs8sxrjxfjjc"];
 
-    internal static string WindowsUserData(bool packaged)
+    internal static string WindowsUserData(string? family)
     {
-        var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(packaged?Path.Combine(local,"Packages","Claude_pzs8sxrjxfjjc","LocalCache","Local"):local,
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(family == null ? local : Path.Combine(local,"Packages",family,"LocalCache","Local"),
             "Claude-3p");
+    }
+
+    private static IEnumerable<string> WindowsProfileSearchOrder()
+    {
+        var installed = WindowsPackageFamilies.Where(IsPackageInstalled).ToArray();
+        foreach (var family in installed) yield return WindowsUserData(family);
+        yield return WindowsUserData(null);
+        // Retain an existing binding when a Store update replaced its package identity.
+        foreach (var family in WindowsPackageFamilies.Except(installed)) yield return WindowsUserData(family);
+    }
+
+    internal string? WindowsProfileFamily()
+    {
+        var library = Library(Configured ? Load() : null);
+        return WindowsPackageFamilies.FirstOrDefault(family => string.Equals(library,
+            Path.Combine(WindowsUserData(family),"configLibrary"),StringComparison.OrdinalIgnoreCase));
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
     private static extern int GetPackagesByPackageFamily(string packageFamilyName,ref uint count,IntPtr names,
         ref uint bufferLength,IntPtr buffer);
 
-    internal bool UsesPackagedProfile()=>string.Equals(Library(Load()),WindowsProfileLibrary(true),StringComparison.OrdinalIgnoreCase);
-
-    private static bool PrefersPackagedProfile()
+    private static bool IsPackageInstalled(string family)
     {
         uint count=0,length=0;
-        int result=GetPackagesByPackageFamily("Claude_pzs8sxrjxfjjc",ref count,IntPtr.Zero,ref length,IntPtr.Zero);
+        int result=GetPackagesByPackageFamily(family,ref count,IntPtr.Zero,ref length,IntPtr.Zero);
         return result==122 && count>0;
     }
     // Certificate pinning authenticates the gateway directly; proxy CONNECT tunnels only add a failure point.

@@ -452,7 +452,7 @@ internal static class DesktopWebHistory
     // Windows packaged installations may read managed profiles from the package cache
     // while the running Desktop keeps its signed-in account and sessions in LocalAppData.
     private static string[] AccountDirectories(string userData) => OperatingSystem.IsWindows()
-        ? [userData, DesktopKeyAccess.WindowsUserData(false), DesktopKeyAccess.WindowsUserData(true)]
+        ? [userData, DesktopKeyAccess.WindowsUserData(null), .. DesktopKeyAccess.WindowsPackageFamilies.Select(DesktopKeyAccess.WindowsUserData)]
         : [userData];
 
     private static string? AccountRoot(string userData) => FindAccountRoot(AccountDirectories(userData));
