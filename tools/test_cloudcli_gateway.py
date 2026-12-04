@@ -351,7 +351,6 @@ class CloudCLIStreamTests(unittest.TestCase):
 
     def test_websocket_waits_for_confirmed_native_queue_before_first_provider_event(self):
         from websocket import WebSocketTimeoutException
-        clock = 0
         frames = [
             {'kind': 'text', 'role': 'assistant', 'content': 'Sonnet reply', 'sessionId': CLOUD_SESSION},
             {'kind': 'complete', 'exitCode': 0, 'sessionId': CLOUD_SESSION},
@@ -369,15 +368,24 @@ class CloudCLIStreamTests(unittest.TestCase):
                 clock = 20 * 60
                 return super().recv_data(control_frame=control_frame)
 
-        socket = QueuedSocket(None, frames)
-        source = gateway.CloudCliSocketEvents(socket, CLOUD_SESSION)
-        source.startup_active = lambda: clock >= 20
-        with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock):
-            with self.assertRaises(StopIteration) as completed:
-                next(gateway.cloudcli_events(source, gateway.CloudCliProgress(None, None)))
-        self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
-        self.assertEqual(completed.exception.value[1][0]['text'], 'Sonnet reply')
-        self.assertEqual(clock, 1200)
+        for active_at, expected_checks in ((1, [1]), (20, [1, 11, 21])):
+            with self.subTest(active_at=active_at):
+                clock = 0
+                checks = []
+
+                def startup_active():
+                    checks.append(clock)
+                    return clock >= active_at
+
+                source = gateway.CloudCliSocketEvents(QueuedSocket(None, frames), CLOUD_SESSION)
+                source.startup_active = startup_active
+                with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock):
+                    with self.assertRaises(StopIteration) as completed:
+                        next(gateway.cloudcli_events(source, gateway.CloudCliProgress(None, None)))
+                self.assertEqual(checks, expected_checks)
+                self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
+                self.assertEqual(completed.exception.value[1][0]['text'], 'Sonnet reply')
+                self.assertEqual(clock, 1200)
 
     def test_websocket_keeps_original_stream_open_for_background_completion(self):
         from websocket import WebSocketTimeoutException
@@ -3203,6 +3211,30 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('first line'), 1)
         self.assertNotIn('opaque-image-data', visible)
         self.assertNotIn('hidden tail', visible)
+
+    def test_repeated_tool_progress_keeps_one_preview_and_all_actionable_notices(self):
+        progress = gateway.CloudCliProgress(None, 'https://cloud.example')
+        progress.session = CLOUD_SESSION
+        for index in range(10):
+            identifier = f'read-{index}'
+            progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': identifier})
+            progress.feed({'kind': 'tool_result', 'toolId': identifier, 'content': f'output {index}'})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'failed-read'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'failed-read', 'content': 'Missing file', 'isError': True})
+        progress.feed({'kind': 'permission_request', 'requestId': 'approval', 'toolName': 'Write'})
+        progress.feed({'kind': 'permission_resolved', 'requestId': 'approval'})
+        progress.feed({'kind': 'task_status', 'taskId': 'background', 'status': 'running', 'description': 'Read sample inputs'})
+        progress.feed({'kind': 'task_notification', 'taskId': 'background', 'status': 'completed', 'summary': 'Read sample inputs'})
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Fixture answer'})
+        visible = progress.finish()[0]['text']
+        self.assertEqual(visible.count('正在运行 `Read`'), 1)
+        self.assertEqual(visible.count('`Read` 已返回'), 1)
+        self.assertEqual(visible.count('Read sample inputs'), 1)
+        self.assertEqual(visible.count('后台任务已完成'), 1)
+        for text in ('output 0', '`Read` 失败', 'Missing file', '`Write` 等待授权',
+                     '后台任务管理', '工具调用 11 次', '后台任务 1 项', 'Fixture answer'):
+            self.assertIn(text, visible)
+        self.assertNotIn('output 9', visible)
 
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'

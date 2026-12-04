@@ -41,11 +41,12 @@ from prompt_review import PromptBlocked, PromptReviewer
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 84
+GATEWAY_REVISION = 86
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
 PUBLIC_DISABLED_MESSAGE = '请先在 Safe Code 中启用公网网关。'
+DEVICE_OFFLINE_MESSAGE = '本机连接暂不可用。请在 Safe Code 恢复设备连接后继续。'
 # A shared promotional code, checked only at the gateway.
 ACTIVATION_CODE_SHA256 = bytes.fromhex('89debb851e3fc69c8e163a3b6462a3493e93d38ae8cf0132e419bd9e0b32d2b9')
 # Shared with DesktopKeyAccess. These bundled keys deter casual inspection only.
@@ -472,8 +473,7 @@ class PublicHandler(Handler):
         try:
             self.device = binding.chat_binding(self.digest, self.platform, device, proof)
         except DeviceOffline:
-            return self.reject_device_message(503, '本机连接暂不可用。请在 Safe Code 恢复设备连接后继续。',
-                                              'device_offline')
+            return self.reject_device_message(503, DEVICE_OFFLINE_MESSAGE, 'device_offline')
         except DeviceAlreadyBound as error:
             return self.reject_device_message(409, str(error), 'device_already_bound')
         except DeviceError:
@@ -501,10 +501,17 @@ class PublicHandler(Handler):
                 row = self.server.devices.enrolled(self.digest, self.platform, device, proof)
                 if row['expires'] <= time.time():
                     raise DeviceOffline('设备连接已超时')
-        except DeviceOffline as error:
-            raise GatewayError(str(error), 503) from None
+        except DeviceOffline:
+            # A rejected device recheck occurs before this request dispatches.
+            self.device_failure = 'device_offline'
+            diagnostic(stage='device_check')
+            raise GatewayError(DEVICE_OFFLINE_MESSAGE, 503) from None
         except DeviceError:
             raise GatewayError('设备授权已失效，请在 Safe Code 重新验证设备。', 403) from None
+
+    def message_error(self, stream, code, error_type, message):
+        super().message_error(stream, code, error_type, message,
+                              error_code=self.device_failure if code == 503 else None)
 
     def reject_device_message(self, status, message, code=None):
         if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):

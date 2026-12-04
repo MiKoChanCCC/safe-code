@@ -23,11 +23,14 @@ void Require(bool ok,string name)
     if(!ok)throw new Exception(name);
     Console.WriteLine("PASS "+name);
 }
-async Task Rejected(string reason)
+async Task Rejected(string reason,bool timedOut=false)
 {
     try {await path.EnsureAsync(false,CancellationToken.None);}
     catch(InvalidOperationException error) when(error.Message.Contains(reason) && path.Problem?.Contains(reason)==true)
-    {Console.WriteLine("PASS "+reason);return;}
+    {
+        Require((error.InnerException is TimeoutException)==timedOut,reason);
+        return;
+    }
     throw new Exception("Unexpected return-path state");
 }
 await path.EnsureAsync(true,CancellationToken.None);
@@ -39,7 +42,7 @@ Require(path.Problem!=null,"wake invalidates previous verification immediately")
 revoked=true;
 await Rejected("授权已撤销");
 revoked=false;transport=false;
-await Rejected("FRP");
+await Rejected("FRP",timedOut:true);
 transport=true;ssh=false;
 await Rejected("SSH");
 ssh=true;duringVerification=path.Invalidate;

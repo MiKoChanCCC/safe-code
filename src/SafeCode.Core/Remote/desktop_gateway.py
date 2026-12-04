@@ -1729,6 +1729,8 @@ class CloudCliProgress:
         self.task_page_shown = False
         self.tool_failures = set()
         self.reported_results = set()
+        self.announced_tools = set()
+        self.previewed_results = set()
         self.activity_detail_bytes = 0
         self.device_command = shlex.split(device['command']) if device else ()
         self.device_name = 'Windows' if device and device['platform'] == 'windows' else '本机设备'
@@ -1915,15 +1917,24 @@ class CloudCliProgress:
         self.tasks[task] = status
         self.activity()
         description = event.get('description')
+        description = description.strip() if isinstance(description, str) else ''
         if task not in self.task_labels:
-            self.task_labels[task] = self.preview(description.strip(), 160) if isinstance(description, str) and description.strip() else ''
+            self.task_labels[task] = self.preview(description, 160)
+        summary = event.get('summary')
+        summary = summary.strip() if isinstance(summary, str) else ''
+        has_new_summary = bool(summary and summary not in (description, self.task_labels[task]))
+        if status == 'completed' and previous == 'running':
+            detail = '任务 ID  '+self.preview(task, 100)
+            if has_new_summary:
+                detail += '\n'+self.preview(summary, 900)
+            self.activity_detail('后台任务已完成', detail)
+            return
         # Keep the stable task identifier alongside the name when parallel tasks share a title.
         rows = [self.task_labels[task], '任务 ID  '+self.preview(task, 100)]
         parent = event.get('parentToolUseId')
         if isinstance(parent, str) and parent in self.tools:
             rows.append('所属工具  '+self.agent_labels.get(parent,self.tools[parent]))
-        summary = event.get('summary')
-        if isinstance(summary, str) and summary.strip():
+        if has_new_summary:
             rows.append(self.preview(summary, 900))
         agents = event.get('agents')
         if isinstance(agents, list):
@@ -2034,6 +2045,11 @@ class CloudCliProgress:
         tool = self.tools[identifier]
         if tool in ('AskUserQuestion','CloudCLI'):
             return
+        if not failed:
+            preview = (parent, tool)
+            if preview in self.previewed_results:
+                return
+            self.previewed_results.add(preview)
         state = '失败' if failed else '已返回'
         if parent:
             if tool in ('ToolSearch', 'TaskStop'):
@@ -2143,7 +2159,8 @@ class CloudCliProgress:
                 if tool == 'ExitPlanMode' and isinstance(data, dict) and isinstance(data.get('plan'), str):
                     self.plan_candidate = data
                 self.activity()
-                if not parent:
+                if not parent and tool not in self.announced_tools:
+                    self.announced_tools.add(tool)
                     detail = None
                     if tool != 'Bash':
                         detail = self.fields(data, {'description': '说明', 'command': '命令', 'file_path': '文件'})
@@ -2365,6 +2382,8 @@ class CloudCliSocketEvents:
     """Expose the chat WebSocket's normalized turn events to the Messages adapter."""
 
     PAUSED_HEARTBEAT_SECONDS = 10
+    FIRST_STARTUP_CHECK_SECONDS = 1
+    STARTUP_RECHECK_SECONDS = 10
     BACKGROUND_POLL_SECONDS = 3
     BACKGROUND_QUIET_SECONDS = 18
 
@@ -2411,9 +2430,10 @@ class CloudCliSocketEvents:
             if self.startup_active is None:
                 self.first_frame = self.read_event(limit, deadline)
             else:
+                interval = self.FIRST_STARTUP_CHECK_SECONDS
                 while True:
                     try:
-                        self.first_frame = self.read_event(limit, min(deadline, time.monotonic()+10))
+                        self.first_frame = self.read_event(limit, min(deadline, time.monotonic()+interval))
                         break
                     except TimeoutError:
                         if self.startup_active():
@@ -2421,6 +2441,7 @@ class CloudCliSocketEvents:
                             return self.confirmed_session()
                         if time.monotonic() >= deadline:
                             raise
+                        interval = self.STARTUP_RECHECK_SECONDS
             return self.confirmed_session() if self.first_frame else b''
         if self.first_frame is not None:
             event, self.first_frame = self.first_frame, None
@@ -3894,16 +3915,17 @@ class CloudCliBackend:
         fingerprint = hashlib.sha256(progress.forwarded_text.encode()).hexdigest()
         return self.resolve_turn_anchor(session, fingerprint, progress.dispatch_ms, int(time.time()*1000), timeout=2)
 
-    def running_sessions(self):
-        result = self.web_request('GET', '/api/providers/sessions/running')
+    def running_sessions(self, *, timeout=12):
+        result = self.web_request('GET', '/api/providers/sessions/running', timeout=timeout)
         data = result.get('data') if isinstance(result, dict) else None
         sessions = data.get('sessions') if isinstance(data, dict) else None
         if not isinstance(sessions, list):
             raise CloudCliError('CloudCLI did not return its running sessions')
         return sessions
 
-    def running_since(self, session, *, interruptible=True):
-        return next((entry['startedAt'] for entry in self.running_sessions() if isinstance(entry, dict)
+    def running_since(self, session, *, interruptible=True, timeout=None):
+        sessions = self.running_sessions() if timeout is None else self.running_sessions(timeout=timeout)
+        return next((entry['startedAt'] for entry in sessions if isinstance(entry, dict)
                      and entry.get('sessionId') == session and entry.get('provider') == 'claude'
                      and entry.get('background') is not True
                      and (not interruptible or entry.get('canInterrupt') is not False)
@@ -4025,7 +4047,7 @@ class CloudCliBackend:
                 if not text_only:
                     def startup_active():
                         try:
-                            started = self.running_since(session, interruptible=False)
+                            started = self.running_since(session, interruptible=False, timeout=1)
                             return started is not None and started >= dispatch_ms
                         except CloudCliError:
                             return False
@@ -6423,8 +6445,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(('event: '+event+'\ndata: '+json.dumps(payload, ensure_ascii=False)+'\n\n').encode())
         self.wfile.flush()
 
-    def message_error(self, stream, code, error_type, message):
+    def message_error(self, stream, code, error_type, message, *, error_code=None):
         payload = {'type': 'error', 'error': {'type': error_type, 'message': message}}
+        if error_code is not None:
+            payload['error']['code'] = error_code
         try:
             if stream is not None and self.sse_started:
                 report = self.diagnostic_result(code, error_type)

@@ -33,6 +33,29 @@ internal static class MacSelfTest
             SetAccount(profile,second);
             if (Locate() != Path.Combine(profile,"claude-code-sessions",second.ToString("D")))
                 throw new Exception("未保留当前目录中的已登录账户。");
+
+            var organization = Guid.NewGuid().ToString("D");
+            var session = Guid.NewGuid();
+            string Record(string directory, Guid account, string org) => Path.Combine(Directory.CreateDirectory(
+                Path.Combine(directory,"claude-code-sessions",account.ToString("D"),org)).FullName,"local_"+session+".json");
+            void SetMode(string file, string mode) => File.WriteAllText(file,
+                JsonSerializer.Serialize(new {cliSessionId=session,permissionMode=mode,cwd=native}));
+            SetMode(Record(native,first,organization),"plan");
+            SetMode(Record(native,second,Guid.NewGuid().ToString("D")),"auto");
+            var modes = new DesktopWebHistory.SessionModes(profile,organization,native);
+            if (modes.Read(session) is not null)
+                throw new Exception("权限模式读取跨越了当前账户或组织。");
+            SetAccount(profile,first);
+            if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != native)
+                throw new Exception("未从同账户的原生会话目录读取计划模式。");
+            var preferred = Record(profile,first,organization);
+            SetMode(preferred,"manual");
+            if (modes.Read(session) != "default")
+                throw new Exception("缓存的备用会话记录覆盖了首选目录中的手动模式。");
+            SetMode(preferred,"acceptEdits");
+            if (modes.Read(session) != "acceptEdits")
+                throw new Exception("读取到了旧的会话权限模式。");
+            Console.WriteLine("DESKTOP_SESSION_MODE_SPLIT_DIRECTORIES_AND_ACCOUNT_SCOPE_OK");
         }
         finally { Directory.Delete(root,true); }
     }
@@ -305,6 +328,7 @@ internal static class MacSelfTest
         CheckColdLaunchRecoveredTurn();
         await CheckDeviceRecoveryAsync();
         await CheckDeviceReturnPathAsync();
+        await CheckDeviceReturnPathAcrossNetworkChangeAsync();
         await CheckHistoryPrefetchAsync();
         await CheckPartialHistoryAsync();
         await CheckKeyHistoryAsync();
@@ -564,6 +588,42 @@ internal static class MacSelfTest
         await returnPath.EnsureAsync(true,deadline.Token);
         if(checks!=2)throw new Exception("后续的强制验证没有重新检查 SSH。");
         Console.WriteLine("DEVICE_RETURN_RENEWS_BEFORE_TRANSPORT_AND_SHARES_VERIFICATION_OK");
+    }
+
+    private static async Task CheckDeviceReturnPathAcrossNetworkChangeAsync()
+    {
+        foreach(var (interrupted,unstable) in new[]{(false,false),(true,false),(false,true)})
+        {
+            int leases=0, checks=0;
+            DeviceReturnPath? path=null;
+            path=new DeviceReturnPath(_ =>
+            {
+                leases++;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new {ready=true}));
+            }, _ =>
+            {
+                if(++checks==1 || unstable)
+                {
+                    path!.Invalidate();
+                    return interrupted ? Task.FromException<string>(new IOException("fixture disconnected"))
+                                       : Task.FromResult("stale");
+                }
+                return Task.FromResult("current");
+            },() => true,() => false,CancellationToken.None);
+            try
+            {
+                await path.EnsureAsync(true,CancellationToken.None);
+                if(unstable || path.Problem!=null || path.Command!="current")
+                    throw new Exception("网络切换后接受了旧的 SSH 验证。");
+            }
+            catch(InvalidOperationException) when(unstable)
+            {
+                if(path.Problem==null || path.Command!="")
+                    throw new Exception("持续切换网络时保留了失效的设备授权。");
+            }
+            if(leases!=2 || checks!=2)throw new Exception("网络切换后没有在原限时内重新验证一次。");
+        }
+        Console.WriteLine("DEVICE_RETURN_NETWORK_CHANGE_RECHECKS_ONCE_AND_REJECTS_STALE_PROOF_OK");
     }
 
     private sealed class HistoryRetryFixture : HttpMessageHandler
