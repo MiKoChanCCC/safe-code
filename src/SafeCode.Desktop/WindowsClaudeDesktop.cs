@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using System.Text;
 
 namespace SafeCode.Desktop;
 
@@ -110,22 +112,27 @@ internal static class WindowsClaudeDesktop
             [MarshalAs(UnmanagedType.LPWStr)] string arguments, uint options, out uint processId);
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder family);
+
     private static bool IsDesktopProcess(Process process, int session, Registration? package, string? exe)
     {
         try
         {
-            if (process.HasExited || process.SessionId != session || process.MainModule?.FileName is not string path) return false;
-            if (package == null) return string.Equals(path,exe,StringComparison.OrdinalIgnoreCase);
-            // Match the selected registered package, including its publisher suffix.
-            if (package.InstallPath is string root && Path.IsPathFullyQualified(root))
-                return path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase);
-            var family = package.Family.Split('_');
-            var parts = path.Split(Path.DirectorySeparatorChar);
-            var index = Array.FindIndex(parts, part => part.Equals("WindowsApps",StringComparison.OrdinalIgnoreCase));
-            return index >= 0 && index + 1 < parts.Length
-                && parts[index+1].StartsWith(family[0]+"_",StringComparison.OrdinalIgnoreCase)
-                && parts[index+1].EndsWith("_"+family[1],StringComparison.OrdinalIgnoreCase);
+            if (process.HasExited || process.SessionId != session) return false;
+            if (package == null)
+                return string.Equals(process.MainModule?.FileName, exe, StringComparison.OrdinalIgnoreCase);
+
+            // A limited query works across architectures and does not depend on an installation path.
+            using var handle = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, process.Id);
+            if (handle.IsInvalid) return false;
+            var family = new StringBuilder(256);
+            uint length = (uint)family.Capacity;
+            return GetPackageFamilyName(handle, ref length, family) == 0
+                && string.Equals(family.ToString(), package.Family, StringComparison.OrdinalIgnoreCase);
         }
         catch (InvalidOperationException) { return false; }
         catch (Win32Exception error) when (error.NativeErrorCode is 5 or 299) { return false; }
@@ -217,7 +224,10 @@ internal static class WindowsClaudeDesktop
                 using var child = Process.Start(new ProcessStartInfo(exe!) { UseShellExecute = false,
                     WorkingDirectory = Path.GetDirectoryName(exe!)! }) ?? throw new IOException("无法启动 Claude Desktop。");
             }
-            for (int i = 0; i < 40; i++)
+            // Store activation can return before Electron creates its first top-level window.
+            var windowWait = Stopwatch.StartNew();
+            var windowTimeout = TimeSpan.FromSeconds(packaged && desktop.Length == 0 ? 90 : 15);
+            while (windowWait.Elapsed < windowTimeout)
             {
                 var started = Process.GetProcessesByName("Claude");
                 try { if (started.Any(p => IsDesktopProcess(p, self.SessionId, registration, exe) && p.MainWindowHandle != IntPtr.Zero))
