@@ -3380,6 +3380,30 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('mcp_proxy.py', ' '.join(entry['args']))
         self.assertIn('a', entry['args'])
 
+    def test_mcp_proxy_stdio_serve_framing(self):
+        import io
+        import mcp_proxy
+
+        class T:
+            def servers(self):
+                return ['a']
+
+            def tools(self, s):
+                return [{'name': 't1'}]
+
+            def call(self, s, t, args, timeout):
+                return {'content': []}
+
+        out = io.StringIO()
+        mcp_proxy.serve(io.StringIO(
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call",'
+            '"params":{"name":"mcp__local__a__t1","arguments":{}}}\n'),
+            out, mcp_proxy.McpProxy(T(), ['a']))
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(lines[0]['result']['tools'][0]['name'], 'mcp__local__a__t1')
+        self.assertEqual(lines[1]['id'], 2)
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [

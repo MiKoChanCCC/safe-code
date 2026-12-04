@@ -60,3 +60,45 @@ class McpProxy:
             return {'isError': True, 'content': [{'type': 'text', 'text': 'local MCP call timed out'}]}
         except (OSError, ValueError):
             return {'isError': True, 'content': [{'type': 'text', 'text': 'local bridge unavailable'}]}
+
+
+def serve(stdin, stdout, proxy):
+    """Minimal stdio JSON-RPC loop for the MCP proxy server entrypoint."""
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        rid, method = req.get('id'), req.get('method')
+        if method == 'initialize':
+            result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+                      'serverInfo': {'name': 'safecode-mcp-proxy', 'version': '1'}}
+        elif method == 'tools/list':
+            result = {'tools': proxy.list_tools()}
+        elif method == 'tools/call':
+            params = req.get('params') or {}
+            result = proxy.call_tool(params.get('name'), params.get('arguments') or {})
+        elif rid is None:
+            continue
+        elif method == 'ping':
+            result = {}
+        else:
+            stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid,
+                                     'error': {'code': -32601, 'message': 'method not found'}}) + '\n')
+            stdout.flush()
+            continue
+        if rid is not None:
+            stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}) + '\n')
+            stdout.flush()
+
+
+def main(argv=None):
+    import sys
+    argv = list(sys.argv[1:] if argv is None else argv)
+    servers = []
+    if '--servers' in argv:
+        servers = [s for s in argv[argv.index('--servers') + 1].split(',') if s]
+    raise SystemExit('transport pending real-VPS verification')
