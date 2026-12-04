@@ -4129,7 +4129,7 @@ class CloudCliBackend:
                     with self.observe_turn(progress, dispatch_ms):
                         return (yield from cloudcli_events(source, progress, session))
                 finally:
-                    if text_only and not source.complete:
+                    if text_only and not source.complete and not progress.stopping.is_set():
                         with suppress(OSError, websocket_error):
                             ws.settimeout(2)
                             ws.send(json.dumps({'type': 'chat.abort', 'sessionId': session}))
