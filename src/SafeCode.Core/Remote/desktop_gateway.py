@@ -3700,29 +3700,46 @@ class CloudCliBackend:
             raise ValueError()
 
     @staticmethod
-    def project_settings(path, value, *, remove=False):
+    def project_settings(path, value, *, remove=False, update=False):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             if remove:
                 return
-            with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
-                staged = Path(stream.name)
-                try:
+            fd, name = tempfile.mkstemp(dir=path.parent)
+            os.close(fd)
+            staged = Path(name)
+            try:
+                with staged.open('w') as stream:
                     json.dump(value, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    os.link(staged, path)
-                finally:
-                    staged.unlink(missing_ok=True)
+                os.replace(staged, path)
+            finally:
+                staged.unlink(missing_ok=True)
             return
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or json.loads(stream.read(16384)) != value):
+                or info.st_mode & 0o077):
                 raise ValueError()
+            same = json.loads(stream.read(16384)) == value
         if remove:
             path.unlink()
+        elif not same:
+            if not update:
+                raise ValueError()
+            fd, name = tempfile.mkstemp(dir=path.parent)
+            os.close(fd)
+            staged = Path(name)
+            try:
+                with staged.open('w') as stream:
+                    json.dump(value, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(staged, path)
+            finally:
+                staged.unlink(missing_ok=True)
 
     def prepare_project(self, project, workspace):
         if project == self.config['projectPath']:
@@ -3740,9 +3757,18 @@ class CloudCliBackend:
                 servers = {'safecode_host': entry}
                 if (self.config.get('mcpProxy') or {}).get('enabled'):
                     servers['safecode_mcp_proxy'] = self.proxy_tool_entry()
+                try:
+                    with (path/'.mcp.json').open('r') as stream:
+                        existing = json.load(stream).get('mcpServers', {})
+                except (OSError, ValueError):
+                    existing = {}
+                merged = {k: v for k, v in existing.items()
+                          if k not in ('safecode_host', 'safecode_mcp_proxy')}
+                merged.update(servers)
                 with self.project_lock:
-                    self.project_settings(path/'.mcp.json', {'mcpServers': servers},
-                                          remove=self.config['hostControl'].get('allowSshShell', False))
+                    self.project_settings(path/'.mcp.json', {'mcpServers': merged},
+                                          remove=self.config['hostControl'].get('allowSshShell', False),
+                                          update=True)
         except (OSError, ValueError):
             raise CloudCliError('SafeCode could not prepare the CloudCLI project directory', 409) from None
 
@@ -5771,7 +5797,7 @@ class CloudCliBackend:
                         project, workspace = bound, ''
                         existing_project = True
                     mounted = (self.config.get('hostControl') or {}).get('mountedProjectPath')
-                    if mounted and workspace:
+                    if mounted and (workspace or bound is not None):
                         project = mounted
                 # Native Auto and interactive approvals require the chat WebSocket.
                 # The Agent API cannot enforce the requested permission mode.

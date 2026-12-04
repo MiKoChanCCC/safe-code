@@ -3404,6 +3404,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(lines[0]['result']['tools'][0]['name'], 'mcp__local__a__t1')
         self.assertEqual(lines[1]['id'], 2)
 
+    def test_project_settings_update_rewrites_mismatch(self):
+        import tempfile
+        import pathlib
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)/'.mcp.json'
+            gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'a': 1}})
+            with self.assertRaises(ValueError):
+                gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'b': 2}})
+            gateway.CloudCliBackend.project_settings(p, {'mcpServers': {'b': 2}}, update=True)
+            self.assertEqual(json.loads(p.read_text()), {'mcpServers': {'b': 2}})
+
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'
         self.cloud.reply = (200, [
