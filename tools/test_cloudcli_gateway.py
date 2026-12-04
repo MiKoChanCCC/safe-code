@@ -3301,7 +3301,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'remote'})
         result = {'kind': 'tool_result', 'toolId': 'remote', 'isError': True, 'content': json.dumps([
             {'type': 'image', 'source': {'data': 'opaque-image-data'}},
-            {'type': 'text', 'text': 'first line\n' + 'x'*3000 + 'hidden tail'}
+            {'type': 'text', 'text': 'first line\n' + 'x'*9000 + 'hidden tail'}
         ])}
         progress.feed(result)
         progress.feed(result)
@@ -3310,6 +3310,30 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('first line'), 1)
         self.assertNotIn('opaque-image-data', visible)
         self.assertNotIn('hidden tail', visible)
+
+    def test_todowrite_renders_checklist_and_edit_renders_diff(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'TodoWrite', 'toolId': 't',
+                       'toolInput': {'todos': [{'content': 'step one', 'status': 'completed'},
+                                               {'content': 'step two', 'status': 'pending'}]}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Edit', 'toolId': 'e',
+                       'toolInput': {'old_string': 'a=1', 'new_string': 'a=2'}})
+        visible = progress.finish()[0]['text']
+        self.assertIn('- [x] step one', visible)
+        self.assertIn('- [ ] step two', visible)
+        self.assertIn('```diff', visible)
+        self.assertIn('-a=1', visible)
+        self.assertIn('+a=2', visible)
+
+    def test_subagent_output_is_indented_under_its_owner(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.feed({'kind': 'tool_use', 'toolName': 'Agent', 'toolId': 'p',
+                       'toolInput': {'description': 'Owner agent'}})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'c', 'parentToolUseId': 'p'})
+        progress.feed({'kind': 'tool_result', 'toolId': 'c', 'parentToolUseId': 'p', 'content': 'nested line'})
+        visible = progress.finish()[0]['text']
+        self.assertIn('Owner agent', visible)
+        self.assertIn('    nested line', visible)
 
     def test_status_and_compact_activity_without_streaming(self):
         first = 'Inspect sample data.'

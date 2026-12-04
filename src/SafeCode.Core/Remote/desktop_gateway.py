@@ -1961,8 +1961,8 @@ class CloudCliProgress:
             for agent in agents[:6]:
                 if isinstance(agent, dict) and isinstance(agent.get('label'), str):
                     state = agent.get('state')
-                    rows.append(self.preview(agent['label'], 100)+' · '+labels.get(state, '处理中')
-                                if isinstance(state, str) else self.preview(agent['label'], 100))
+                    rows.append('- '+self.preview(agent['label'], 100)+' · '+labels.get(state, '处理中')
+                                if isinstance(state, str) else '- '+self.preview(agent['label'], 100))
         self.activity_detail('后台任务'+labels[status], '\n'.join(row for row in rows if row))
         if status == 'running' and self.web_origin and self.session and not self.task_page_shown:
             self.task_page_shown = True
@@ -2060,7 +2060,7 @@ class CloudCliProgress:
             content = '\n'.join(block['text'] for block in content if isinstance(block, dict)
                                 and block.get('type') == 'text' and isinstance(block.get('text'), str))
         if isinstance(content, str):
-            return CloudCliProgress.preview(content.strip(), 1600)
+            return CloudCliProgress.preview(content.strip(), 6000)
 
     def tool_result(self, event):
         identifier = event.get('toolId')
@@ -2109,10 +2109,44 @@ class CloudCliProgress:
                 return
             owner = self.agent_labels.get(parent,self.tools[parent])
             detail = self.result_preview(output)
-            self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+detail if detail else ''))
+            self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+self.indent_block(detail) if detail else ''))
         else:
             detail = self.result_preview(output)
             self.activity_detail(f'`{tool}` {state}', detail)
+
+    @staticmethod
+    def indent_block(text):
+        return '\n'.join('    '+line for line in text.split('\n'))
+
+    def tool_input_markdown(self, tool, data):
+        if not isinstance(data, dict):
+            return ''
+        if tool == 'TodoWrite':
+            todos = data.get('todos')
+            lines = []
+            if isinstance(todos, list):
+                for item in todos:
+                    if isinstance(item, dict) and isinstance(item.get('content'), str):
+                        mark = 'x' if item.get('status') == 'completed' else ' '
+                        lines.append(f'- [{mark}] {item["content"]}')
+            return '\n'.join(lines)
+        if tool in ('Edit', 'MultiEdit'):
+            edits = data.get('edits') if tool == 'MultiEdit' else [data]
+            chunks = []
+            if isinstance(edits, list):
+                for edit in edits:
+                    if not isinstance(edit, dict):
+                        continue
+                    old, new = edit.get('old_string'), edit.get('new_string')
+                    if isinstance(old, str) or isinstance(new, str):
+                        chunks.append(''.join('-'+line+'\n' for line in (old or '').split('\n'))
+                                      + ''.join('+'+line+'\n' for line in (new or '').split('\n')))
+            return '```diff\n'+''.join(chunks)+'```' if chunks else ''
+        if tool == 'Write':
+            content = data.get('content')
+            return '```\n'+self.preview(content, 2000)+'\n```' if isinstance(content, str) else ''
+        detail = self.preview(self.fields(data, {'description': '说明', 'command': '命令', 'file_path': '文件'}), 600)
+        return '```\n'+detail+'\n```' if detail else ''
 
     def incomplete(self, message, status=502):
         if self.device_failure:
@@ -2214,9 +2248,7 @@ class CloudCliProgress:
                     self.plan_candidate = data
                 self.activity()
                 if not parent:
-                    detail = self.fields(data, {'description': '说明', 'command': '命令', 'file_path': '文件'})
-                    detail = self.preview(detail, 600)
-                    self.activity_detail(f'正在运行 `{tool}`', detail)
+                    self.activity_detail(f'正在运行 `{tool}`', self.tool_input_markdown(tool, data))
         elif kind == 'tool_result':
             self.tool_result(event)
             self.activity()
@@ -2246,7 +2278,7 @@ class CloudCliProgress:
         if isinstance(self.context_budget, dict):
             used, total = self.context_budget.get('used'), self.context_budget.get('total')
             if type(used) is int and type(total) is int and used >= 0 and total > 0:
-                self.notice(f'上下文用量 {used:,} / {total:,} tokens')
+                self.notice(f'上下文用量 {used:,} / {total:,} tokens（{used*100//total}%）')
         if self.permissions:
             self.notice('CloudCLI 已结束本轮，仍有请求未报告处理结果',
                         action=self.open_session()+'查看状态。')
