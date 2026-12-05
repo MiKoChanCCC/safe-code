@@ -2974,6 +2974,8 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS edit_turns (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'prefix TEXT NOT NULL, position INTEGER NOT NULL, anchor TEXT NOT NULL, '
                        'updated REAL NOT NULL, PRIMARY KEY (scope, session, prefix))')
+            db.execute('CREATE TABLE IF NOT EXISTS session_device_targets (session TEXT PRIMARY KEY, '
+                       'machine TEXT NOT NULL, device TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS workspace_prompts (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'position INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (scope, session))')
             db.execute('CREATE TABLE IF NOT EXISTS stopped_before_anchor (scope TEXT NOT NULL, session TEXT NOT NULL, '
@@ -4665,6 +4667,9 @@ class CloudCliBackend:
                        (namespace, session, prefix, progress.turn_position, anchor, now))
 
     def save_session(self, db, namespace, previous_history, session, project, workspace, histories):
+        if self.device and self.device.get('workspace_machine') and workspace != '':
+            db.execute('INSERT OR IGNORE INTO session_device_targets VALUES (?,?,?)',
+                       (session, self.device['workspace_machine'], self.device['id']))
         if namespace.rpartition(':')[2]:
             # A Desktop thread has one live tip. Keep old receipts for duplicate detection.
             db.execute('DELETE FROM sessions WHERE scope=? AND session<>?', (namespace, session))
@@ -4722,6 +4727,41 @@ class CloudCliBackend:
             raise CloudCliHistoryMismatch('网页原会话已更新，请重新打开桌面端同步后继续。', 409)
         following = matches[0]+1
         return users[following][0] if following < len(users) else None
+
+    def same_session_device(self, db, session, instruction):
+        machine, device = self.device['workspace_machine'], self.device['id']
+        query = 'SELECT machine,device FROM session_device_targets WHERE session=?'
+        def matches(row):
+            if row[0] != machine:
+                raise CloudCliError('原会话绑定了其他设备，请在当前设备新建对话。', 409)
+            return row[1] == device
+
+        current = db.execute(query, (session,)).fetchone()
+        if current:
+            return matches(current)
+        # Older releases recorded the last workspace instruction, not the enrollment.
+        # A later matching receipt alone cannot authenticate the original target.
+        expected = hashlib.sha256(instruction.encode()).hexdigest()
+        original = False
+        for _, path in self.portable_databases():
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as source:
+                tables = {row[0] for row in source.execute(
+                    "SELECT name FROM sqlite_master WHERE name IN ('session_device_targets','workspace_prompts')")}
+                if 'session_device_targets' in tables:
+                    row = source.execute(query, (session,)).fetchone()
+                    if row:
+                        if not matches(row):
+                            return False
+                        original = True
+                if 'workspace_prompts' in tables:
+                    for position, fingerprint in source.execute(
+                            'SELECT position,fingerprint FROM workspace_prompts WHERE session=?', (session,)):
+                        if fingerprint != expected:
+                            return False
+                        original |= position == 0
+        return original
 
     def portable_binding(self, scope, messages, bindings, imported_session=None):
         prefixes = history_prefixes(messages)
@@ -5767,6 +5807,16 @@ class CloudCliBackend:
                     f'The CloudCLI working directory for this project is `{project}` on the VPS. Use that directory for project files.'
                     if existing_project else self.host_instruction(project, workspace)
                 )
+                pairing_changed = (scope and saved and not existing_project and self.device
+                                   and self.device.get('workspace_machine')
+                                   and not self.same_session_device(db, saved[0], host_instruction))
+                if pairing_changed:
+                    if (not position or skipped_card or interrupted_prefixes or edit or not visible_task
+                            or not may_restore):
+                        raise CloudCliError('设备配对已更换。请先核对原任务的状态，再在当前设备发送新消息。', 409)
+                    self.require_idle_branch_source(saved[0])
+                    del payload['sessionId']
+                    restore_from = 0
                 if host_instruction and imported is None and not raw:
                     fingerprint = hashlib.sha256(host_instruction.encode()).hexdigest()
                     known = db.execute('SELECT 1 FROM workspace_prompts '
@@ -5782,6 +5832,8 @@ class CloudCliBackend:
                 label = desktop_session_label(data.get('_safeCodeLabels'), messages, scope or identity)
                 base_message = payload['message']
                 recovery_note = '已从当前窗口的历史记录恢复，在新的 CloudCLI 会话中继续'
+                if pairing_changed:
+                    recovery_note = '设备配对已更换，已在当前设备连接上接续桌面历史'
                 if restore_from and saved:
                     recovery_note = '已将另一网关的后续内容带入当前 CloudCLI 原会话'
                 def prepare_message(start):

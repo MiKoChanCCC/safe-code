@@ -1004,7 +1004,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
                           'alias': 'desk-mac', 'command': 'ssh desk-mac', 'workspace_machine': 'a' * 64}
         backend.desktop_key = 'b' * 64
         backend.desktop_key_note = lambda: '214/Test'
-        identifiers = [str(uuid.uuid4()) for _ in range(4)]
+        self.manager.restore_desktop_history = True
+        identifiers = [str(uuid.uuid4()) for _ in range(5)]
         self.cloud.project_session_ids = iter(identifiers)
         commands = []
 
@@ -1043,10 +1044,33 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(Path(primary_path).name, 'Example Mac · 214_Test · Desktop')
         self.assertEqual(len({primary_path, other_key_path, other_directory_path}), 3)
         self.assertEqual([row['projectPath'] for row in self.cloud.created_sessions],
-                         [primary_path, primary_path, other_key_path, other_directory_path])
+                         [primary_path, primary_path, other_key_path, primary_path, other_directory_path])
         self.assertEqual([command['sessionId'] for command in commands],
-                         [*identifiers[:3], identifiers[0], identifiers[3]])
+                         identifiers)
         self.assertIn('ssh desk-mac-new', commands[3]['content'])
+        self.assertNotIn('ssh desk-mac`', commands[3]['content'])
+        self.assertIn('First chat', commands[3]['content'])
+        self.assertIn('Reply.', commands[3]['content'])
+
+    def test_legacy_rebound_session_requires_original_device_receipt(self):
+        backend = self.manager.cloudcli
+        backend.device = {'id': 'new', 'workspace_machine': 'machine'}
+        sid = str(uuid.uuid4())
+        instruction = 'Use the current device connection.'
+        fingerprint = hashlib.sha256(instruction.encode()).hexdigest()
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO workspace_prompts VALUES (?,?,?,?)', ('new', sid, 44, fingerprint))
+            db.commit()
+            self.assertFalse(backend.same_session_device(db, sid, instruction))
+            db.execute('INSERT INTO workspace_prompts VALUES (?,?,?,?)', ('old', sid, 0, 'old-fingerprint'))
+            db.commit()
+            self.assertFalse(backend.same_session_device(db, sid, instruction))
+            db.execute('UPDATE workspace_prompts SET fingerprint=? WHERE scope=?', (fingerprint, 'old'))
+            db.commit()
+            self.assertTrue(backend.same_session_device(db, sid, instruction))
+            db.execute('INSERT INTO session_device_targets VALUES (?,?,?)', (sid, 'another-machine', 'new'))
+            with self.assertRaises(gateway.CloudCliError):
+                backend.same_session_device(db, sid, instruction)
 
     def test_portable_history_reuses_project_and_session_across_gateway_and_key_switches(self):
         self.enable_cloudcli_web_fixture()
