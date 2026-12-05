@@ -80,13 +80,23 @@ class GatewayReauthorization(unittest.TestCase):
         self.assertEqual(json.loads(authorization['stdin']), {**self.request['cloudcli'], 'port':3001, 'allowRegister':False})
 
     def test_explicit_program_upgrade_preserves_the_downgrade_guard(self):
-        with self.assertRaisesRegex(ValueError, 'VPS 网关版本比客户端内置版本新'):
+        with self.assertRaisesRegex(ValueError, 'VPS 网关版本高于所选安装包'):
             agent.install_safe_code_api(self.entry, ['fixture-admin'],
                                         {**self.request,'authorizeExisting':False}, ['fixture-python'])
         self.bundle.assert_called_once()
         self.restart.assert_not_called()
         self.upgrade.assert_not_called()
         self.assertFalse(any('--prepare-public-gateway' in args for args,_ in self.received))
+
+    def test_downgrade_guard_checks_running_and_on_disk_versions(self):
+        for on_disk, running in ((90, 92), (92, 90), (92, None)):
+            with self.subTest(on_disk=on_disk, running=running):
+                with self.assertRaisesRegex(ValueError, '高于所选安装包'):
+                    agent.check_gateway_revision(91, on_disk, running, True)
+        with self.assertRaisesRegex(ValueError, '无法核对'):
+            agent.check_gateway_revision(91, None, 89, True)
+        agent.check_gateway_revision(91, None, None, False)
+        agent.check_gateway_revision(91, 91, 91, True)
 
     def test_unhealthy_gateway_reload_restores_the_old_configuration(self):
         self.restart.side_effect = [RuntimeError('fixture load failure'), self.status]

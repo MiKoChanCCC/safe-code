@@ -1599,6 +1599,13 @@ def installed_gateway_revision(path):
         match=re.search(rb'^GATEWAY_REVISION\s*=\s*(\d+)\s*$',stream.read(2*1024*1024),re.M)
     return int(match[1]) if match else None
 
+def check_gateway_revision(candidate, on_disk, running, has_program):
+    if candidate is None or has_program and on_disk is None:
+        raise ValueError('无法核对网关版本，已停止安装。请检查安装包和 VPS 上的程序文件。')
+    if candidate < max(on_disk or 0, running or 0):
+        raise ValueError('VPS 网关版本高于所选安装包，已保留现有服务。请更新客户端后重试。')
+
+
 def cleanup_paths(paths):
     mounts = [Path(re.sub(r'\\([0-7]{3})',lambda match:chr(int(match[1],8)), line.split()[4]))
               for line in Path('/proc/self/mountinfo').read_text().splitlines()]
@@ -1806,8 +1813,7 @@ def repair_safe_code_api(entry, command, options, work_python):
                 running=safe_code_api_admin(command,{'action':'public_status'},timeout=3).get('gatewayRevision') or 0
             except (OSError,RuntimeError,subprocess.TimeoutExpired):
                 running=0  # Repair also works when the daemon is down.
-            if revision is None or running>revision or ((API_DIRECTORY/'server.py').exists() and (previous is None or previous>revision)):
-                raise ValueError('VPS 网关版本较新或无法核对版本，已保留现有服务。请更新客户端后重试。')
+            check_gateway_revision(revision, previous, running, (API_DIRECTORY/'server.py').exists())
             return replace_gateway_programs(entry,command,source,state,work_python,revision,
                                             (cloud,cloud_unit,cloud_script) if with_cloud else None)
 
@@ -2034,9 +2040,8 @@ def install_safe_code_api(entry, command, options, work_python):
             if not authorization_only:
                 gateway_install_files(options, source)
                 candidate_revision = installed_gateway_revision(source/'server.py')
-                if candidate_revision is None or upgrading and (previous_revision is None
-                    or candidate_revision < max(previous_revision, existing.get('gatewayRevision') or 0)):
-                    raise ValueError('无法确认所选安装包可以更新当前 VPS 网关，已保留现有服务。请更新客户端后重试。')
+                check_gateway_revision(candidate_revision, previous_revision,
+                                       existing.get('gatewayRevision') if upgrading else None, upgrading)
             # Stage code under a root-owned directory and send credentials only over stdin.
             supplied = options.get('cloudcli') or {}
             if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
