@@ -2437,7 +2437,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             return public.manage({'action': action, **args})
 
         with patch.object(public_gateway, 'make_key', return_value=('sc2.fixture', digest)), \
-                patch.object(public_gateway, 'valid_activation_code', return_value=True), \
+                patch('management.premium_request'), \
                 patch.object(public_gateway, 'device_service_problem', return_value=None):
             with self.assertRaisesRegex(ValueError, '至少选择'):
                 manage('issue', allowed_models=[])
@@ -2508,7 +2508,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             manage('update', id=digest, expires_at=int(time.time())-1)
             self.assertEqual(pending.result(timeout=2)[0], 401)
         self.assertTrue(listed()['expired'])
-        self.assertTrue(manage('list')['activation_required'])
+        self.assertTrue(manage('list')['extra_key_notice'])
         for path in ('/v1/models', '/v1/cloudcli/models', '/v1/key/balance'):
             self.assertEqual(request(path)[0], 401)
         self.assertEqual(request('/v1/messages', 'fable[1m]')[0], 401)

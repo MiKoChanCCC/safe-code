@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 
+from management import premium_notice
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
@@ -107,8 +108,7 @@ class Store:
         cents, quantity, expires, batch = (data.get(k) for k in ('cents','quantity','expires','batch'))
         if type(cents) is not int or not 1<=cents<=100_000_000 or type(quantity) is not int or not 1<=quantity<=1000 or type(expires) is not int or not secret(batch):
             raise Problem(400,'请填写有效的美元面额、数量（1 至 1000 张）和到期时间。')
-        with self.registry.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        def new_batch(db):
             self.authorize(db,session)
             previous = db.execute('SELECT cents,quantity,expires FROM site_batches WHERE id=?',(batch,)).fetchone()
             if previous and tuple(previous)!=(cents,quantity,expires):
@@ -116,14 +116,17 @@ class Store:
             now = int(time.time())
             if not previous and not now<expires<=253402300799:
                 raise Problem(400,'到期时间必须晚于当前时间。')
+            return previous is None
+
+        with self.registry.premium_write('voucher_batch', new_batch) as (db, is_new):
             signing_key = db.execute('SELECT signing_key FROM site_owner').fetchone()[0]
             codes = []
             for index in range(quantity):
                 material = hmac.digest(signing_key,(batch+'.'+str(index)).encode(),'sha256')[:20]
                 raw = base64.b32encode(material).decode()
                 codes.append('SCV-'+'-'.join(raw[i:i+4] for i in range(0,32,4)))
-            if not previous:
-                db.execute('INSERT INTO site_batches VALUES(?,?,?,?,?)',(batch,now,cents,quantity,expires))
+            if is_new:
+                db.execute('INSERT INTO site_batches VALUES(?,?,?,?,?)',(batch,int(time.time()),cents,quantity,expires))
                 db.executemany('INSERT INTO site_codes(id,batch,suffix) VALUES(?,?,?)',
                                [(code_id(code),batch,code[-4:]) for code in codes])
             return {'codes':codes}
@@ -144,7 +147,7 @@ class Store:
                          FROM site_codes c JOIN site_batches b ON b.id=c.batch
                          WHERE c.claimed IS NOT NULL ORDER BY c.claimed DESC,c.rowid DESC"""
             rows=db.execute(sql+' LIMIT 21 OFFSET ?',(page*20,)).fetchall()
-            return {'rows':[dict(row) for row in rows[:20]], 'more':len(rows)>20}
+            return {'rows':[dict(row) for row in rows[:20]], 'more':len(rows)>20, 'premium_notice':premium_notice()}
 
     def redeem(self, action, data):
         token = data.get('token')

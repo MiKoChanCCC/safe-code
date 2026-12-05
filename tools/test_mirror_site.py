@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'tools/mirror-site'),str(ROOT/'tools/desktop-api'),str(ROOT/'src/SafeCode.Core/Remote')]
@@ -18,6 +19,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 class WebsiteTests(unittest.TestCase):
     def setUp(self):
+        premium = patch("management.premium_request")
+        self.premium = premium.start()
+        self.addCleanup(premium.stop)
         self.folder=tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         def website(label):
@@ -69,6 +73,28 @@ class WebsiteTests(unittest.TestCase):
         self.assertFalse(self.b.registry.enabled(digest(key)))
         self.assertEqual(self.a.history(self.session,{'kind':'generated'})['rows'][0]['used'],2)
         self.assertCountEqual([r['event'] for r in self.a.history(self.session,{'kind':'used'})['rows']],['issue','topup'])
+
+    def test_only_new_authorized_batches_need_the_authority(self):
+        from gateway_directory import DirectoryError
+        request = dict(batch=secrets.token_hex(32), cents=5000, quantity=3, expires=int(time.time())+3600)
+        with self.assertRaises(Problem):
+            self.a.generate(self.other, request)
+        self.premium.assert_not_called()
+        self.premium.side_effect = DirectoryError(503, '在线验证暂不可用。')
+        with self.assertRaises(DirectoryError):
+            self.a.generate(self.session, request)
+        self.assertEqual(self.a.history(self.session, {})['rows'], [])
+        self.premium.side_effect = None
+        with ThreadPoolExecutor(2) as pool:
+            batches = list(pool.map(lambda _: self.a.generate(self.session, request), range(2)))
+        self.assertEqual(batches[0], batches[1])
+        with self.a.registry.connect() as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT feature FROM premium_receipts')], ['voucher_batch'])
+        self.premium.reset_mock()
+        self.premium.side_effect = DirectoryError(503, '在线验证暂不可用。')
+        self.assertEqual(self.a.generate(self.session, request), batches[0])
+        self.claim(batches[0]['codes'][0])
+        self.premium.assert_not_called()
 
     def test_expired_code_and_wrong_owner(self):
         code=self.issue_codes(1)[0]

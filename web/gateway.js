@@ -564,7 +564,11 @@ function mountGatewayDashboard(root, route) {
     }
   }
   function renderActivationField() {
-    const required = !editingKey && snapshot?.activation_required === true;
+    const premium = byId('premium-key-notice');
+    const terms = !editingKey && snapshot?.extra_key_notice;
+    premium.hidden = !terms;
+    premium.textContent = terms ? '创建第二把及以上 API Key 属于' + terms + '创建时在线验证，按网关统计使用。' : '';
+    const required = !terms && !editingKey && snapshot?.activation_required === true;
     const input = byId('activation-code');
     byId('activation-field').hidden = !required;
     input.disabled = !required;

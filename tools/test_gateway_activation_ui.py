@@ -38,7 +38,8 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     result = window.reviewSettings;
   } else if (args.action === 'list') {
     result = {prompt_review: window.reviewSettings, keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
-      activation_required: window.activeKeys.some(key => key.enabled),
+      activation_required: !window.onlinePromotion && window.activeKeys.some(key => key.enabled),
+      extra_key_notice: window.onlinePromotion && window.activeKeys.some(key => key.enabled) ? '高级功能，限时免费至 2026 年 12 月 31 日（含，北京时间）。' : null,
       active: window.concurrency > 1, active_count: window.concurrency > 1 ? 2 : 0,
       concurrency: Number(window.concurrency), concurrency_text: String(window.concurrency),
       waiting: 0, billing: {cost_nanos: 0, unpriced_tokens: 10}};
@@ -60,7 +61,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     error = '未识别到 VPS 的公网 IP。请使用 VPS 公网 IP 重新建立 SSH 连接。';
   } else if (args.action === 'issue') {
     window.issues.push(args);
-    if (window.activeKeys.some(key => key.enabled) && args.activation_code !== 'fixture-code') {
+    if (!window.onlinePromotion && window.activeKeys.some(key => key.enabled) && args.activation_code !== 'fixture-code') {
       error = '添加更多 API Key 需要正确的激活码。';
     } else {
       const key = Object.assign(window.addFixtureKey(), {note: args.note || '测试密钥',
@@ -268,6 +269,20 @@ def test_gateway_activation():
             expect(field).to_be_visible()
             expect(code).to_be_focused()
             assert 'activation_code' not in page.evaluate('issues.at(-1)')
+            # A new gateway advertises the promotion and an old one retains its original dialog.
+            page.evaluate('window.onlinePromotion = true')
+            editor.get_by_role('button', name='取消').click()
+            page.locator('#refresh').click()
+            create.click()
+            expect(field).to_be_hidden()
+            expect(page.locator('#premium-key-notice')).to_contain_text('2026 年 12 月 31 日')
+            save.click()
+            expect(issue_dialog).to_be_visible()
+            assert 'activation_code' not in page.evaluate('issues.at(-1)')
+            issue_dialog.get_by_role('button', name='完成').click()
+            page.evaluate('window.onlinePromotion = false')
+            page.locator('#refresh').click()
+            create.click()
             with page.expect_navigation(url=CREATOR_URL):
                 link.click()
             assert not errors, errors

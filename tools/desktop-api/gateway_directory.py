@@ -171,6 +171,51 @@ def publish_issue_receipt(post, job, sealed, *, error_type=DirectoryError, pause
         pause(.5)
 
 
+def signed_post(device, key, path, payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
+    timestamp, nonce = str(int(time.time())), secrets.token_hex(16)
+    signed = '\n'.join(('SC-GATEWAY-1', 'POST', path, device, timestamp, nonce,
+                        hashlib.sha256(raw).hexdigest())).encode()
+    conn = http.client.HTTPSConnection(AUTHORITY, timeout=5)
+    try:
+        conn.request('POST', '/gateway-authority' + path, raw, {
+            'Content-Type': 'application/json', 'X-Gateway': device, 'X-Time': timestamp,
+            'X-Nonce': nonce, 'X-Signature': base64.b64encode(key.sign(signed)).decode()})
+        reply = conn.getresponse()
+        limit = 8 * 1024 * 1024 if path == '/v1/manage/wait' else 256 * 1024
+        body = reply.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError()
+        value = json.loads(body)
+        if reply.status != 200:
+            raise DirectoryError(reply.status, value.get('error') or '授权服务拒绝了请求。')
+        return value
+    except DirectoryError:
+        raise
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise DirectoryError(503, '连接授权服务失败，请稍后重试。') from error
+    finally:
+        conn.close()
+
+
+def premium_request(root, action, feature, event):
+    try:
+        device, key, _ = saved_identity(root / 'premium-identity')
+        response = signed_post(device, key, '/v1/premium/' + action, {
+            'feature': feature, 'event': event,
+            'public_key': base64.b64encode(public_bytes(key, der=True)).decode()})
+        if isinstance(response, dict) and response.get('allowed') is True and (
+                response.get('feature'), response.get('event')) == (feature, event):
+            return
+    except DirectoryError as error:
+        if error.status == 403:
+            raise DirectoryError(403, '高级功能在线验证未获授权，请核对网关设置或联系站主。') from error
+        raise DirectoryError(503, f'高级功能在线验证失败（HTTP {error.status}），请检查 VPS 的网络和系统时间后重试。') from error
+    except (OSError, ImportError, KeyError, ValueError, TypeError, AttributeError) as error:
+        raise DirectoryError(503, '无法验证网关身份，请检查网络或在网关设置中运行故障修复。') from error
+    raise DirectoryError(503, '高级功能验证回执无效，请稍后重试。')
+
+
 class GatewayDirectory:
     def __init__(self, root, manage, enabled):
         self.root = root
@@ -192,30 +237,7 @@ class GatewayDirectory:
 
     def post(self, path, payload):
         device, key, _ = self.keys()
-        raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
-        timestamp, nonce = str(int(time.time())), secrets.token_hex(16)
-        signed = '\n'.join(('SC-GATEWAY-1', 'POST', path, device, timestamp, nonce,
-                            hashlib.sha256(raw).hexdigest())).encode()
-        conn = http.client.HTTPSConnection(AUTHORITY, timeout=5)
-        try:
-            conn.request('POST', '/gateway-authority' + path, raw, {
-                'Content-Type': 'application/json', 'X-Gateway': device, 'X-Time': timestamp,
-                'X-Nonce': nonce, 'X-Signature': base64.b64encode(key.sign(signed)).decode()})
-            reply = conn.getresponse()
-            limit = 8 * 1024 * 1024 if path == '/v1/manage/wait' else 256 * 1024
-            body = reply.read(limit + 1)
-            if len(body) > limit:
-                raise ValueError()
-            value = json.loads(body)
-            if reply.status != 200:
-                raise DirectoryError(reply.status, value.get('error') or '授权服务拒绝了请求。')
-            return value
-        except DirectoryError:
-            raise
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            raise DirectoryError(503, '连接授权服务失败，请稍后重试。') from error
-        finally:
-            conn.close()
+        return signed_post(device, key, path, payload)
 
     def request(self, request):
         action = request['action']

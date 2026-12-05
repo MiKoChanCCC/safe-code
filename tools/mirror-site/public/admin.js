@@ -25,7 +25,8 @@ async function api(action, data={}) {
 }
 function errorText(error){notice(error instanceof TypeError?'连接后台失败，请检查网络后重试。':error.message);}
 async function records(kind,page=0) {
-  const {rows,more}=await api('history',{kind,page});
+  const {rows,more,premium_notice}=await api('history',{kind,page});
+  el('premium-terms').textContent=premium_notice+'生成时在线验证，按站点统计使用。';
   pages[kind]=page;
   const body=el(kind); body.replaceChildren();
   for (const row of rows) {

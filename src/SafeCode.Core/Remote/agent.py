@@ -1467,6 +1467,8 @@ def safe_code_api(options):
         status=safe_code_api_admin(command, {'action':'public_status'})
         if not status.get('enabled') or status.get('backend')!='cloudcli':
             raise ValueError('请先启用本站网关并完成 CloudCLI 授权。')
+        if status.get('gatewayRevision', 0) < 93:
+            raise ValueError('部署网站需要新版在线验证。请先在网关设置中更新 API 网关，再点击「部署网站」。')
         settings=safe_code_api_admin(command, {'action':'settings'})
         if run([*work_python,'-I','-c','from cryptography.hazmat.primitives.ciphers.aead import AESGCM'],False).returncode:
             apt(['python3-cryptography'])

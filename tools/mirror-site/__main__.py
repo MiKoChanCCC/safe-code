@@ -16,6 +16,8 @@ import time
 from urllib.parse import urlsplit
 import zipfile
 
+sys.path.insert(0,'/opt/safe-code/desktop-api')
+from gateway_directory import DirectoryError
 from store import Store, Problem, digest
 
 COOKIE = '__Host-SafeCodeSite'
@@ -94,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.enabled():
             return self.send(503,{'error':'本站网关已停用，请联系站主。'})
         path = self.path.partition('?')[0]
-        name = {'/':'index.html','/admin':'admin.html'}.get(path,path.removeprefix('/'))
+        name = {'/':'index.html','/admin':'admin.html'}.get(path,path[1:])
         item=self.server.assets.get(name)
         if item is None:
             return self.send(404,{'error':'找不到这个页面。'})
@@ -117,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(e.status,{'error':str(e)})
         except (UnicodeError,json.JSONDecodeError,CookieError):
             self.send(400,{'error':'提交格式不正确，请重新打开页面。'})
+        except DirectoryError as error:
+            self.send(error.status,{'error':str(error)})
         except (sqlite3.Error,OSError,ValueError):
             self.send(503,{'error':'网关暂时无法处理请求，请稍后重试或联系站主。'})
 
@@ -156,7 +160,6 @@ def main():
     parser.add_argument('state',type=Path)
     parser.add_argument('--config',type=Path,required=True)
     args=parser.parse_args()
-    sys.path.insert(0,'/opt/safe-code/desktop-api')
     from management import KeyRegistry
     from server import make_key,validate_origin
     state=args.state

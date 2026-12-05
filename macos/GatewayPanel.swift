@@ -785,7 +785,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let budgetValue = (key?["budget_nanos"] as? NSNumber).map { String(format: "%.2f", $0.doubleValue/1_000_000_000) } ?? ""
         let budget = field(budgetValue, placeholder: "留空不限额")
         let activation = NSSecureTextField()
-        let needsActivation = key == nil && snapshot["activation_required"] as? Bool == true
+        let terms = key == nil ? snapshot["extra_key_notice"] as? String : nil
+        let needsActivation = key == nil && terms == nil && snapshot["activation_required"] as? Bool == true
         let policySupported = snapshot["key_policy_supported"] as? Bool == true
         let modelPicker = GatewayKeyModelPicker(selected: key?["allowed_models"] as? [String]) { [weak self] reply in
             self?.manage("model_catalog", [:], reply)
@@ -814,9 +815,11 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         if desktopPolicySupported { fields.append(("桌面同步", syncOptions.controls)) }
         if snapshot["project_bindings_supported"] as? Bool == true { fields.append(("CloudCLI 项目", projectPicker.button)) }
         if needsActivation { fields.append(("激活码", activation)) }
-        let message = !policySupported ? "请先在「网关设置」升级 VPS 网关，以设置模型权限和失效时间。" :
+        let warning = !policySupported ? "请先在「网关设置」升级 VPS 网关，以设置模型权限和失效时间。" :
             snapshot["device_service_problem"] as? String != nil ?
                 "设备服务尚未就绪。请在网关设置中运行故障修复。" : ""
+        let premium = terms.map { "创建第二把及以上 API Key 属于" + $0 + "创建时在线验证，按网关统计使用。" }
+        let message = [warning, premium ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
         form(key == nil ? "创建密钥":"编辑密钥", fields,message:message) { [expiryToggle] in
             let maxRate = Int(rpm.stringValue.trimmingCharacters(in: .whitespaces))
             let rawBudget = budget.stringValue.trimmingCharacters(in: .whitespaces)
