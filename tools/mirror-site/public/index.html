@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#090a10">
+  <meta name="description" content="用 SafeCode 一键配置 Agent 的 VPS 工作环境，打开远程桌面，了解 API 网关如何与 CloudCLI 会话传话。">
+  <title>SafeCode · Agent 的远程工作环境</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css?v=workbench1">
+  <link rel="stylesheet" href="./client-demo.css">
+  <script src="./machine.js?v=blades2" defer></script>
+  <link rel="stylesheet" href="./theatre.css?v=voucher2">
+  <script src="./theatre.js?v=align1" type="module"></script>
+  <link rel="stylesheet" href="./workspace.css?v=details1">
+  <script src="./exchange.js?v=1" type="module"></script>
+  <script src="./showcase.js?v=details1" type="module"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="brand"><img src="./mark.svg" alt="" width="34" height="34">SafeCode</div>
+  <nav class="mast-links" aria-label="主导航">
+    <a class="mast-community" href="./admin">后台管理</a>
+    <a class="mast-github" href="https://github.com/Muchuaner/safe-code" target="_blank" rel="noopener noreferrer">GitHub</a>
+    <a class="mast-download" href="https://github.com/Muchuaner/safe-code/releases/latest" target="_blank" rel="noopener noreferrer">Download</a>
+  </nav>
+</header>
+<main class="story"><div class="stage">
+  <section class="scene client-intro" aria-labelledby="client-title">
+    <div class="copy client-copy">
+      <h1 id="client-title">在 Claude 桌面端，<em>用 VPS 的订阅模型</em></h1>
+    </div>
+    <figure class="visual client-demo" aria-label="Claude 桌面端接入 SafeCode 的会话示意">
+      <div class="puppet-stage" data-step="pickup" role="group" aria-label="任务从本机交给信使，送到网关后化为数据发往模型；回复沿线路返回，信使将结果送回桌面。">
+      <div class="paper-set" aria-hidden="true">
+        <div class="stations">
+          <div class="station local"><i class="prop monitor"><i></i></i><span>本机</span></div>
+          <div class="station gate"><canvas class="prop node-vps"></canvas><span>VPS · SafeCode API 网关</span></div>
+          <div class="station model"><i class="prop chip"><i>AI</i></i><span>AI 模型</span></div>
+        </div>
+        <svg class="wire" aria-hidden="true"><line x1="50%" y1="57%" x2="89%" y2="57%"/><g class="packets"><circle r="3"/><circle r="3"/><circle r="3"/><circle r="3"/><circle r="3"/></g></svg>
+        <div class="performer"><img class="holding" src="./courier.png" alt=""><img class="waiting" src="./courier-wait.png" alt=""></div>
+        <img class="book-stack" src="./project-books.png" alt="">
+      </div>
+      <div class="intro-actions">
+        <a href="https://github.com/Muchuaner/safe-code" target="_blank" rel="noopener noreferrer">GitHub 主页</a>
+        <button type="button" id="voucher-open" aria-haspopup="dialog">使用兑换码</button>
+      </div>
+    </div>
+      <div class="client-seat"><div class="client-window">
+        <div class="client-toolbar" aria-hidden="true">
+          <div class="client-controls"><span>☰</span><span>◧</span><span>‹</span><span>›</span><b>‹/›</b></div>
+          <div class="client-titlebar"><span>工作目录 <small>⌄</small></span><span class="window-tools">☷　 ›_　 ▢　 ···　 ─　 □　 ×</span></div>
+        </div>
+        <div class="client-panes">
+          <div class="client-sidebar" aria-hidden="true">
+            <div class="side-item"><i>＋</i> New</div><div class="side-item"><i>⌕</i> Search</div><div class="side-item"><i>▢</i> Customize</div><div class="side-item"><i>···</i> More</div>
+            <p>Desktop ﹀</p><div class="selected-chat">工作目录 <span>···</span></div>
+            <div class="profile"><img src="./mark.svg" alt="">SafeCode</div>
+          </div>
+          <div class="conversation">
+            <div class="conversation-body">
+              <p class="user-message">帮我看一下这个项目的目录。</p>
+              <div class="chat-answer"><p>项目里有三个主要目录。</p>
+                <dl class="project-tree"><div><dt>src/</dt><dd>应用源码</dd></div><div><dt>docs/</dt><dd>项目文档</dd></div><div><dt>tests/</dt><dd>自动化测试</dd></div></dl>
+                <div class="task-receipt"><b>SafeCode</b> · 后台任务已结束<br><span>工具调用 1 次 · 查看 CloudCLI 会话详情</span></div>
+              </div>
+            </div>
+            <div class="composer" aria-hidden="true"><span>＋</span> Type / for commands</div>
+            <small class="permission-mode">Auto <i></i></small>
+          </div>
+          <div class="environment" aria-hidden="true"><b>Environment</b><p>▱　This computer</p><p>▱　Desktop</p><div>Context <span>▰</span></div></div>
+        </div>
+      </div>
+      </div>
+    </figure>
+  </section>
+  <section class="scene workspace" aria-labelledby="workspace-title">
+    <div class="workspace-stage">
+      <div class="rack-slot">
+        <div class="rack-plane" aria-hidden="true"><canvas></canvas></div>
+        <h2 id="workspace-title">SafeCode VPS</h2>
+      </div>
+      <div class="ws-slot ws-nw"><section class="ws-card">
+        <h3>远程桌面</h3>
+        <div class="ws-window" role="img" aria-label="XFCE 远程桌面轮播 SSH 终端与基于 Chromium 的 Chrome 浏览器">
+          <div class="ws-titlebar" aria-hidden="true"><span>XFCE</span><span class="ws-controls">─　□　×</span></div>
+          <div class="ws-wallpaper" aria-hidden="true">
+            <div class="ws-app ws-terminal"><b>SSH 终端</b><samp>$ ls ~/project<br>src/　docs/</samp></div>
+            <div class="ws-app ws-browser"><b><i></i>Chrome</b><div class="ws-address">localhost</div><strong>项目文档</strong></div>
+          </div>
+        </div>
+        <p>一键部署基于 Chromium 的 Chrome 浏览器<br>一键连接远程桌面</p>
+      </section></div>
+      <div class="ws-slot ws-ne"><section class="ws-card">
+        <h3>工作环境</h3>
+        <dl class="ws-values"><div><dt>用户名</dt><dd>workspace</dd></div><div><dt>主机名</dt><dd>dev-vps</dd></div>
+          <div><dt>时区</dt><dd>中国 · 上海</dd></div><div><dt>语言</dt><dd>简体中文</dd></div></dl>
+        <p>用户名、主机名、时区和语言均可自定义。</p>
+      </section></div>
+      <div class="ws-slot ws-sw"><section class="ws-card">
+        <h3>文件与网络</h3>
+        <div class="ws-share" role="img" aria-label="本机 project 文件夹挂载到 VPS，同一目录可双向读写">
+          <div class="ws-endpoint"><i class="ws-folder"></i><span>本机</span><samp>project/</samp></div>
+          <div class="ws-transfer" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div class="ws-endpoint"><i class="ws-folder mounted"></i><span>VPS</span><samp>project/</samp></div>
+        </div>
+        <p>通过目录挂载，VPS 和本机共用本机文件夹。</p>
+      </section></div>
+      <div class="ws-slot ws-se"><section class="ws-card">
+        <h3>固定出入口 IP</h3>
+        <div class="ws-route" role="img" aria-label="本机经快速线路连接固定 VPS 入口，再经固定住宅 IP 访问 AI 模型">
+          <span>本机</span><i class="ws-hop" aria-hidden="true"></i><span>VPS</span><i class="ws-hop" aria-hidden="true"></i><span>AI 模型</span>
+        </div>
+        <p class="ws-path-note">固定 BBR 加速线路接入 VPS，固定 住宅 IP 访问模型</p>
+        <div class="ws-latency"><dl>
+          <div><dt>VPS 到模型</dt><dd>20 ms</dd></div><div><dt>本机直连模型</dt><dd>200–500 ms</dd></div>
+        </dl></div>
+      </section></div>
+    </div>
+  </section>
+  <section class="scene gateway" aria-labelledby="gateway">
+    <div class="copy"><p class="kicker" lang="en">API GATEWAY</p><h2 id="gateway">先审查，<br><em>再翻译。</em></h2>
+      <p class="description">网关先检查请求。通过审查的中文消息译成英文，经 CloudCLI 会话提交；模型的英文回复再译回中文。</p>
+    </div>
+    <figure class="visual exchange" aria-label="前置审查和双向翻译的对话示例">
+      <div class="exchange-card">
+        <div class="exchange-route"><strong><img src="./mark.svg" alt="" width="24" height="24">SafeCode API 网关</strong><i aria-hidden="true">⇄</i><strong>AI 模型</strong></div>
+        <div class="review-demo">
+          <h3>前置审查</h3>
+          <ul>
+            <li><span class="review-message">替我修改宿主机配置。</span><b class="verdict">已拦截</b></li>
+            <li><span class="review-message">批量收集回答，用来蒸馏模型。</span><b class="verdict">已拦截</b></li>
+            <li><span class="review-message">你真是个没用的模型。</span><b class="verdict">已拦截</b></li>
+          </ul>
+        </div>
+        <div class="exchange-thread">
+          <div class="exchange-turn">
+            <h3>请求 <span>中文 → 英文</span></h3>
+            <p class="exchange-bubble"><span class="original">这个项目从哪里开始读？</span><span class="translated" lang="en">Where should I start reading this project?</span></p>
+          </div>
+          <div class="exchange-turn reply">
+            <h3>回复 <span>英文 → 中文</span></h3>
+            <p class="exchange-bubble"><span class="original" lang="en">Start with the README, then look in src/.</span><span class="translated">先读 README，再看 src/ 目录。</span></p>
+          </div>
+        </div>
+      </div>
+    </figure>
+  </section>
+</div></main>
+<dialog id="voucher" aria-labelledby="voucher-title">
+  <form method="dialog"><button class="trial-close" aria-label="关闭">×</button></form>
+  <h2 id="voucher-title">使用兑换码</h2>
+  <form id="voucher-form">
+    <label for="voucher-code">兑换码</label>
+    <input id="voucher-code" autocomplete="off" spellcheck="false" placeholder="SCV-…" required maxlength="90">
+    <div id="voucher-existing" hidden>
+      <label for="voucher-key">已有 API Key</label>
+      <input id="voucher-key" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴通过兑换码领取的完整 Key" maxlength="2048">
+    </div>
+    <button type="submit" class="trial-submit">领取 API Key</button>
+    <button type="button" id="voucher-mode">给已有 API Key 充值</button>
+  </form>
+  <p id="voucher-status" role="status"></p>
+  <div id="voucher-result" hidden>
+    <label for="voucher-ticket">请现在复制保存，关闭后无法再次查看</label>
+    <textarea id="voucher-ticket" rows="3" readonly spellcheck="false" autocomplete="off"></textarea>
+    <button id="voucher-copy" class="trial-submit" type="button">复制 API Key</button>
+  </div>
+</dialog>
+<script src="./voucher.js?v=2" defer></script>
+</body></html>

@@ -973,6 +973,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#safe-code-api-enable').disabled=unavailable||checking||(publicGatewayEnabled&&!publicGatewayNeedsCloudKey)||(updateAvailable&&!canReauthorize);
       $('#safe-code-api-enable').textContent=publicGatewayNeedsCloudKey&&publicGatewayEnabled?'重新授权':publicGatewayEnabled?'已启用':'启用';
       $('#safe-code-api-manage').disabled=unavailable||!publicGatewayEnabled||publicGatewayLegacy;
+      $('#safe-code-api-website').disabled=unavailable||!publicGatewayEnabled||publicGatewayLegacy;
       $('#safe-code-api-repair').disabled=unavailable;
       const canAuthorize=ready&&publicGatewayReachable&&publicGatewayEnabled&&!publicGatewayLegacy;
       const webStatus=$('#safe-code-cloudcli-web-status'), authorize=$('#safe-code-cloudcli-authorize');
@@ -1169,6 +1170,20 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       renderRepairScope();
       for(const button of repairDialog.querySelectorAll('[data-close-gateway-repair]'))button.disabled=value;
     }
+    $('#safe-code-api-website').onclick=async()=>{
+      if($('#safe-code-api-website').disabled)return;
+      const attempt=connectionAttempt;
+      setPublicGatewayOperation('正在将网站部署到当前 VPS…');
+      try {
+        const site=await native('safeCodeApi.deployWebsite',{}, {ms:120000,message:'网站部署未确认，请检查连接后再次点击「部署网站」。'});
+        if(attempt!==connectionAttempt)return;
+        await showAppMessage('网站地址：'+site.url+'。已请求打开后台管理。若公网无法访问，请在 VPS 防火墙和云安全组放行 TCP '+site.port+' 端口。',{title:'网站已部署',confirm:'完成'});
+      } catch(error) {
+        if(attempt===connectionAttempt)await showAppMessage(userErrorText(error),{title:'部署网站失败',confirm:'关闭'});
+      } finally {
+        if(attempt===connectionAttempt)setPublicGatewayOperation('');
+      }
+    };
     $('#safe-code-api-repair').onclick=()=>{
       if($('#safe-code-api-repair').disabled||repairDialog.open)return;
       repairCloud.checked=false;

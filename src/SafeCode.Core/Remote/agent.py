@@ -1423,7 +1423,7 @@ def safe_code_api(options):
     multi = action in ('multi.list', 'multi.inspect', 'multi.create', 'multi.claim', 'multi.remove')
     remote = 'gateway_target' in options
     if action not in ('list','usage','issue','update','unbind','revoke','delete','settings','set_port','set_origin','set_concurrency','public_status','enable_public','refresh_subscription','install',
-                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login') and not multi:
+                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website') and not multi:
         raise RuntimeError('未知 Safe Code API 管理操作。')
     entry=pwd.getpwnam(account()['username'])
     if entry.pw_uid==0:raise RuntimeError('工作账户不能是 root。')
@@ -1463,6 +1463,14 @@ def safe_code_api(options):
         status = safe_code_api_admin(command, {'action':'public_status'})
         if status.get('backend') != 'cloudcli':
             raise RuntimeError('当前 VPS 需要先配置 CloudCLI 并升级 API 服务。请打开 Safe Code 的公网网关完成配置。')
+    if action == 'deploy_website':
+        status=safe_code_api_admin(command, {'action':'public_status'})
+        if not status.get('enabled') or status.get('backend')!='cloudcli':
+            raise ValueError('请先启用本站网关并完成 CloudCLI 授权。')
+        settings=safe_code_api_admin(command, {'action':'settings'})
+        import site_deploy
+        return site_deploy.install(entry,directory,settings,gateway_public_origin(settings,options.get('hints')),
+                                   options,run,secure_root_directory,work_python)
     if action == 'set_port':
         return change_safe_code_api_port(command, options)
     if action == 'refresh_subscription':

@@ -1,0 +1,60 @@
+.client-intro {
+  display:flex; flex-direction:column; justify-content:center; align-items:center;
+  gap:clamp(14px,2.8svh,30px); padding:clamp(68px,11svh,106px) var(--pad) clamp(54px,9svh,85px);
+}
+.client-intro::before {inset:10% 0 0;background:radial-gradient(ellipse at 50% 63%,#50426848,transparent 64%)}
+.client-copy {padding:0;text-align:center}
+.client-copy h1 {font-size:clamp(2rem,3.75vw,4.25rem);line-height:1.15}
+.client-copy .description {max-width:unset;margin:.65rem 0 0;font-size:clamp(1rem,1.15vw,1.2rem)}
+.client-demo {width:min(960px,82vw);height:auto;display:flex;flex-direction:column;gap:clamp(10px,2svh,20px);margin:0}
+.client-window {
+  width:100%;height:clamp(280px,48svh,465px);overflow:hidden;display:flex;flex-direction:column;
+  border:1px solid #77717e;border-radius:13px;background:#191919;color:#eae8e6;
+  box-shadow:0 16px 55px #05040980,0 0 1px 4px #a99ac710;
+  font-size:clamp(.875rem,1.03vw,1rem);line-height:1.45;--sidebar:19%;--divider:#ffffff15;
+}
+.client-toolbar,.client-panes,.client-controls,.client-titlebar,.side-item,.profile,.permission-mode,.client-link,.endpoint {display:flex;align-items:center}
+.client-toolbar {flex:none;height:35px;border-bottom:1px solid var(--divider);font-size:.875rem}
+.client-controls {height:100%;width:var(--sidebar);padding-inline:12px;gap:12px;background:#212121;border-right:1px solid var(--divider)}
+.client-controls b {margin-left:auto;background:#414141;border-radius:4px;padding:0 5px;font-family:monospace}
+.client-titlebar {padding:0 13px;flex:1;justify-content:space-between}.client-titlebar small,.window-tools {color:#aaa8a8}
+.client-panes {flex:1;min-height:0;align-items:stretch}
+.client-sidebar {width:var(--sidebar);flex:none;padding:12px 8px 8px;display:flex;flex-direction:column;background:#202020;border-right:1px solid var(--divider)}
+.side-item {gap:9px;padding:3px 6px}.side-item i {font:normal 1.08rem monospace;width:18px;text-align:center}
+.client-sidebar p {color:#aaa6a4;margin:15px 6px 6px;font-size:.875rem}
+.selected-chat {padding:5px 8px;border-radius:5px;background:#3c3b3b;display:flex;justify-content:space-between}
+.profile {gap:6px;margin-top:auto;border-top:1px solid var(--divider);padding:8px 3px 0}.profile img {width:18px}
+.conversation {flex:1;min-width:0;padding:clamp(9px,1.5vh,17px) 3% 6px;display:flex;flex-direction:column;gap:5px}
+.conversation-body {flex:1}.user-message {width:fit-content;margin:0 0 .55em auto;padding:5px 12px;border-radius:10px;background:#323131}
+.chat-answer {padding:0 3px}.project-tree {margin:.35em 0 .5em;padding-left:.65em;border-left:1px solid #5b5553}.project-tree div {display:flex;align-items:baseline;gap:.8em;line-height:1.5}
+.project-tree dt {color:#e9c1a7;font:500 .9em ui-monospace,monospace;min-width:4em}.project-tree dd {margin:0;color:#cdc9c6}
+.task-receipt {padding-left:9px;border-left:2px solid #645854;font-size:.875rem;color:#bbb6b2;line-height:1.5}.task-receipt span {color:#aaa5a3}
+.composer {border:1px solid #454444;border-radius:9px;padding:6px 10px;background:#2c2c2c;color:#aba7a5;font-size:.875rem}.composer span {color:#e8e5e2;padding-right:4px}
+.permission-mode {align-self:flex-end;gap:6px;color:#d6d2d0;font-size:.8rem}.permission-mode i {width:9px;height:9px;border:2px solid #54545b;border-top-color:#76a6d2;border-radius:50%}
+.environment {width:20%;border-left:1px solid var(--divider);padding:13px 12px;font-size:.875rem}.environment b {font-weight:550}.environment p {padding-top:9px;color:#c7c3c1}.environment div {margin-top:13px;border-top:1px solid var(--divider);padding-top:12px;color:#bbb6b4}.environment span {float:right;color:#84a7c8}
+.client-link {justify-content:center;gap:14px;color:#e7e2f4;max-width:100%;font-size:clamp(.875rem,1.15vw,1.12rem)}
+.endpoint {gap:8px;font-weight:550;white-space:nowrap}.endpoint small {font:500 .86rem ui-monospace,monospace;color:#c6b6f3;border:1px solid #87759c70;background:#30293a;padding:3px 6px;border-radius:4px}
+.connection {position:relative;display:block;width:clamp(40px,8vw,115px);height:15px}.connection i {position:absolute;left:0;right:0;top:3px;height:1px;background:#9b8daf}.connection i:last-child {top:11px;transform:rotate(180deg)}
+.connection i::after {content:"";width:5px;height:5px;position:absolute;right:0;top:-2px;border-top:1px solid #cbb2fb;border-right:1px solid #cbb2fb;transform:rotate(45deg)}
+.motion .client-intro[aria-hidden="false"] .connection i::before {content:"";position:absolute;width:18%;height:2px;top:-.5px;background:#efe6ff;box-shadow:0 0 6px #d5b2ff;animation:pass-message 3.6s linear 2 both}
+.motion .client-intro[aria-hidden="false"] .connection i:last-child::before {animation-delay:1.4s}
+@keyframes pass-message {0%{left:0;opacity:0}5%{opacity:1}40%{left:82%;opacity:1}45%,100%{left:82%;opacity:0}}
+@media(max-width:720px){
+  .client-intro {gap:20px}.client-copy h1 {font-size:clamp(1.75rem,6.8vw,2.8rem);line-height:1.22}.client-copy h1 em {display:block}
+  .client-copy .description {max-width:32em}.client-demo {width:100%;gap:15px}.client-window {height:clamp(290px,37svh,350px)}
+  .client-sidebar,.client-controls,.environment {display:none}.client-titlebar::before {content:"‹/›";border:1px solid #5a5757;border-radius:4px;padding:0 4px;margin-right:9px}.client-titlebar>span:first-child {margin-right:auto}
+  .conversation {padding:12px 13px 6px}.client-link {gap:8px;width:100%}.endpoint {gap:3px;flex-direction:column}.endpoint small {padding:0;border:0;background:none;font-size:.8rem}.connection {width:42px}
+}
+@media (max-height:690px) and (min-width:721px) {
+  .client-intro {gap:10px}.client-demo {gap:8px}.client-window {height:265px}.client-copy h1 {font-size:2rem}
+  .client-toolbar {height:26px}.conversation {padding-block:5px}.client-sidebar {padding-block:5px}.project-tree div {line-height:1.28}
+}
+@media(max-height:490px) and (min-width:721px){.client-intro{min-height:500px}}
+
+@media(prefers-reduced-motion:no-preference) {
+  .motion .client-intro[aria-hidden="false"] .user-message {animation:arrive .33s ease-out both}
+  .motion .client-intro[aria-hidden="false"] .chat-answer>p,
+  .motion .client-intro[aria-hidden="false"] .project-tree {animation:arrive .45s .45s ease-out both}
+  .motion .client-intro[aria-hidden="false"] .task-receipt {animation:arrive .4s 1s ease-out both}
+}
+@keyframes arrive {from {opacity:0;transform:translateY(4px)} to {opacity:1;transform:none}}

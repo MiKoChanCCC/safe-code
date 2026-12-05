@@ -175,7 +175,7 @@ public sealed partial class SshSession : IDisposable
 
     private static async Task UploadManagementModulesAsync(SftpClient sftp, string directory, CancellationToken ct)
     {
-        foreach (var name in new[] { "agent.py", "network.py", "socks_egress.py" })
+        foreach (var name in new[] { "agent.py", "network.py", "socks_egress.py", "site_deploy.py" })
         {
             using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("SafeCode.Core.Remote." + name)
                 ?? throw new FileNotFoundException("缺少 Ubuntu 部署模块。", name);
