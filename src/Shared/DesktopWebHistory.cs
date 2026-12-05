@@ -545,6 +545,35 @@ internal static class DesktopWebHistory
         private readonly string[] userDirectories = alternateDirectories.Length == 0
             ? AccountDirectories(userData) : [userData, .. alternateDirectories];
 
+        private IEnumerable<string> SessionRoots()
+        {
+            var org = Uuid(organization);
+            string? accountId = null;
+            foreach (var account in AccountRoots(userDirectories))
+            {
+                accountId ??= Path.GetFileName(account);
+                yield return Path.Combine(account,org);
+            }
+            if (accountId == null) yield break;
+
+            // A Store install can keep config.json in one location and only the
+            // session tree in another. Use the confirmed account and organization.
+            string? alternate = null;
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            foreach (var directory in userDirectories.Distinct(comparer))
+            {
+                var root = Path.Combine(directory,"claude-code-sessions",accountId,org);
+                if (!Directory.Exists(root)) continue;
+                try { File.GetAttributes(Path.Combine(directory,"config.json")); }
+                catch (FileNotFoundException)
+                {
+                    if (alternate != null) yield break;
+                    alternate = root;
+                }
+            }
+            if (alternate != null) yield return alternate;
+        }
+
         internal async Task<string?> ReadForSendAsync(Guid session, CancellationToken ct)
         {
             // Desktop can send the first prompt while its session metadata is still being saved.
@@ -567,9 +596,8 @@ internal static class DesktopWebHistory
         {
             // A Windows package can have an account config beside its managed
             // profile while the matching native session is in LocalAppData.
-            foreach (var account in AccountRoots(userDirectories))
+            foreach (var root in SessionRoots())
             {
-                var root = Path.Combine(account,Uuid(organization));
                 if (!Directory.Exists(root)) continue;
                 var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
                 if (files.TryGetValue(session,out var known) && Path.GetDirectoryName(known) == root &&
