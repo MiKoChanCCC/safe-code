@@ -145,7 +145,8 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
         if(line.Contains("dpkg was interrupted",StringComparison.OrdinalIgnoreCase))return "package_interrupted";
         if(line.Contains("开始部署：",StringComparison.Ordinal)||line.Contains("开始应用目录挂载配置",StringComparison.Ordinal)||line.Contains("服务器正在独立应用设置",StringComparison.Ordinal))return "remote_started";
         if(line.Contains("所需组件已安装，跳过重复下载。",StringComparison.Ordinal))return "packages_present";
-        if(line.Contains("任务请求已上传，正在启动远端操作…",StringComparison.Ordinal))return "request_uploaded";
+        if(line.Contains("任务请求已上传，正在启动远端操作…",StringComparison.Ordinal) ||
+           line.Contains("网关请求已发送，正在等待结果…",StringComparison.Ordinal))return "request_uploaded";
         if(line.Contains("远端任务已启动，正在读取实际安装日志…",StringComparison.Ordinal))return "job_started";
         if(line.Contains("SSH 认证成功，检查操作系统…",StringComparison.Ordinal))return "ssh_authenticated";
         if(line.Contains("部署模块已就绪，检查服务器环境…",StringComparison.Ordinal))return "agent_ready";

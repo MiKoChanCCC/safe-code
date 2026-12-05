@@ -48,7 +48,8 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     window.server.observedEgressIp = args.egressIp;
     result = window.server;
   }
-  if (op === 'deploy') {
+  if (op === 'deploy' && window.deployFailure) error = window.deployFailure;
+  else if (op === 'deploy') {
     window.server.statuses[args.step] = true;
     if (args.step === 'account') delete settings().draft;
     if (args.step === 'localization') Object.assign(window.server, {timezone: args.locale.timezone, systemLocale: args.locale.locale});
@@ -156,6 +157,19 @@ def test_manual_deployment():
                 expect(page.locator('#steps .step-copy p').nth(1)).to_contain_text('部署完成')
                 page.get_by_role('button', name='更新系统并设置工作用户：更新', exact=True).click()
                 expect(page.get_by_role('button', name='更新系统并设置工作用户：已完成', exact=True)).to_be_disabled()
+
+                # Both views must show the same diagnosis, even with an older remote helper.
+                issue = 'e07fe57c-4542-42ac-8ab1-a11ce235af1c'
+                error = "AttributeError: 'PosixPath' object has no attribute 'is_relative_to'"
+                page.evaluate('(message) => window.deployFailure = message', error + '\n问题编号：' + issue)
+                page.locator('#steps .step').nth(2).get_by_role('button', name='安装虚拟桌面：开始部署').click()
+                message = page.locator('#app-message-body')
+                expect(message).to_contain_text('服务器上的 Python')
+                expect(message).to_contain_text(issue)
+                expect(message).not_to_contain_text('AttributeError')
+                expect(page.locator('#steps .step-copy p').nth(2)).to_have_text(message.inner_text())
+                page.locator('#app-message-confirm').click()
+                page.evaluate('window.deployFailure = null')
 
                 page.locator('#maintenance-mode').click()
                 page.locator('#change-ips').click()

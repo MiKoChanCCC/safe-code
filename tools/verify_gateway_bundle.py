@@ -4,7 +4,7 @@ from pathlib import Path
 
 def verify_gateway_bundle(pages, core):
     root = Path(__file__).resolve().parents[1]
-    for name in ('gateway.html', 'gateway.js', 'multi-gateway.js', 'multi-gateway.css'):
+    for name in ('gateway.html', 'gateway.js', 'multi-gateway.js', 'multi-gateway.css', 'user-errors.js'):
         if (pages / name).read_bytes() != (root / 'web' / name).read_bytes():
             raise ValueError(f'网关界面组件与发布源码不一致：{name}')
     html = (pages / 'gateway.html').read_text()

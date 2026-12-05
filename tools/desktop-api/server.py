@@ -27,7 +27,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from claude_usage import read_subscription
-from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
+from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
@@ -42,7 +42,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 89
+GATEWAY_REVISION = 91
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -171,7 +171,7 @@ class AdminHandler(socketserver.StreamRequestHandler):
         try:
             result={'value':self.server.dispatch(read_admin_line(self.rfile))}
         except (ValueError, KeyError, TypeError) as error:
-            result={'error':str(error)}
+            result={'error':gateway_error_text(str(error))}
         except (OSError, sqlite3.Error):
             result={'error':'Safe Code API 无法读取或保存本机管理数据。'}
         self.wfile.write(json.dumps(result,ensure_ascii=False).encode()+b'\n')
@@ -244,21 +244,21 @@ class PublicHandler(Handler):
             if not self.server.public_enabled:
                 return self.public_disabled()
             if not self.authorized():
-                return self.device_error(401, 'SafeCode Key required')
+                return self.device_error(401, '请提供有效的 SafeCode Key。')
             if not self.safecode_client():
                 return self.device_error(403, '请通过 Safe Code 客户端访问。', 'safecode_client_required')
             balance = self.server.registry.balance(self.digest)
             if balance is None:
-                return self.device_error(401, 'SafeCode Key required')
+                return self.device_error(401, '请提供有效的 SafeCode Key。')
             return self.reply(200, balance)
         if self.path.partition('?')[0] == '/v1/cloudcli/models':
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
         if self.path.partition('?')[0] != '/v1/models':
-            return self.reply(404, {'error':{'message':'Unknown endpoint'}})
+            return self.device_error(404, '找不到请求的接口。', 'unknown_endpoint')
         if not self.server.public_enabled:
             return self.public_disabled()
         if not self.authorized():
-            return self.device_error(401, 'SafeCode Key required')
+            return self.device_error(401, '请提供有效的 SafeCode Key。')
         if not self.safecode_client():
             return self.device_error(403, '请通过 Safe Code 客户端访问。', 'safecode_client_required')
         if self.server.config['cloudcli'] is None:
@@ -280,13 +280,13 @@ class PublicHandler(Handler):
         except GatewayError as error:
             return self.device_error(error.status, str(error))
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
-            return self.device_error(503, 'CloudCLI model discovery unavailable', 'cloudcli_model_catalog_unavailable')
+            return self.device_error(503, '暂时无法读取 CloudCLI 模型列表。', 'cloudcli_model_catalog_unavailable')
 
     def desktop_history(self):
         if not self.server.public_enabled:
             return self.public_disabled()
         if not self.authorized():
-            return self.device_error(401, 'SafeCode Key required')
+            return self.device_error(401, '请提供有效的 SafeCode Key。')
         try:
             developer, _ = self.server.registry.desktop_policy(self.digest)
             if not developer:
@@ -344,7 +344,7 @@ class PublicHandler(Handler):
         if not self.server.public_enabled:
             return self.public_disabled()
         if not self.authorized():
-            return self.device_error(401, 'SafeCode Key required')
+            return self.device_error(401, '请提供有效的 SafeCode Key。')
         try:
             device = self.headers.get('X-SafeCode-Device')
             proof = self.headers.get('X-SafeCode-Device-Proof')
@@ -382,22 +382,22 @@ class PublicHandler(Handler):
     def do_CONNECT(self):
         self.close_connection = True
         if self.path != '/v1/device-frp':
-            return self.device_error(404, 'Unknown endpoint')
+            return self.device_error(404, '找不到请求的接口。')
         if not self.server.public_enabled or not self.authorized() or not self.server.devices:
-            return self.device_error(403, 'SafeCode device authorization is unavailable')
+            return self.device_error(403, '设备授权服务暂不可用。')
         try:
             row = self.server.devices.enrolled(
                 self.digest, self.platform, self.headers.get('X-SafeCode-Device'),
                 self.headers.get('X-SafeCode-Device-Proof'))
             if row['expires'] <= time.time():
-                raise DeviceError('Device lease expired')
+                raise DeviceError('设备连接已过期，请重新连接。')
         except (DeviceError, sqlite3.Error):
-            return self.device_error(403, 'SafeCode device authorization is unavailable')
+            return self.device_error(403, '设备授权服务暂不可用。')
         # The target is fixed by the gateway operator. This is not an HTTP proxy.
         try:
             upstream = socket.create_connection(('127.0.0.1', self.server.frp_port), timeout=4)
         except OSError:
-            return self.device_error(503, 'SafeCode FRP is unavailable')
+            return self.device_error(503, 'SafeCode 的 FRP 服务暂不可用。')
         with upstream:
             try:
                 self.send_response(200)
@@ -465,7 +465,7 @@ class PublicHandler(Handler):
     def handle_public(self):
         path = self.path.partition('?')[0]
         if path not in (MESSAGES_PATH, COUNT_TOKENS_PATH, DESKTOP_STOP_PATH, '/v1/device-control'):
-            return self.reply(404, {'error':{'message':'Unknown endpoint'}})
+            return self.device_error(404, '找不到请求的接口。', 'unknown_endpoint')
         if not self.server.public_enabled:
             return self.public_disabled()
         if path == '/v1/device-control':
@@ -550,7 +550,12 @@ class PublicHandler(Handler):
 
     def device_error(self, status, message, code=None):
         kind = {400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error'}.get(status, 'api_error')
-        error = {'type': kind, 'message': message}
+        # Older Desktop builds use these two strings as protocol sentinels.
+        legacy = {'device_not_allowed': 'Device control is unavailable for this Key', 'unknown_endpoint': 'Unknown endpoint'}
+        text = gateway_error_text(message, status)
+        if self.safecode_client() and not self.headers.get('Accept-Language') and code in legacy:
+            text = legacy[code]
+        error = {'type': kind, 'message': text}
         if code:
             error['code'] = code
         return self.reply(status, {'type': 'error', 'error': error})
@@ -560,7 +565,7 @@ class PublicHandler(Handler):
             return self.reject_device_message(403, '请通过 Safe Code 客户端配对设备。', 'safecode_client_required')
         authorized = self.authorized()
         if not authorized and self.credential_digest() is None:
-            return self.device_error(401, 'SafeCode Key required')
+            return self.device_error(401, '请提供有效的 SafeCode Key。')
         try:
             request = read_json(self)
             if not authorized:
@@ -568,7 +573,7 @@ class PublicHandler(Handler):
                 if request.get('action') == 'revoke' and digest and not self.server.registry.has_marker(digest):
                     # No active credential exists. Acknowledge only local teardown, including retries after deletion.
                     return self.reply(200, {'revoked': True})
-                return self.device_error(401, 'SafeCode Key required')
+                return self.device_error(401, '请提供有效的 SafeCode Key。')
             action = request.get('action')
             device = request.get('deviceId')
             if action == 'revoke' and isinstance(device, str) and SSH_DEVICE.fullmatch(device):
@@ -576,19 +581,19 @@ class PublicHandler(Handler):
                 return self.reply(200, {'revoked':True})
             devices = self.server.devices
             if devices is None:
-                return self.device_error(403, 'Private device service is not configured', 'device_not_configured')
+                return self.device_error(403, '尚未配置专用设备服务。', 'device_not_configured')
             if not devices.permitted(self.digest):
-                return self.device_error(403, 'Device control is unavailable for this Key', 'device_not_allowed')
+                return self.device_error(403, '此 Key 无法使用设备控制。', 'device_not_allowed')
             if action in ('capability','prepare'):
                 problem = device_service_problem(self.server.config)
                 if problem:
-                    return self.device_error(503, 'Private device service is unavailable', problem)
+                    return self.device_error(503, '专用设备服务暂不可用。', problem)
             if action == 'capability':
                 return self.reply(200, {'supported': True, 'transport': 'frp', 'httpsTunnel': True, 'port': self.server.frp_port,
                                         'deviceRequired': True})
             if action == 'prepare':
                 if request.get('accepted') is not True:
-                    raise DeviceError('Local control consent is required')
+                    raise DeviceError('请先在本机同意远程控制。')
                 return self.reply(200, devices.prepare(self.digest, self.platform, request.get('hostname')))
             row = devices.enrolled(self.digest, self.platform, request.get('deviceId'), request.get('deviceProof'),
                                    require_current=action != 'revoke', missing_ok=action == 'revoke')
@@ -600,19 +605,19 @@ class PublicHandler(Handler):
                 try:
                     command = devices.configure(row, request.get('username'), request.get('hostKey'))
                 except DeviceError:
-                    return self.device_error(400, 'SafeCode could not verify the SSH return path',
+                    return self.device_error(400, '无法验证网关到本机的 SSH 回连。',
                                              'device_ssh_verification_failed')
                 return self.reply(200, {'command':command})
             if action == 'renew':
                 devices.renew(row)
                 return self.reply(200, {'ready': bool(row['ready'])})
-            raise DeviceError('Unknown device action')
+            raise DeviceError('无法识别设备操作。')
         except DeviceAlreadyBound as error:
             return self.device_error(409, str(error), 'device_already_bound')
         except (DeviceError, ValueError, TypeError):
-            return self.device_error(400, 'SafeCode could not apply the device request')
+            return self.device_error(400, '无法执行该设备请求。')
         except (OSError, sqlite3.Error):
-            return self.device_error(503, 'SafeCode device control is unavailable')
+            return self.device_error(503, '设备控制服务暂不可用。')
 
     def public_disabled(self):
         self.close_connection = True
@@ -624,7 +629,7 @@ class PublicHandler(Handler):
     def check_model(self, model):
         allowed = self.server.registry.model_policy(self.digest)
         if allowed is not None and model not in allowed:
-            raise CloudCliError('This model is not allowed for this API Key', 403)
+            raise CloudCliError('此 API Key 没有使用该模型的权限。', 403)
 
     def blocked_message(self, requested, message):
         return {'id': 'msg_'+uuid.uuid4().hex, 'type': 'message', 'role': 'assistant',
@@ -635,10 +640,10 @@ class PublicHandler(Handler):
 
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
-            raise GatewayError('Invalid Messages request',400)
+            raise GatewayError('消息请求格式无效。',400)
         if getattr(self, 'desktop_permission', None) is not None:
             if not options.get('session_header'):
-                raise GatewayError('A Desktop session ID is required for a permission-mode request', 400)
+                raise GatewayError('切换权限模式时需要提供桌面会话 ID。', 400)
             options['permission_mode'] = self.desktop_permission
         requested = data.get('model')
         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
@@ -744,12 +749,12 @@ class PublicServer(ThreadingHTTPServer):
     def __init__(self, root, config):
         cloudcli = load_cloudcli_config()
         if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
-            raise ValueError('Direct CloudCLI gateways cannot use a shared workstation or disable configured Desktop tool approvals.')
+            raise ValueError('直连 CloudCLI 网关不支持共享工作站，并且必须保留已配置的桌面工具审批。')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
         self.review_prompt = PromptReviewer(root, cloudcli)
         self.frp_port = config.get('deviceFrpPort')
         if self.frp_port is not None and (type(self.frp_port) is not int or not 1024 <= self.frp_port <= 65535):
-            raise ValueError('Invalid private FRP control port')
+            raise ValueError('专用 FRP 控制端口无效。')
         self.devices = Devices(root) if cloudcli and self.frp_port else None
         self.owner_hosts = OwnerHosts(root)
         self.accounts = {}
@@ -957,7 +962,7 @@ class PublicServer(ThreadingHTTPServer):
                 if response is None:
                     response = self.directory.request(request)
         except DirectoryError as error:
-            response = {'error': str(error), 'status': error.status}
+            response = {'error': gateway_error_text(str(error), error.status), 'status': error.status}
         except (ImportError, subprocess.TimeoutExpired, OSError, ValueError) as error:
             response = {'error': '多网关服务暂不可用，请检查网关更新和授权连接。', 'status': 503}
         if directory:
@@ -1381,9 +1386,9 @@ if __name__=='__main__':
             code = getpass('激活码：') if args.prompt_activation else None
             issue(args.state,args.origin,args.output,code)
         except ValueError as error:
-            parser.exit(1, str(error)+'\n')
+            parser.exit(1, gateway_error_text(str(error))+'\n')
     elif args.command=='revoke':
-        if not re.fullmatch('[a-f0-9]{64}',args.key_id):parser.error('Invalid key ID')
+        if not re.fullmatch('[a-f0-9]{64}',args.key_id):parser.error('Key ID 无效。')
         KeyRegistry(args.state).revoke(args.key_id)
     elif args.command=='bind-ssh-device':
         import sys
@@ -1392,7 +1397,7 @@ if __name__=='__main__':
             binding = OwnerHosts(args.state).bind(options['keyId'], options['hostClientId'], options['hostname'])
             print(json.dumps({'value':binding}))
         except DeviceAlreadyBound as error:
-            print(json.dumps({'error':str(error)},ensure_ascii=False))
+            print(json.dumps({'error':gateway_error_text(str(error))},ensure_ascii=False))
         except (OSError, ValueError, KeyError, TypeError):
             print(json.dumps({'error':'无法将 Key 绑定到已验证的本机远程控制，请重新验证该设备。'}))
     elif args.command=='admin':
@@ -1404,12 +1409,12 @@ if __name__=='__main__':
             response = send_admin(args.state, raw, timeout=timeout)
             print(json.dumps(response,ensure_ascii=False))
         except (ValueError,OSError) as error:
-            print(json.dumps({'error':str(error)},ensure_ascii=False))
+            print(json.dumps({'error':gateway_error_text(str(error))},ensure_ascii=False))
     elif args.command == 'configure-port':
         try:
             configure_port(args.state, args.expected_port, args.port, check_available=not args.rollback)
         except (ValueError, OSError) as error:
-            parser.exit(1, str(error)+'\n')
+            parser.exit(1, gateway_error_text(str(error))+'\n')
     else:
         with (args.state/'gateway.lock').open('a') as guard:
             fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)

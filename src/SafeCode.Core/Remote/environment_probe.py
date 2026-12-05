@@ -102,7 +102,7 @@ def browser_context(user):
     if (root / 'Local State').is_file():
         profile = json.loads((root / 'Local State').read_text()).get('profile', {}).get('last_used', 'Default')
     if not re.fullmatch(r'Default|Profile \d+', profile):
-        raise ValueError('Unsupported Chrome profile')
+        raise ValueError('不支持该 Chrome 配置。')
     preferences = root / profile / 'Preferences'
     intl = json.loads(preferences.read_text()).get('intl', {}) if preferences.is_file() else {}
     languages = intl.get('accept_languages') or intl.get('selected_languages')
@@ -112,7 +112,7 @@ def browser_context(user):
         if languages in ['C', 'C-UTF-8', 'POSIX']:
             languages = 'en-US'
     if not isinstance(languages, str) or not re.fullmatch(r'[A-Za-z0-9,-]{2,200}', languages):
-        raise ValueError('Unsupported Chrome languages')
+        raise ValueError('不支持所选的 Chrome 语言设置。')
     return values, languages
 
 
@@ -175,7 +175,7 @@ def assess(username):
 if __name__ == '__main__':
     import sys
     def stop(signum, frame):
-        raise InterruptedError('Environment probe cancelled')
+        raise InterruptedError('环境检查已取消。')
     for name in ['SIGHUP', 'SIGTERM']:
         signal.signal(getattr(signal, name), stop)
     try:

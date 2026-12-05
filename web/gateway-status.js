@@ -33,12 +33,12 @@ function bindClaudeUsageRefresh(container, lookup, accept) {
       const value = await lookup();
       accept(value);
       if (value?.state !== 'available') {
-        button.title = value?.reason || 'Claude Code 未返回最新额度，请稍后重试';
+        button.title = userErrorText(value?.reason, 'Claude Code 未返回最新额度，请稍后重试');
       } else {
         button.title = '查询 Claude 用量';
       }
     } catch (error) {
-      button.title = error.message;
+      button.title = userErrorText(error);
     } finally {
       button.disabled = false;
     }

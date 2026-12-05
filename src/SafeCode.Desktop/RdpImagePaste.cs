@@ -127,7 +127,7 @@ internal sealed partial class RdpDesktop
             if (!imageClosing && !IsDisposed)
             {
                 displayStatus.Text = "未完成图片粘贴";
-                if (OurWindow()) F.MessageBox.Show(this, ex.Message, "粘贴本机图片");
+                if (OurWindow()) F.MessageBox.Show(this, ConnectionErrors.DescribeOperation(ex), "粘贴本机图片");
             }
         }
         finally { imageOperation = null; if (!imageClosing && !IsDisposed) imageButton.Enabled = connected && sendImage != null; }

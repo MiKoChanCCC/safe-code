@@ -15,6 +15,8 @@ NATIVE_FIXTURE = """
 window.issues = [];
 window.updates = [];
 window.ticketUpdates = [];
+window.gatewayActions = [];
+window.reviewSettings = {enabled: false, language_replacement: false, answer_translation: false, has_deepseek_key: true, independent_switches: true};
 window.activeKeys = [];
 window.concurrency = 1;
 window.usageLookups = 0;
@@ -29,8 +31,13 @@ window.addFixtureKey = () => {
 window.chrome = {webview: {postMessage({id, op, args}) {
   let result, error;
   if (op !== 'safeCodeApi.manage') throw Error('Unexpected operation: ' + op);
-  if (args.action === 'list') {
-    result = {keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
+  window.gatewayActions.push(args.action);
+  if (args.action === 'set_prompt_review') {
+    window.reviewSettings = {enabled: args.enabled, language_replacement: args.language_replacement,
+      answer_translation: args.answer_translation, has_deepseek_key: true, independent_switches: window.reviewSettings.independent_switches};
+    result = window.reviewSettings;
+  } else if (args.action === 'list') {
+    result = {prompt_review: window.reviewSettings, keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
       activation_required: window.activeKeys.some(key => key.enabled),
       active: window.concurrency > 1, active_count: window.concurrency > 1 ? 2 : 0,
       concurrency: Number(window.concurrency), concurrency_text: String(window.concurrency),
@@ -39,7 +46,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     window.usageLookups++;
     result = {state: 'available', windows: {five_hour: {used: 23.5}, seven_day: {used: 92}}};
   } else if (args.action === 'model_catalog') {
-    if (window.failModelCatalog) error = '模拟目录读取失败。';
+    if (window.failModelCatalog) error = window.failModelCatalog;
     else result = {models: [
       {id: 'fable', name: 'Fable 5'}, {id: 'sonnet', name: 'Sonnet 5.5'},
       {id: 'opus[1m]', name: 'Opus 5.5 (1M)'}, {id: 'haiku', name: 'Haiku 5.5'},
@@ -85,7 +92,7 @@ def intercept(route):
     if url == CREATOR_URL:
         route.fulfill(status=200, body='External link fixture')
     elif url in {f'https://safe-code.local/web/{name}' for name in
-                 ('gateway.html', 'gateway.css', 'gateway.js', 'gateway-charts.js', 'gateway-status.js')}:
+                 ('gateway.html', 'gateway.css', 'gateway.js', 'gateway-charts.js', 'gateway-status.js', 'user-errors.js')}:
         route.fulfill(path=str(ROOT / 'web' / url.rsplit('/', 1)[-1]))
     else:
         route.abort()
@@ -121,6 +128,39 @@ def test_gateway_activation():
             assert page.evaluate('window.usageLookups') == 1
             quota.get_by_role('button', name='查询 Claude 用量').click()
             page.wait_for_function('window.usageLookups === 2')
+
+            review_button = page.locator('#gateway-prompt-review')
+            review_button.click()
+            security = page.locator('#prompt-review-enabled')
+            language = page.locator('#prompt-review-language')
+            answer = page.locator('#prompt-review-answer')
+            security.check()
+            language.check()
+            answer.check()
+            security.uncheck()
+            expect(language).to_be_checked()
+            expect(answer).to_be_checked()
+            answer.uncheck()
+            page.evaluate('gatewayActions.length = 0')
+            page.locator('#save-prompt-review').click()
+            expect(review_button).to_contain_text('输入翻译已开启')
+            assert page.evaluate('gatewayActions.slice(0, 2)') == ['set_prompt_review']
+            review_button.click()
+            expect(language).to_be_checked()
+            expect(security).not_to_be_checked()
+            expect(answer).not_to_be_checked()
+            page.locator('#prompt-review-dialog').get_by_role('button', name='取消').click()
+
+            page.evaluate('window.reviewSettings.independent_switches = false')
+            page.locator('#refresh').click()
+            expect(page.locator('#refresh')).to_be_enabled()
+            review_button.click()
+            expect(page.locator('#prompt-review-language-note')).to_contain_text('升级网关')
+            page.evaluate('gatewayActions.length = 0')
+            page.locator('#save-prompt-review').click()
+            expect(page.locator('#prompt-review-status')).to_contain_text('先升级')
+            assert 'set_prompt_review' not in page.evaluate('gatewayActions')
+            page.locator('#prompt-review-dialog').get_by_role('button', name='取消').click()
 
             slots = page.locator('#gateway-concurrency')
             expect(slots).to_have_text('处理槽位 1')
@@ -272,7 +312,7 @@ def test_key_policy(screenshots=None):
 
         page.evaluate("""Object.assign(addFixtureKey(), {note:'团队体验 Key'});
             Object.assign(addFixtureKey(), {note:'短期演示 Key', expires_at:1763769600, expired:true,
-                allowed_models:['haiku']});window.failModelCatalog = true""")
+                allowed_models:['haiku']});window.failModelCatalog = '模拟目录读取失败。'""")
         page.locator('#refresh').click()
         team = page.get_by_role('row').filter(has_text='团队体验 Key')
         team.get_by_role('button', name='编辑').click()
@@ -282,6 +322,10 @@ def test_key_policy(screenshots=None):
         save.click()
         expect(page.locator('#editor-status')).to_have_text('请至少选择一个允许使用的模型。')
         assert page.evaluate('updates.length') == 0
+        page.evaluate("window.failModelCatalog = 'Unexpected fixture failure'")
+        page.locator('#reload-models').click()
+        expect(page.locator('#model-status')).to_contain_text('无法读取模型。操作未完成')
+        expect(page.locator('#model-status')).not_to_contain_text('fixture')
         page.evaluate('window.failModelCatalog = false')
         page.locator('#reload-models').click()
         page.locator('input[value="fable"]').check()

@@ -24,7 +24,8 @@ window.chrome={webview:{postMessage(m){
   if(m.op==='connect')result={server:{osVersion:'24.04',cloudReady,statuses:{account:true},assignedIps:[]}};
   if(m.op==='safeCodeApi.publicStatus')result=gateway;
   if(m.op==='safeCodeApi.install'){
-    if(!m.args.cloudcli)result={cloudcliKeyRequired:true};
+    if(window.githubOffline&&!m.args.useBundled)result={requiresBundledConfirmation:true,bundledGatewayRevision:91};
+    else if(!m.args.cloudcli)result={cloudcliKeyRequired:true};
     else if(m.args.cloudcli.login?.password==='wrong-fixture-password')error='CloudCLI 网页登录未通过，请检查用户名和密码后重试。';
     else result=gateway={...gateway,installed:true,backend:'cloudcli',cloudcliConfigured:true,gatewayRevision:59};
   }
@@ -77,7 +78,17 @@ with sync_playwright() as playwright:
         page.locator('#maintenance-mode').click()
         page.locator('#claude-desktop-manage').click()
         enable = page.locator('#safe-code-api-enable')
+        page.evaluate('window.githubOffline=true')
         enable.click()
+        expect(page.locator('#app-message-confirm')).to_have_text('使用内置 rev91')
+        page.locator('#app-message-cancel').click()
+        expect(enable).to_be_enabled()
+        assert not page.evaluate("calls.some(m=>m.args?.useBundled||m.op==='safeCodeApi.enablePublic')")
+        enable.click()
+        page.locator('#app-message-confirm').click()
+        expect(page.locator('#safe-code-cloudcli-username')).to_be_visible()
+        assert page.evaluate("calls.filter(m=>m.op==='safeCodeApi.install'&&m.args.useBundled).length")==1
+        page.evaluate('window.githubOffline=false')
         username = page.locator('#safe-code-cloudcli-username')
         password = page.locator('#safe-code-cloudcli-password')
         expect(username).to_be_visible()

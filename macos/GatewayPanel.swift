@@ -44,12 +44,12 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private static let keysPerPage = 15
     private var toolbarButtons: [NSButton] = []
     private var reviewButton: NSButton!
-    private weak var reviewLanguageSwitch: NSSwitch?
     private var quotaButton: NSButton!
     private var snapshot: [String: Any] = [:]
     private var visibleRows: [[String: Any]] = []
     private var keyHistory: [String: Any]?
     private var timer: Timer?
+    private var snapshotGeneration = 0
     private var fetching = false
     private var initialQuotaTimer: Timer?
     private var initialQuotaHandled = false
@@ -332,7 +332,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     }
 
     private func loadSnapshot(background: Bool) {
-        guard !fetching, !busy, !checkingQuota || snapshot.isEmpty else { return }
+        guard !fetching, !busy, !background || !checkingQuota else { return }
+        let generation = snapshotGeneration
         fetching = true
         if !background && snapshot.isEmpty { showNotice("正在读取网关…") }
         var args: [String: Any] = ["details": true, "background": background, "include_project_bindings": true]
@@ -340,6 +341,10 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         manage("list", args) { [weak self] result in
             guard let self else { return }
             self.fetching = false
+            if generation != self.snapshotGeneration {
+                if !self.busy { self.loadSnapshot(background: false) }
+                return
+            }
             switch result {
             case .success(let response):
                 self.snapshot = response as? [String: Any] ?? [:]
@@ -354,7 +359,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 }
             case .failure(let error):
                 self.showGatewayVersion([:])
-                self.showNotice(error.localizedDescription)
+                self.showNotice(userErrorText(error.localizedDescription))
             }
             self.updateButtons()
         }
@@ -388,7 +393,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         }
         quotaAvailable = value["state"] as? String == "available"
         quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-        quotaButton.toolTip = value["reason"] as? String ?? quotaButton.title
+        quotaButton.toolTip = (value["reason"] as? String).map(userErrorText) ?? quotaButton.title
         if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
     }
 
@@ -409,8 +414,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 self.displayQuota(value, showError: true)
             case .failure(let error):
                 self.quotaButton.title = "Claude 用量"
-                self.quotaButton.toolTip = error.localizedDescription
-                self.showNotice(error.localizedDescription)
+                self.quotaButton.toolTip = userErrorText(error.localizedDescription)
+                self.showNotice(userErrorText(error.localizedDescription))
             }
             self.updateButtons()
         }
@@ -461,7 +466,11 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         for (label, value) in zip(metricDetails, details) { label.stringValue = value; label.toolTip = value }
         toolbarButtons[1].title = "处理槽位 " + slotLabel
         let review = snapshot["prompt_review"] as? [String: Any]
-        reviewButton.title = review?["enabled"] as? Bool == true ? "前置审查 · 已开启" : "前置审查"
+        let translations = [("language_replacement", "输入"), ("answer_translation", "回答")]
+            .compactMap { review?[$0.0] as? Bool == true ? $0.1 : nil }
+        if review?["enabled"] as? Bool == true { reviewButton.title = "前置审查 · 已开启" }
+        else if translations.isEmpty { reviewButton.title = "前置审查" }
+        else { reviewButton.title = "前置审查 · " + translations.joined(separator: "与") + "翻译已开启" }
         queue.isHidden = false
         let queueLabel = active == 0 ? "网关空闲" : "正在处理 \(active) 个请求"
         let message = NSMutableAttributedString(string:"●  " + queueLabel,
@@ -763,7 +772,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                         self.scrollToTop()
                     }
                 }
-            case .failure(let error): self.showNotice(error.localizedDescription)
+            case .failure(let error): self.showNotice(userErrorText(error.localizedDescription))
             }
         }
     }
@@ -858,10 +867,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         enabled.state = settings["enabled"] as? Bool == true ? .on : .off
         let language = NSSwitch()
         language.state = settings["language_replacement"] as? Bool == true ? .on : .off
-        reviewLanguageSwitch = language
-        enabled.target = self
-        enabled.action = #selector(updateReviewLanguage(_:))
-        updateReviewLanguage(enabled)
         let languageSupported = settings["language_replacement"] is Bool
         let answer = NSSwitch()
         answer.state = settings["answer_translation"] as? Bool == true ? .on : .off
@@ -869,13 +874,20 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         var fields: [(String, NSView)] = [("审查模型", model), ("DeepSeek API Key", key), ("安全审查", enabled)]
         if languageSupported { fields.append(("语言替换", language)) }
         if answerSupported { fields.append(("回答翻译", answer)) }
-        var info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
-        if answerSupported { info += "开启回答翻译后，回复中的英文正文会发送给上方模型翻译成中文。" }
+        let independent = settings["independent_switches"] as? Bool == true
+        var info = "开启安全审查或语言替换时，本轮输入文字会发送给 DeepSeek Flash。"
+        if languageSupported {
+            info += independent ? "语言替换会将输入翻译成英文。" : "当前网关要求同时开启安全审查，且会跳过直通 Key。升级网关后可独立使用。"
+        }
+        if answerSupported { info += "回答翻译会将英文回复正文发给 DeepSeek Flash 译成中文。" }
         form("前置审查", fields, message: info) {
+            if language.state == .on && enabled.state == .off && !independent {
+                self.showNotice("请先升级 VPS 网关，再单独开启语言替换。")
+                return
+            }
             let secret = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (enabled.state == .on || answer.state == .on) && secret.isEmpty && !hasKey {
-                self.showNotice(enabled.state == .on ? "请先填写 DeepSeek API Key，再开始审查。"
-                                                      : "请先填写 DeepSeek API Key，再开启回答翻译。")
+            if (enabled.state == .on || language.state == .on || answer.state == .on) && secret.isEmpty && !hasKey {
+                self.showNotice("请先填写 DeepSeek API Key，再开启审查或翻译。")
                 return
             }
             var args: [String: Any] = ["enabled": enabled.state == .on, "provider": "deepseek",
@@ -885,11 +897,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             if !secret.isEmpty { args["deepseek_key"] = secret }
             self.mutate("set_prompt_review", args)
         }
-    }
-
-    @objc private func updateReviewLanguage(_ sender: NSSwitch) {
-        reviewLanguageSwitch?.isEnabled = sender.state == .on
-        if sender.state == .off { reviewLanguageSwitch?.state = .off }
     }
 
     @objc private func editSlots() {
@@ -915,6 +922,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private func mutate(_ action: String, _ args: [String: Any]) {
         guard !busy else { return }
         busy = true
+        snapshotGeneration += 1
         updateButtons()
         manage(action,args) { [weak self] result in
             guard let self else { return }
@@ -922,9 +930,14 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             self.updateButtons()
             switch result {
             case .success(let value):
+                if action == "set_prompt_review", let settings = value as? [String: Any] {
+                    self.snapshot["prompt_review"] = settings
+                    self.updateTotals()
+                    return
+                }
                 if let ticket = (value as? [String: Any])?["ticket"] as? String { self.showTicket(ticket) }
                 self.loadSnapshot(background: false)
-            case .failure(let error): self.showNotice(error.localizedDescription)
+            case .failure(let error): self.showNotice(userErrorText(error.localizedDescription))
             }
         }
     }
@@ -1026,6 +1039,7 @@ private final class GatewayKeyDesktopPolicy: NSObject {
         developer.state = enabled ? .on : .off
         raw.state = passthrough ? .on : .off
         developer.toolTip = "经 SafeCode 打开桌面 Code 时，从 CloudCLI 同步网页历史。"
+        raw.toolTip = "省略网关附加的工作环境与设备说明。"
         developer.target = self
         developer.action = #selector(update)
         update()
@@ -1149,7 +1163,7 @@ private final class GatewayKeyModelPicker: NSObject {
                 self.catalog = (value as? [String: [[String: String]]])?["models"] ?? []
                 self.status.stringValue = self.catalog.isEmpty ? "CloudCLI 当前没有返回可用模型。" : ""
             case .failure(let error):
-                self.status.stringValue = "无法读取模型。" + error.localizedDescription
+                self.status.stringValue = "无法读取模型。" + userErrorText(error.localizedDescription)
             }
             self.status.isHidden = !self.catalog.isEmpty
             self.retry.isHidden = !self.catalog.isEmpty
@@ -1306,7 +1320,7 @@ private final class GatewayKeyProjectPicker: NSObject {
                     self.updateLocation(row.choice)
                 }
             case .failure(let error):
-                self.status.stringValue = "无法读取项目。重新打开可重试。" + error.localizedDescription
+                self.status.stringValue = "无法读取项目。重新打开可重试。" + userErrorText(error.localizedDescription)
             }
             self.updateLayout()
         }

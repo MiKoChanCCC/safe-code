@@ -18,6 +18,12 @@ class Targets(unittest.TestCase):
         p=subprocess.run([sys.executable,'-I','-c',agent.USER_FILES],input=json.dumps(request),text=True,capture_output=True,env={**os.environ,'HOME':str(self.home)})
         if p.returncode:raise RuntimeError(p.stderr.strip().splitlines()[-1])
         return p
+    def test_deployment_writes_session_files_with_the_work_accounts_interpreter(self):
+        with patch.object(agent,'STATE',self.base), patch.object(agent,'read_config',return_value={'username':'fixture'}), patch.object(agent,'user_files',side_effect=self.helper):
+            agent.setup_xsession()
+        self.assertIn('startxfce4', (self.home/'.xsession').read_text())
+        self.assertIn('LANG=en_US.UTF-8', (self.home/'.xsessionrc').read_text())
+
     def test_preflight_does_not_create_or_remove_directories(self):
         (self.home/'empty').mkdir()
         for name in ['empty','missing/subdir']:self.helper('check_alias',name,destination=str(self.destination))
@@ -38,7 +44,7 @@ class Targets(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'主目录之外'):self.helper('check_alias','outside/child',destination=str(self.destination))
     def test_invalid_target_does_not_remove_existing_mounts(self):
         target=self.home/'project';target.mkdir();(target/'source').write_text('keep')
-        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',self.base),patch.object(agent,'user_files',side_effect=self.helper),patch.object(agent,'remove_mounts') as remove,patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:12345','')):
+        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',self.base),patch.object(agent,'SECRETS_PATH',self.base/'secrets'),patch.object(agent,'user_files',side_effect=self.helper),patch.object(agent,'remove_mounts') as remove,patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:12345','')):
             with self.assertRaises(agent.OperationError) as raised:agent.apply_mounts({'clientId':'a'*20,'port':12345,'username':'safecode','password':'b'*48,'mappings':[{'remote':str(target)}]})
             self.assertEqual(raised.exception.code,'mount_target_invalid')
             remove.assert_not_called()

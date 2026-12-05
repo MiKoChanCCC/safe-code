@@ -76,7 +76,7 @@ internal sealed class MacHostControl : IDisposable
             return null;
         }
         catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
-        catch(Exception error){return "本机远程控制恢复失败："+error.Message;}
+        catch(Exception error){return "本机远程控制恢复失败："+UserErrorText.Describe(error);}
     }
     private async Task<HostControlStatus> EnableCoreAsync(SshSession target,string alias,string id,CancellationToken ct)
     {

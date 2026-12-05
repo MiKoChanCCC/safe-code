@@ -15,11 +15,11 @@ internal static class ConnectionErrors
             && !HostKeyRejected(error);
 
     public static string DescribeOperation(Exception error)=>KeyEnableDiagnosis.Describe(error,
-        HostKeyRejected(error)?"服务器主机密钥校验失败。请返回登录并重新连接；若提示指纹变化，请先在 VPS 控制台核对，确认后再继续。":error.Message);
+        HostKeyRejected(error)?"服务器主机密钥校验失败。请返回登录并重新连接；若提示指纹变化，请先在 VPS 控制台核对，确认后再继续。":UserErrorText.Describe(error));
     public static string Describe(Exception error)
     {
         if(HostKeyRejected(error))return DescribeOperation(error);
-        if(error is UnsupportedOsException or SshSetupConnectionException)return error.Message;
+        if(error is UnsupportedOsException or SshSetupConnectionException)return UserErrorText.Describe(error);
         if(error is SshAuthenticationException)return "SSH 登录认证失败，请核对用户名和该账户当前的服务器密码。若刚修改过 root 密码，请使用新密码；工作用户密码与 root 密码不同。";
         if (error is ProxyException) return "SSH 代理连接失败，请检查代理地址和代理服务状态。";
         var socket = error as SocketException ?? error.InnerException as SocketException;
@@ -55,6 +55,6 @@ internal static class ConnectionErrors
             };
         }
         if (error is SocketException or OperationCanceledException) return "SSH 连接未建立，请检查网络后重试。";
-        return error.Message;
+        return UserErrorText.Describe(error);
     }
 }

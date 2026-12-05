@@ -755,6 +755,8 @@ if sys.stdin.buffer.read(1) == b'\r':
         cloud_unit = self.root/'safe-code-cloudcli.service'
         entry = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='fixture', pw_dir=str(self.root))
         files = {name: base64.b64encode(b'fixture').decode() for name in agent.API_FILES}
+        versioned = b'GATEWAY_REVISION = 91\n'
+        files['server.py'] = base64.b64encode(versioned).decode()
         cloud_config = self.root/'.config/safe-code/cloudcli-gateway.json'
         cloud_config.parent.mkdir(parents=True)
         cloud_config.touch()
@@ -780,7 +782,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(kwargs['env']['SAFECODE_INITIAL_API_INSTALL'], '1')
                 self.assertEqual({file.name for file in Path(args[1]).parent.iterdir()}, agent.API_FILES)
                 app.mkdir()
-                (app/'server.py').touch()
+                (app/'server.py').write_bytes(versioned)
                 unit.touch()
                 if start_fails:
                     raise RuntimeError('simulated service start failure')
@@ -796,11 +798,12 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent, 'account', return_value={'username': 'fixture'}),
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
+              patch.object(agent, 'protect_gateway_programs'),
               patch.object(agent.os, 'access', return_value=True),
               patch.object(agent.os, 'chown'),
               patch.object(agent.shutil, 'which', return_value='/usr/bin/node'),
               patch.object(agent, 'run', side_effect=run) as runner,
-              patch.object(agent, 'safe_code_api_admin', return_value={'enabled': False, 'backend':'cloudcli'})):
+              patch.object(agent, 'safe_code_api_admin', return_value={'enabled': False, 'backend':'cloudcli','gatewayRevision':91})):
             self.assertEqual(agent.safe_code_api({'action':'public_status'}), {'installed':False,'enabled':False,'cloudcliConfigured':True})
             with self.assertRaisesRegex(ValueError, '确认安装'):
                 agent.safe_code_api({'action':'install','files':files})
@@ -817,12 +820,12 @@ if sys.stdin.buffer.read(1) == b'\r':
             self.assertEqual(agent.safe_code_api(install), {'cloudcliKeyRequired':True})
             self.assertFalse(app.exists())
             cloud_config.touch()
-            self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
+            self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
             (self.root/'legacy-key-data').write_text('fixture')
             cloud_unit.touch()
-            self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
+            self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
-            self.assertEqual((app/'server.py').read_bytes(), b'fixture')
+            self.assertEqual((app/'server.py').read_bytes(), versioned)
             self.assertTrue(unit.is_file())
 
     def test_repair_uses_ssh_agent_instead_of_gateway_admin_socket(self):
@@ -1195,6 +1198,18 @@ if sys.stdin.buffer.read(1) == b'\r':
                 server.diagnostic(stage='gateway_validation')
                 self.assertIsNone(handler.diagnostic_result(409, 'invalid_request_error'))
 
+    def test_device_error_preserves_codes_for_current_and_legacy_desktops(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.headers = {'X-SafeCode-Client': 'safecode-desktop'}
+        handler.reply = lambda status, body: (status, body['error'])
+        cases = [(403, 'device_not_allowed', '此 Key 无法使用设备控制。', 'Device control is unavailable for this Key'),
+                 (404, 'unknown_endpoint', '找不到请求的接口。', 'Unknown endpoint')]
+        for status, code, chinese, old in cases:
+            for language, explanation in [('', old), ('zh-CN', chinese)]:
+                handler.headers['Accept-Language'] = language
+                actual, error = handler.device_error(status, chinese, code)
+                self.assertEqual((actual, error['code'], error['message']), (status, code, explanation))
+
     def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
         handler = object.__new__(server.PublicHandler)
         handler.headers = {'X-SafeCode-Diagnostics': '1'}
@@ -1211,6 +1226,8 @@ if sys.stdin.buffer.read(1) == b'\r':
         self.assertEqual(event[0], 'event: error')
         payload = json.loads(event[1].removeprefix('data: '))
         self.assertNotIn('code', payload['error'])
+        self.assertIn('网关未能完成请求（HTTP 503）', payload['error']['message'])
+        self.assertNotIn('private error detail', payload['error']['message'])
         report = payload['safeCodeDiagnostic']
         self.assertEqual(report['gatewayStatus'], 503)
         self.assertEqual([r.getMessage() for r in logs.records], [

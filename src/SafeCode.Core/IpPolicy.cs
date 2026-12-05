@@ -142,7 +142,7 @@ public sealed partial class SshSession
             string suffix=rollbackRequested?"验证未通过，已执行回退。请重新连接原入口确认状态。":applied?"验证未通过；服务器设有 120 秒独立回退保护，请稍后重新连接原入口确认状态。":"未收到网络变更和回退的确认，请重新连接原入口检查状态。";
             Exception cause=error;
             if(error is OperationCanceledException&&!ct.IsCancellationRequested)cause=new TimeoutException("等待新入口生效超时。",error);
-            throw new InvalidOperationException(error.Message+"\n"+suffix,cause);
+            throw new InvalidOperationException(UserErrorText.Describe(cause)+"\n"+suffix,cause);
         }
         finally{candidate?.Dispose();}
     }

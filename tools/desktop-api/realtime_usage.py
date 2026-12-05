@@ -40,7 +40,7 @@ class RealtimeUsage:
         # index can take several seconds to save the corresponding JSONL path.
         matches = ({Path(raw_path).resolve()} if raw_path else
                    {path.resolve() for path in self.projects.glob('*/' + native + '.jsonl') if path.is_file()})
-        matches = {path for path in matches if path.is_relative_to(self.projects) and path.name == native + '.jsonl'}
+        matches = {path for path in matches if self.projects in path.parents and path.name == native + '.jsonl'}
         if len(matches) == 1:
             self.native, self.transcript = native, matches.pop()
 
@@ -53,7 +53,7 @@ class RealtimeUsage:
                 samples = {}
                 offsets = {}
                 for file in files:
-                    if file.is_symlink() or not file.resolve().is_relative_to(self.transcript.parent):
+                    if file.is_symlink() or self.transcript.parent not in file.resolve().parents:
                         continue
                     try:
                         source = file.open('rb')

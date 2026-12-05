@@ -93,7 +93,7 @@ function mountGatewayDashboard(root, route) {
   function notice(id, text, error = false) {
     const node = byId(id);
     node.hidden = !text;
-    node.textContent = text;
+    node.textContent = error && text ? userErrorText(text) : text;
     node.dataset.error = String(error);
     if (id === 'editor-status' && error) node.scrollIntoView({block: 'nearest'});
   }
@@ -144,8 +144,9 @@ function mountGatewayDashboard(root, route) {
     reviewButton.disabled = !review;
     reviewButton.title = review ? '' : '更新 VPS 网关后可配置前置审查';
     reviewState.hidden = !review;
-    reviewState.textContent = review?.enabled ? '已开启' : review?.answer_translation ? '回答翻译已开启' : '关闭';
-    reviewState.dataset.enabled = String(review?.enabled === true || review?.answer_translation === true);
+    const translations = [review?.language_replacement && '输入', review?.answer_translation && '回答'].filter(Boolean);
+    reviewState.textContent = review?.enabled ? '已开启' : translations.length ? translations.join('与') + '翻译已开启' : '关闭';
+    reviewState.dataset.enabled = String(Boolean(review?.enabled || translations.length));
     const keyQueue = snapshot.key_queue;
     byId('gateway-key-queue').disabled = !keyQueue;
     byId('gateway-key-queue').title = keyQueue ? '' : '更新 VPS 网关后可配置 API 排队';
@@ -615,7 +616,7 @@ function mountGatewayDashboard(root, route) {
       byId('reload-models').hidden = catalogLoaded;
     } catch (error) {
       if (!editor.open || epoch !== editorEpoch) return;
-      notice('model-status', '无法读取模型。' + error.message, true);
+      notice('model-status', '无法读取模型。' + userErrorText(error), true);
       byId('reload-models').hidden = false;
     } finally {
       if (epoch === editorEpoch) catalogPending = false;
@@ -699,7 +700,7 @@ function mountGatewayDashboard(root, route) {
       notice('project-status', projects.length ? '' : 'CloudCLI 当前没有可绑定的项目。');
     } catch (error) {
       if (!editor.open || epoch !== editorEpoch) return;
-      notice('project-status', '无法读取项目。' + error.message, true);
+      notice('project-status', '无法读取项目。' + userErrorText(error), true);
       byId('reload-projects').hidden = false;
     } finally {
       if (epoch === editorEpoch) projectCatalogPending = false;
@@ -863,13 +864,13 @@ function mountGatewayDashboard(root, route) {
   function renderReviewFields() {
     const savedKey = snapshot.prompt_review.has_deepseek_key;
     reviewKey.disabled = operationPending;
-    reviewKey.required = (reviewEnabled.checked || reviewAnswer.checked) && !savedKey;
+    reviewKey.required = (reviewEnabled.checked || reviewLanguage.checked || reviewAnswer.checked) && !savedKey;
     reviewKey.placeholder = savedKey ? '已保存 · 粘贴可替换' : '粘贴 DeepSeek API Key';
     const languageSupported = typeof snapshot.prompt_review.language_replacement === 'boolean';
-    reviewLanguage.disabled = !languageSupported || !reviewEnabled.checked;
-    if (reviewLanguage.disabled) reviewLanguage.checked = false;
+    reviewLanguage.disabled = operationPending || !languageSupported;
     byId('prompt-review-language-note').textContent = !languageSupported ? '更新 VPS 网关后可使用。'
-      : reviewEnabled.checked ? '由上方模型把通过审查的提示词翻译成英文。' : '开启安全审查后可用。';
+      : snapshot.prompt_review.independent_switches ? '把本轮用户输入翻译成英文。'
+      : '当前网关要求同时开启安全审查，且会跳过直通 Key。升级网关后可独立使用。';
     const answerSupported = typeof snapshot.prompt_review.answer_translation === 'boolean';
     reviewAnswer.disabled = operationPending || !answerSupported;
     byId('prompt-review-answer-note').textContent = answerSupported
@@ -886,11 +887,16 @@ function mountGatewayDashboard(root, route) {
     reviewDialog.showModal();
   };
   reviewEnabled.onchange = renderReviewFields;
+  reviewLanguage.onchange = renderReviewFields;
   reviewAnswer.onchange = renderReviewFields;
   reviewDialog.addEventListener('close', () => { reviewKey.value = ''; });
   byId('prompt-review-form').onsubmit = async event => {
     event.preventDefault();
     if (operationPending) return;
+    if (reviewLanguage.checked && !reviewEnabled.checked && !snapshot.prompt_review.independent_switches) {
+      notice('prompt-review-status', '请先升级 VPS 网关，再单独开启语言替换。', true);
+      return;
+    }
     const button = byId('save-prompt-review');
     const options = {enabled: reviewEnabled.checked, provider: 'deepseek', model: snapshot.prompt_review.model};
     if (typeof snapshot.prompt_review.language_replacement === 'boolean') options.language_replacement = reviewLanguage.checked;
@@ -902,8 +908,8 @@ function mountGatewayDashboard(root, route) {
     try {
       await refreshTask;
       snapshot.prompt_review = await manage('set_prompt_review', options);
+      renderOverview();
       reviewDialog.close();
-      await refresh(false);
     } catch (error) {
       notice('prompt-review-status', error.message, true);
     } finally {

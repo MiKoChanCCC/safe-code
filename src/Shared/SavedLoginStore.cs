@@ -96,12 +96,12 @@ internal sealed class SavedLoginStore(string path, Func<byte[], byte[]> protect,
         try
         {
             var document = JsonSerializer.Deserialize<Document>(plain, JsonDefaults.Options)
-                ?? throw new JsonException("Saved login is incomplete.");
+                ?? throw new JsonException("已保存的登录信息不完整。");
             ConnectionSettings[] profiles = [new(document.Host, document.Username, document.Password, document.Port),
                                               .. document.Profiles ?? []];
             if (profiles.Any(s => s == null || string.IsNullOrWhiteSpace(s.Host) ||
                 string.IsNullOrWhiteSpace(s.Username) || s.Password == null || s.Port is < 1 or > 65535))
-                throw new JsonException("Saved login is incomplete.");
+                throw new JsonException("已保存的登录信息不完整。");
             return profiles;
         }
         finally { CryptographicOperations.ZeroMemory(plain); }

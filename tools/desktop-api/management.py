@@ -103,7 +103,7 @@ class KeyRegistry:
     def model_policy(self, key_id):
         policy = self.active_policy(key_id)
         if policy is None:
-            raise GatewayError('API Key has expired or been revoked', 401)
+            raise GatewayError('API Key 已过期或已撤销。', 401)
         return None if policy['allowed_models'] is None else frozenset(json.loads(policy['allowed_models']))
 
     def register(self, key_id, note='', rpm=0, budget_nanos=None):
@@ -428,7 +428,7 @@ class Capacity:
 
     def acquire(self, *, blocking=False):
         if blocking:
-            raise ValueError('Gateway capacity does not support blocking acquisition')
+            raise ValueError('网关并发管理不支持阻塞等待。')
         with self.lock:
             limit = self.limit()
             if limit and self.in_use >= limit:
@@ -439,7 +439,7 @@ class Capacity:
     def release(self):
         with self.lock:
             if not self.in_use:
-                raise ValueError('Gateway capacity released without an acquisition')
+                raise ValueError('网关尝试释放尚未分配的并发名额。')
             self.in_use -= 1
 
 
@@ -522,7 +522,7 @@ class RequestQueue:
             budgeted, _ = self.registry.admission_balance(key)
             if (self.concurrency or self.key_mode or budgeted) and (len(self.waiters) >= self.max_queue or
                                      sum(k == key for _, k in self.waiters) >= self.per_key):
-                raise GatewayError('Safe Code API queue is full; retry later', 429)
+                raise GatewayError('网关队列已满，请稍后重试。', 429)
             self.waiters.append(ticket)
             queued = time.monotonic()
         try:
@@ -531,21 +531,21 @@ class RequestQueue:
                     now = time.monotonic()
                     deadline = queued + self.max_wait if self.max_wait is not None else None
                     if not self.registry.enabled(key):
-                        raise GatewayError('API Key has expired or been revoked', 401)
+                        raise GatewayError('API Key 已过期或已撤销。', 401)
                     if disconnected():
                         raise ConnectionAbortedError()
                     if deadline is not None and now >= deadline:
-                        raise GatewayError('Safe Code API queue wait timed out; retry later', 429)
+                        raise GatewayError('等待网关队列超时，请稍后重试。', 429)
                     budgeted, exhausted = self.registry.admission_balance(key)
                     if exhausted:
-                        raise GatewayError('Safe Code API Key balance exhausted', 402)
+                        raise GatewayError('API Key 余额已用完。', 402)
                     if self.eligible(ticket, now, budgeted):
                         recent = self.recent[key]
                         while recent and recent[0]<=now-60:
                             recent.popleft()
                         rpm = self.registry.settings(key)
                         if rpm and len(recent)>=rpm:
-                            raise GatewayError('Safe Code API Key requests per minute exceeded', 429)
+                            raise GatewayError('此 API Key 每分钟请求次数已达上限，请稍后重试。', 429)
                         recent.append(now)
                         if len(recent)>600:
                             recent.popleft()

@@ -221,7 +221,7 @@ public sealed class MainWindow : Window
                 {
                     exitRequested=false;
                     ShowMainWindow();
-                    MessageBox.Show(this,error.Message,"暂未退出",MessageBoxButton.OK,MessageBoxImage.Warning);
+                    MessageBox.Show(this,ConnectionErrors.DescribeOperation(error),"暂未退出",MessageBoxButton.OK,MessageBoxImage.Warning);
                 }
                 finally
                 {
@@ -320,7 +320,7 @@ public sealed class MainWindow : Window
             if(status.State is "reconnecting" or "attention")failure=status.AuthenticationRequired
                 ? new Renci.SshNet.Common.SshAuthenticationException("Mount authentication required.") : new IOException();
         }
-        catch(Exception error){failure=error;MessageBox.Show(this,error.Message,"挂载守护");}
+        catch(Exception error){failure=error;MessageBox.Show(this,ConnectionErrors.DescribeOperation(error),"挂载守护");}
         finally{if(trace!=null)_=services.SendDiagnosticAsync(trace,failure,lifetime.Token);}
     }
 
@@ -431,7 +431,7 @@ public sealed class MainWindow : Window
         catch (Exception error)
         {
             if(IsAcceptance)File.WriteAllText(arguments[2]+".error.txt",error.ToString());
-            MessageBox.Show(this, "客户端初始化失败。请安装 Microsoft Edge WebView2 Runtime。\n\n" + error.Message, "Safe Code", MessageBoxButton.OK, MessageBoxImage.Warning); Close();
+            MessageBox.Show(this, "客户端初始化失败。请安装 Microsoft Edge WebView2 Runtime。\n\n" + ConnectionErrors.DescribeOperation(error), "Safe Code", MessageBoxButton.OK, MessageBoxImage.Warning); Close();
         }
     }
     private async void OnMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -686,7 +686,8 @@ public sealed class MainWindow : Window
                 deploying=true;activeStep="gateway_install";
                 try{return await installSession.InstallPublicGatewayAsync(lifetime.Token,
                     args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null,
-                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True);}
+                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True,
+                    args.TryGetProperty("useBundled",out var installBundled) && installBundled.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.repair":
                 if (!args.TryGetProperty("accepted",out var repairAccepted) || repairAccepted.ValueKind!=JsonValueKind.True)
@@ -698,7 +699,8 @@ public sealed class MainWindow : Window
                     if(args.TryGetProperty("cleanup",out var cleanup) && cleanup.ValueKind==JsonValueKind.True)
                         return await repairSession.CleanupPublicGatewayAsync(lifetime.Token);
                     return await repairSession.RepairPublicGatewayAsync(
-                    args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token);}
+                    args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token,
+                    args.TryGetProperty("useBundled",out var repairBundled) && repairBundled.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.enablePublic":
                 if (!args.TryGetProperty("accepted", out var publicAccepted) || publicAccepted.ValueKind != JsonValueKind.True)
@@ -895,7 +897,7 @@ public sealed class MainWindow : Window
                             {
                                 using var restoreDeadline = CancellationTokenSource.CreateLinkedTokenSource(connecting.Token);
                                 restoreDeadline.CancelAfter(TimeSpan.FromSeconds(90));
-                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(current,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,restoreDeadline.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+error.Message);}
+                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(current,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,restoreDeadline.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+ConnectionErrors.DescribeOperation(error));}
                             }
                         }
                         finally{deploying=false;}
