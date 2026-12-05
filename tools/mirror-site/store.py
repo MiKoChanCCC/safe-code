@@ -8,6 +8,7 @@ import secrets
 import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 
 class Problem(Exception):
@@ -25,7 +26,7 @@ def secret(value):
 
 
 def password_hash(password, salt):
-    return hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64*1024*1024)
+    return Scrypt(salt=salt, length=64, n=2**15, r=8, p=1).derive(password.encode())
 
 
 def code_id(code):

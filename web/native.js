@@ -1175,7 +1175,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const attempt=connectionAttempt;
       setPublicGatewayOperation('正在将网站部署到当前 VPS…');
       try {
-        const site=await native('safeCodeApi.deployWebsite',{}, {ms:120000,message:'网站部署未确认，请检查连接后再次点击「部署网站」。'});
+        const site=await native('safeCodeApi.deployWebsite',{}, {ms:310000,message:'网站部署未确认，请检查连接后再次点击「部署网站」。'});
         if(attempt!==connectionAttempt)return;
         await showAppMessage('网站地址：'+site.url+'。已请求打开后台管理。若公网无法访问，请在 VPS 防火墙和云安全组放行 TCP '+site.port+' 端口。',{title:'网站已部署',confirm:'完成'});
       } catch(error) {
