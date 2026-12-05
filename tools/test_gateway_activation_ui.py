@@ -15,6 +15,8 @@ NATIVE_FIXTURE = """
 window.issues = [];
 window.updates = [];
 window.ticketUpdates = [];
+window.gatewayActions = [];
+window.reviewSettings = {enabled: false, language_replacement: false, answer_translation: false, has_deepseek_key: true};
 window.activeKeys = [];
 window.concurrency = 1;
 window.usageLookups = 0;
@@ -29,8 +31,13 @@ window.addFixtureKey = () => {
 window.chrome = {webview: {postMessage({id, op, args}) {
   let result, error;
   if (op !== 'safeCodeApi.manage') throw Error('Unexpected operation: ' + op);
-  if (args.action === 'list') {
-    result = {keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
+  window.gatewayActions.push(args.action);
+  if (args.action === 'set_prompt_review') {
+    window.reviewSettings = {enabled: args.enabled, language_replacement: args.language_replacement,
+      answer_translation: args.answer_translation, has_deepseek_key: true};
+    result = window.reviewSettings;
+  } else if (args.action === 'list') {
+    result = {prompt_review: window.reviewSettings, keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
       activation_required: window.activeKeys.some(key => key.enabled),
       active: window.concurrency > 1, active_count: window.concurrency > 1 ? 2 : 0,
       concurrency: Number(window.concurrency), concurrency_text: String(window.concurrency),
@@ -121,6 +128,18 @@ def test_gateway_activation():
             assert page.evaluate('window.usageLookups') == 1
             quota.get_by_role('button', name='查询 Claude 用量').click()
             page.wait_for_function('window.usageLookups === 2')
+
+            review_button = page.locator('#gateway-prompt-review')
+            review_button.click()
+            page.locator('#prompt-review-enabled').check()
+            page.locator('#prompt-review-language').check()
+            page.evaluate('gatewayActions.length = 0')
+            page.locator('#save-prompt-review').click()
+            expect(review_button).to_contain_text('已开启')
+            assert page.evaluate('gatewayActions.slice(0, 2)') == ['set_prompt_review']
+            review_button.click()
+            expect(page.locator('#prompt-review-language')).to_be_checked()
+            page.locator('#prompt-review-dialog').get_by_role('button', name='取消').click()
 
             slots = page.locator('#gateway-concurrency')
             expect(slots).to_have_text('处理槽位 1')

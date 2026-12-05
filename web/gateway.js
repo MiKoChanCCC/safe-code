@@ -902,8 +902,8 @@ function mountGatewayDashboard(root, route) {
     try {
       await refreshTask;
       snapshot.prompt_review = await manage('set_prompt_review', options);
+      renderOverview();
       reviewDialog.close();
-      await refresh(false);
     } catch (error) {
       notice('prompt-review-status', error.message, true);
     } finally {

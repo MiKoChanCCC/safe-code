@@ -82,7 +82,7 @@ public sealed partial class SshSession
     private async Task<JsonElement> WithGatewayOverviewAsync(JsonElement result, bool background, CancellationToken ct)
     {
         var sample = gatewayVersion;
-        if (!background || sample is null || Environment.TickCount64 - sample.At >= 60000)
+        if (sample is null || (!background && sample.Revision is null) || Environment.TickCount64 - sample.At >= 60000)
         {
             // Older gateways expose the running revision through public_status, separate from list.
             try
@@ -197,6 +197,7 @@ public sealed partial class SshSession
         var files = await LoadGatewayPackageAsync(ct);
         var result = await RequestGatewayAsync(new { action = "install", accepted = true, files, cloudcli, authorizeExisting }, ct,
             timeout: TimeSpan.FromMinutes(12));
+        gatewayVersion = null;
         if (Server is { } server
             && (result.TryGetProperty("backend", out var backend) && backend.GetString() == "cloudcli"
                 || result.TryGetProperty("cloudcliKeyRequired", out var keyRequired) && keyRequired.ValueKind == JsonValueKind.True))
@@ -218,6 +219,7 @@ public sealed partial class SshSession
         var files = await LoadGatewayPackageAsync(ct);
         var result = await RequestAsync<JsonElement>("safe_code_api_repair",
             new { action = "repair", accepted = true, files, reinstallCloudCLI }, ct);
+        gatewayVersion = null;
         RememberPublicGateway(result);
         if (!reinstallCloudCLI || !result.TryGetProperty("cloudcliPort", out var port) || !port.TryGetInt32(out int localPort))
             return result;
@@ -243,6 +245,7 @@ public sealed partial class SshSession
     {
         var result = await RequestAsync<JsonElement>("safe_code_api_repair",
             new { action = "cleanup", accepted = true, confirmation = "delete_gateway_and_cloudcli" }, ct);
+        gatewayVersion = null;
         RememberPublicGateway(result);
         if (Server is { } server) server.CloudReady = false;
         return result;

@@ -2494,6 +2494,9 @@ def poll_job(job,offset):
 def main():
     global JOB_DIR
     require_ubuntu() # 必须先检查系统，再创建任何目录或写入配置。
+    if sys.argv[1]=='--gateway-stdin':
+        if os.geteuid()!=0:raise RuntimeError('需要安装管理员权限。')
+        result(safe_code_api(json.load(sys.stdin.buffer)));return
     if sys.argv[1]=='--list-directories':
         if os.geteuid()!=0:raise RuntimeError('需要安装管理员权限。')
         result(list_directories(json.loads(base64.b64decode(sys.argv[2]))));return

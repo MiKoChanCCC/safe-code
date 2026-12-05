@@ -50,6 +50,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var visibleRows: [[String: Any]] = []
     private var keyHistory: [String: Any]?
     private var timer: Timer?
+    private var snapshotGeneration = 0
     private var fetching = false
     private var initialQuotaTimer: Timer?
     private var initialQuotaHandled = false
@@ -332,7 +333,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     }
 
     private func loadSnapshot(background: Bool) {
-        guard !fetching, !busy, !checkingQuota || snapshot.isEmpty else { return }
+        guard !fetching, !busy, !background || !checkingQuota else { return }
+        let generation = snapshotGeneration
         fetching = true
         if !background && snapshot.isEmpty { showNotice("正在读取网关…") }
         var args: [String: Any] = ["details": true, "background": background, "include_project_bindings": true]
@@ -340,6 +342,10 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         manage("list", args) { [weak self] result in
             guard let self else { return }
             self.fetching = false
+            if generation != self.snapshotGeneration {
+                if !self.busy { self.loadSnapshot(background: false) }
+                return
+            }
             switch result {
             case .success(let response):
                 self.snapshot = response as? [String: Any] ?? [:]
@@ -870,6 +876,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         if languageSupported { fields.append(("语言替换", language)) }
         if answerSupported { fields.append(("回答翻译", answer)) }
         var info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
+        if languageSupported { info += " 开启「跳过网关附加提示词」的桌面 Key 会按原文转发，跳过输入审查和语言替换。" }
         if answerSupported { info += "开启回答翻译后，回复中的英文正文会发送给上方模型翻译成中文。" }
         form("前置审查", fields, message: info) {
             let secret = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -915,6 +922,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private func mutate(_ action: String, _ args: [String: Any]) {
         guard !busy else { return }
         busy = true
+        snapshotGeneration += 1
         updateButtons()
         manage(action,args) { [weak self] result in
             guard let self else { return }
@@ -922,6 +930,11 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             self.updateButtons()
             switch result {
             case .success(let value):
+                if action == "set_prompt_review", let settings = value as? [String: Any] {
+                    self.snapshot["prompt_review"] = settings
+                    self.updateTotals()
+                    return
+                }
                 if let ticket = (value as? [String: Any])?["ticket"] as? String { self.showTicket(ticket) }
                 self.loadSnapshot(background: false)
             case .failure(let error): self.showNotice(userErrorText(error.localizedDescription))
@@ -1026,6 +1039,7 @@ private final class GatewayKeyDesktopPolicy: NSObject {
         developer.state = enabled ? .on : .off
         raw.state = passthrough ? .on : .off
         developer.toolTip = "经 SafeCode 打开桌面 Code 时，从 CloudCLI 同步网页历史。"
+        raw.toolTip = "启用后，当前 Key 的输入会跳过前置审查和语言替换，按原文发送给 CloudCLI。"
         developer.target = self
         developer.action = #selector(update)
         update()

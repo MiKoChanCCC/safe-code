@@ -273,21 +273,33 @@ public sealed partial class SshSession : IDisposable
         Log?.Invoke("正在等待任务通道…");
         await operations.WaitAsync(ct);
         Log?.Invoke("正在建立服务器任务通道…");
-        string requestPath = remoteDirectory + "/request-" + Guid.NewGuid().ToString("N") + ".json";
+        bool useCommandInput = operation == "safe_code_api";
+        string requestPath = useCommandInput ? "--gateway-stdin" : remoteDirectory + "/request-" + Guid.NewGuid().ToString("N") + ".json";
         try
         {
             if (client?.IsConnected != true) throw new InvalidOperationException("SSH 连接已断开，请重新连接。");
-            using (var sftp = MakeSftp())
+            var payload = useCommandInput
+                ? JsonSerializer.SerializeToUtf8Bytes(options, JsonDefaults.Options)
+                : JsonSerializer.SerializeToUtf8Bytes(new { op = operation, options, background = IsLongOperation(operation) }, JsonDefaults.Options);
+            if (!useCommandInput)
             {
-                if (operation is "safe_code_api" or "safe_code_api_repair") sftp.OperationTimeout = TimeSpan.FromSeconds(12);
+                using var sftp = MakeSftp();
+                if (operation == "safe_code_api_repair") sftp.OperationTimeout = TimeSpan.FromSeconds(12);
                 await sftp.ConnectAsync(ct);
-                using var bytes = new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { op = operation, options, background = IsLongOperation(operation) }, JsonDefaults.Options)));
+                using var bytes = new MemoryStream(payload);
                 await sftp.UploadFileAsync(bytes, requestPath, ct); sftp.ChangePermissions(requestPath, 600);
+                Log?.Invoke("任务请求已上传，正在启动远端操作…");
             }
-            Log?.Invoke("任务请求已上传，正在启动远端操作…");
             using var command = client.CreateCommand(prefix + "python3 -u " + Quote(remoteDirectory + "/agent.py") + " " + Quote(requestPath));
             command.CommandTimeout = TimeSpan.FromMinutes(45);
             var execution = command.ExecuteAsync(ct);
+            if (useCommandInput)
+            {
+                // A gateway command reads one JSON document. Closing stdin delivers EOF without opening another SSH connection.
+                using var input = command.CreateInputStream();
+                await input.WriteAsync(payload, ct);
+                Log?.Invoke("网关请求已发送，正在等待结果…");
+            }
             string? json = null; string? error = null;string? structuredError=null;string? remoteErrorCode=null;
             var stdout = Task.Run(async () =>
             {
@@ -331,7 +343,7 @@ public sealed partial class SshSession : IDisposable
         finally
         {
             operations.Release();
-            if(!ct.IsCancellationRequested)_=Task.Run(()=>{try{using var sftp=MakeSftp();sftp.ConnectionInfo.Timeout=TimeSpan.FromSeconds(3);sftp.OperationTimeout=TimeSpan.FromSeconds(2);sftp.Connect();sftp.DeleteFile(requestPath);}catch{}});
+            if(!useCommandInput && !ct.IsCancellationRequested)_=Task.Run(()=>{try{using var sftp=MakeSftp();sftp.ConnectionInfo.Timeout=TimeSpan.FromSeconds(3);sftp.OperationTimeout=TimeSpan.FromSeconds(2);sftp.Connect();sftp.DeleteFile(requestPath);}catch{}});
         }
     }
     private static bool IsLongOperation(string operation)=>operation is "account" or "localization" or "desktop" or "chrome" or "input" or "input_remove" or "claude" or "ssh" or "cloud" or "mount_install" or "safe_code_api_repair";
