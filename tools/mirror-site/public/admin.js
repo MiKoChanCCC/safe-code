@@ -1,7 +1,6 @@
 'use strict';
 const el = id => document.getElementById(id);
-const setup = new URLSearchParams(location.hash.slice(1)).get('setup');
-if (location.hash) history.replaceState(null,'',location.pathname);
+let setup = null;
 const pages = {generated:0, used:0};
 const money = cents => '$'+(cents/100).toFixed(2);
 const date = stamp => new Date(stamp*1000).toLocaleString();
@@ -37,15 +36,26 @@ async function records(kind,page=0) {
   nav.children[0].disabled=page===0;nav.children[1].disabled=!more;
 }
 async function load(){await Promise.all([records('generated'),records('used')]);loggedIn(true);}
-if (setup) {
-  el('login-title').textContent='设置管理员账号和密码';
-  el('login-button').textContent='保存并进入后台';
+function accessMode(token) {
+  setup=token;
+  el('login-title').textContent=setup?'设置管理员账号和密码':'管理员登录';
+  el('login-button').textContent=setup?'保存并进入后台':'登录';
   const password=el('login').elements.password;
-  password.autocomplete='new-password';password.minLength=12;password.placeholder='至少 12 个字符';
-} else {load().catch(error=>{if(error.message!=='请登录后台管理。')errorText(error);});}
+  password.autocomplete=setup?'new-password':'current-password';
+  password.minLength=setup?12:1;
+  password.placeholder=setup?'至少 12 个字符':'';
+}
+function readSetupLink() {
+  const token=new URLSearchParams(location.hash.slice(1)).get('setup');
+  if (location.hash) history.replaceState(null,'',location.pathname);
+  if (token) { loggedIn(false); notice(''); accessMode(token); }
+}
+window.addEventListener('hashchange',readSetupLink);
+readSetupLink();
+if (!setup) load().catch(error=>{if(!setup&&error.message!=='请登录后台管理。')errorText(error);});
 el('login').onsubmit=async event=>{
   event.preventDefault();const form=event.target;el('login-button').disabled=true;
-  try {await api(setup?'setup':'login',{...Object.fromEntries(new FormData(form)),setup});form.reset();notice('');await load();}
+  try {await api(setup?'setup':'login',{...Object.fromEntries(new FormData(form)),setup});form.reset();accessMode(null);notice('');await load();}
   catch(error){errorText(error);}finally{el('login-button').disabled=false;}
 };
 el('logout').onclick=async()=>{try{await api('logout');location.replace('./admin');}catch(error){errorText(error);}};
