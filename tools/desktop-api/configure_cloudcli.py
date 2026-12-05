@@ -20,7 +20,7 @@ import tempfile
 from desktop_gateway import (CLOUDCLI_CONFIG, CLOUDCLI_MODEL_ID, DEFAULT_CLOUDCLI_MODELS, DEFAULT_CLOUDCLI_PROJECT, CloudCliKeyRejected, GatewayError,
                              cloudcli_config, cloudcli_extended_context, cloudcli_requires_loopback,
                              cloudcli_web_login, cloudcli_web_origin, cloudcli_websocket,
-                             load_cloudcli_config, verify_cloudcli_agent)
+                             load_cloudcli_config, verify_cloudcli_agent, gateway_error_text)
 from host_control_mcp import ToolError, bridge_arguments, call_tool, mac_workspace_path
 
 
@@ -41,13 +41,13 @@ def read_object(path, *, allow_missing=False):
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
         if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
-            raise ValueError('Configuration needs to be a regular file owned by the working account.')
+            raise ValueError('配置必须是工作账号拥有的普通文件。')
         original = stream.read(MAX_SETTINGS_BYTES + 1)
     if len(original) > MAX_SETTINGS_BYTES:
-        raise ValueError('CloudCLI configuration exceeds the supported file size.')
+        raise ValueError('CloudCLI 配置文件超过大小限制。')
     data = json.loads(original)
     if not isinstance(data, dict):
-        raise ValueError('CloudCLI configuration must contain a JSON object.')
+        raise ValueError('CloudCLI 配置必须是 JSON 对象。')
     return original, data
 
 
@@ -58,7 +58,7 @@ def atomic_settings(path, value, expected):
 def atomic_settings_bytes(path, value, expected):
     original, _ = read_object(path, allow_missing=True)
     if original != expected:
-        raise ValueError('Configuration changed during setup. Run the setup again.')
+        raise ValueError('配置在设置期间已变更，请重新设置。')
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
         staged = Path(target.name)
         try:
@@ -273,7 +273,8 @@ def prepare_public_gateway(home, state, options, backup=None):
                 return {'cloudcliKeyRequired': True}
         if config is None:
             project = home/DEFAULT_CLOUDCLI_PROJECT
-            if not project.resolve().is_relative_to(home):
+            resolved = project.resolve()
+            if resolved != home and home not in resolved.parents:
                 raise ValueError('CloudCLI 项目目录必须位于 VPS 工作账户的主目录内。')
             project.mkdir(mode=0o700, parents=True, exist_ok=True)
             config = {'projectPath': str(project), 'port': port, 'models': list(DEFAULT_CLOUDCLI_MODELS)}
@@ -304,7 +305,7 @@ def setup_lock(directory):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     mode = directory.lstat()
     if mode.st_uid != os.getuid() or mode.st_mode & 0o077 or not stat.S_ISDIR(mode.st_mode):
-        raise ValueError('The SafeCode configuration directory needs to be private to the working account.')
+        raise ValueError('SafeCode 配置目录必须仅允许工作账号访问。')
     fd = os.open(directory/'cloudcli-gateway.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'wb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -317,19 +318,19 @@ def configure(args, home, config_path):
     default_project = home/DEFAULT_CLOUDCLI_PROJECT
     project = args.project or default_project
     if not project.is_absolute():
-        raise ValueError('Use an absolute CloudCLI project directory on the VPS.')
+        raise ValueError('请填写 VPS 上 CloudCLI 项目目录的绝对路径。')
     if args.project is None:
         project.mkdir(parents=True, mode=0o700, exist_ok=True)
     project = project.resolve(strict=True)
     if not project.is_dir() or not os.access(project, os.R_OK | os.X_OK):
-        raise ValueError('The CloudCLI project directory must be accessible by the working account.')
+        raise ValueError('工作账号无法访问 CloudCLI 项目目录，请检查权限。')
     roots = list(dict.fromkeys([args.workspace, *args.allow_workspace]))
     if not 1 <= len(roots) <= 16 or any(not mac_workspace_path(root) or len(root) > 512
                                       or any(ord(char) < 32 for char in root) for root in roots):
-        raise ValueError('Use an absolute folder on the Mac, such as /Users/example/Desktop.')
+        raise ValueError('请填写 Mac 文件夹的绝对路径，例如 /Users/example/Desktop。')
     models = list(dict.fromkeys(args.models))
     if not 1 <= args.port <= 65535 or not 1 <= len(models) <= 32 or any(not CLOUDCLI_MODEL_ID.fullmatch(model) or model.endswith('[1m]') for model in models):
-        raise ValueError('Provide valid CloudCLI port and explicit Claude model IDs.')
+        raise ValueError('请填写有效的 CloudCLI 端口和 Claude 模型 ID。')
     previous = old_config.get('hostControl')
     prior_project = old_config.get('projectPath')
     client = select_host(home, args.client_id)
@@ -341,15 +342,15 @@ def configure(args, home, config_path):
         target['allowSshShell'] = True
     if args.device_name:
         if len(args.device_name) > 100 or any(ord(char) < 32 for char in args.device_name):
-            raise ValueError('Use a short device name.')
+            raise ValueError('请缩短设备名称后重试。')
         target['deviceName'] = args.device_name
     for root in roots:
         result = call_tool(client, root, 'list_files', {'path': '.'})
         if not isinstance(result.get('entries'), list):
-            raise ValueError('The existing Mac connection could not read a selected workspace.')
+            raise ValueError('当前 Mac 连接无法读取选中的工作目录，请检查访问权限。')
     key = getpass.getpass('CloudCLI API Key: ').strip() or old_config.get('apiKey', '')
     if not isinstance(key, str) or not re.fullmatch(r'[\x21-\x7e]{16,512}', key):
-        raise ValueError('Enter the CloudCLI API Key generated in CloudCLI settings.')
+        raise ValueError('请填写在 CloudCLI 设置中生成的 API Key。')
     config = {'apiKey': key, 'port': args.port, 'projectPath': str(project), 'models': models, 'hostControl': target}
     if origin:
         config['webOrigin'] = origin
@@ -368,7 +369,7 @@ def configure(args, home, config_path):
     current = servers.get(SERVER_NAME)
     is_old = prior_project == str(project) and isinstance(previous, dict) and current == mcp_entry(previous)
     if current is not None and current != expected and not is_old:
-        raise ValueError('This CloudCLI project already has a different server named safecode_host.')
+        raise ValueError('此项目已有另一项名为 safecode_host 的服务，请检查 CloudCLI 配置。')
     if prior_project and prior_project != str(project) and isinstance(previous, dict):
         prior_servers = project_servers(claude, prior_project)
         if prior_servers.get(SERVER_NAME) == mcp_entry(previous):
@@ -403,7 +404,7 @@ def disable(home, config_path):
             del servers[SERVER_NAME]
             atomic_settings(claude_path, claude, original)
     if read_object(config_path)[0] != original_config:
-        raise ValueError('Gateway configuration changed during setup.')
+        raise ValueError('网关配置在设置期间已变更，请重新读取后再试。')
     config_path.unlink()
 
 
@@ -416,7 +417,7 @@ def desktop_questions(enabled, port, config):
     username = input('CloudCLI web username: ').strip()
     password = getpass.getpass('CloudCLI web password: ')
     if not 0 < len(username) <= 512 or not 0 < len(password) <= 512:
-        raise ValueError('Enter the existing CloudCLI web account credentials.')
+        raise ValueError('请填写已有 CloudCLI 网页账户的登录凭据。')
     credentials = {'username': username, 'password': password}
     cloudcli_web_login(port, credentials)
     return credentials
@@ -424,7 +425,7 @@ def desktop_questions(enabled, port, config):
 
 def set_desktop_tool_approvals(config, enabled, previous=False):
     if enabled is True and not config.get('desktopQuestions'):
-        raise ValueError('Enable the authenticated CloudCLI connection with --desktop-questions first.')
+        raise ValueError('请先使用 --desktop-questions 启用已验证身份的 CloudCLI 连接。')
     if (previous if enabled is None else enabled) and config.get('desktopQuestions'):
         config['desktopToolApprovals'] = True
     else:
@@ -435,7 +436,7 @@ def update_gateway_capabilities(path, args):
     original, config = read_object(path, allow_missing=True)
     port = config.get('port', 3001)
     if original is None or type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError('Configure the CloudCLI gateway before enabling optional capabilities.')
+        raise ValueError('请先配置 CloudCLI 网关，再启用可选功能。')
     if args.long_context_models is not None:
         config['extendedContextModels'] = cloudcli_extended_context(args.long_context_models, config['models'])
     if args.desktop_questions is not None:
@@ -477,11 +478,11 @@ def main():
     parser.add_argument('--model', dest='models', action='append', help='allowed Claude model ID; repeat for several')
     args = parser.parse_args()
     if not os.getuid():
-        parser.error('run this command as the CloudCLI working account')
+        parser.error('请以 CloudCLI 工作账号运行此命令。')
     capabilities_only = (args.desktop_questions is not None or args.desktop_tool_approvals is not None
                          or args.long_context_models is not None) and not (args.workspace or args.models)
     if not args.disable and not capabilities_only and not (args.workspace and args.models):
-        parser.error('--workspace and at least one --model are required')
+        parser.error('请指定 --workspace 和至少一个 --model。')
     home = Path.home()
     config_path = home/'.config/safe-code/cloudcli-gateway.json'
     try:
@@ -495,7 +496,7 @@ def main():
     except (OSError, ValueError, TypeError, KeyError, AttributeError, ToolError, GatewayError) as error:
         # Do not emit JSON decoder input, secrets, paths, or subprocess output.
         expected = type(error) in (ValueError, ToolError) or isinstance(error, GatewayError)
-        parser.exit(1, (str(error) if expected else 'Unable to update the CloudCLI gateway configuration.')+'\n')
+        parser.exit(1, (gateway_error_text(str(error)) if expected else '无法更新 CloudCLI 网关配置，请检查工作账号的配置文件及权限。')+'\n')
     print('CloudCLI backend disabled. Reopen or restart the SafeCode gateway to apply.' if args.disable
           else 'CloudCLI backend configured. Reopen or restart the SafeCode gateway to apply.')
 
@@ -536,7 +537,7 @@ if __name__ == '__main__':
             backup = Path(sys.argv[3]) if len(sys.argv) == 4 else None
             print(json.dumps(prepare_public_gateway(Path.home(), Path(sys.argv[2]), json.load(sys.stdin), backup)))
         except (ValueError, GatewayError) as error:
-            print(json.dumps({'error': str(error)}))
+            print(json.dumps({'error': gateway_error_text(str(error))}))
         except (OSError, KeyError, TypeError, AttributeError):
             print(json.dumps({'error': '无法准备 CloudCLI 网关，请检查工作账户和配置文件的权限。'}))
     else:

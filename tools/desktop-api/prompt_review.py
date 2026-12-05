@@ -61,17 +61,17 @@ def parse_review_result(text, *, translate):
         text = fenced[1]
     data = json.loads(text)
     if not isinstance(data, dict) or data.get('verdict') not in ('allow', *WARNINGS):
-        raise ValueError('Invalid review verdict')
+        raise ValueError('审核结果无效。')
     verdict = data['verdict']
     if translate and verdict == 'allow':
         if not set(data) <= {'verdict', 'english'}:
-            raise ValueError('Unexpected review fields')
+            raise ValueError('审核结果包含无法识别的字段。')
         english = data.get('english')
         if isinstance(english, str) and english.strip() and len(english.encode()) <= MAX_REQUEST:
             return verdict, english
         return verdict, None
     if set(data) != {'verdict'}:
-        raise ValueError('Unexpected review fields')
+        raise ValueError('审核结果包含无法识别的字段。')
     return verdict, None
 
 

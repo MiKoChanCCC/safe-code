@@ -282,7 +282,7 @@ class CloudCLIStreamTests(unittest.TestCase):
 
     def test_unacknowledged_dispatch_still_has_a_startup_timeout(self):
         frames = [(60, None), (119, {'type': 'status', 'message': 'keepalive'}), (121, None)]
-        with self.assertRaisesRegex(gateway.CloudCliError, 'did not confirm a session') as failed:
+        with self.assertRaisesRegex(gateway.CloudCliError, '等待 CloudCLI 确认会话超时') as failed:
             self.consume(frames)
         self.assertEqual(failed.exception.status, 504)
 
@@ -297,7 +297,7 @@ class CloudCLIStreamTests(unittest.TestCase):
         with patch.object(gateway, 'MAX_CLOUDCLI_REPLY', 1024), self.assertRaises(StopIteration):
             self.consume(frames)
         with patch.object(gateway, 'MAX_CLOUDCLI_REPLY', 1), self.assertRaisesRegex(
-                gateway.CloudCliError, 'response size limit'):
+                gateway.CloudCliError, '回复超过网关允许的大小'):
             gateway.CloudCliProgress(None, None).write('ok')
 
     def test_websocket_heartbeats_do_not_confirm_a_new_session(self):
@@ -318,7 +318,7 @@ class CloudCLIStreamTests(unittest.TestCase):
             with self.assertRaises(gateway.CloudCliError) as failed:
                 next(gateway.cloudcli_events(response, progress))
         self.assertEqual(failed.exception.status, 504)
-        self.assertIn('did not confirm a session', str(failed.exception))
+        self.assertIn('等待 CloudCLI 确认会话超时', str(failed.exception))
         self.assertTrue(socket.assert_control_frames)
         self.assertEqual(clock, 120)
 
@@ -346,7 +346,7 @@ class CloudCLIStreamTests(unittest.TestCase):
             self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
             self.assertGreater(clock, 1800)
             review = gateway.CloudCliSocketEvents(Socket(None, frames), CLOUD_SESSION, clock - 1)
-            with self.assertRaisesRegex(gateway.CloudCliError, 'text-only request timed out'):
+            with self.assertRaisesRegex(gateway.CloudCliError, '纯文本请求超时'):
                 next(gateway.cloudcli_events(review, gateway.CloudCliProgress(None, None)))
 
     def test_websocket_waits_for_confirmed_native_queue_before_first_provider_event(self):
@@ -2087,7 +2087,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_public_cloudcli_backend_rejects_unrestricted_direct_listeners(self):
         with patch.object(public_gateway, 'load_cloudcli_config', return_value={**self.config,'hostControl':{'clientId':CLIENT_ID}}):
-            with self.assertRaisesRegex(ValueError, 'shared workstation'):
+            with self.assertRaisesRegex(ValueError, '共享工作站'):
                 public_gateway.PublicServer(self.working_state, {'bind': '0.0.0.0', 'port': 0})
         self.assertFalse(self.cloud.requests)
         self.assertNoNativeFallback()
@@ -2249,7 +2249,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(backend.question_token(), replacement)
             for remaining in (-1, 600):
                 write_token(remaining)
-                with self.assertRaisesRegex(gateway.CloudCliError, 'unavailable or expired'):
+                with self.assertRaisesRegex(gateway.CloudCliError, '凭据缺失或已过期'):
                     backend.question_token()
             write_token(90)
             token_path.chmod(0o644)
@@ -2267,7 +2267,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     'desktopToolApprovals': True}
         self.assertEqual(gateway.cloudcli_config(settings)['desktopQuestions'], settings['desktopQuestions'])
         with patch.object(public_gateway, 'load_cloudcli_config', return_value=gateway.cloudcli_config(settings)):
-            with self.assertRaisesRegex(ValueError, 'Direct CloudCLI'):
+            with self.assertRaisesRegex(ValueError, '直连 CloudCLI'):
                 public_gateway.PublicServer(self.home/'direct', {'bind': '0.0.0.0', 'port': 0})
 
     def test_unconfigured_gateway_refuses_models_and_messages_even_when_an_old_key_is_enabled(self):
@@ -4185,7 +4185,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(edit,(cloned[-1]['transcriptAnchorId'],)*2)
             self.assertEqual(json.loads(native.call_args.args[2]),{'upToAnchorId':tip})
             cloned[0]['content'] = 'An unexpected previous prompt.'
-            with self.assertRaisesRegex(gateway.CloudCliError,'verified Desktop prefix'):
+            with self.assertRaisesRegex(gateway.CloudCliError,'与已核实的原对话不一致'):
                 backend.fork_desktop_branch(branch)
 
     def test_legacy_tail_with_malformed_running_row_is_a_route_conflict(self):
@@ -4274,11 +4274,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 self.assertEqual((source[1], source[6]), (CLOUD_SESSION, old_prompt['transcriptAnchorId']))
                 self.assertEqual(source_reads, 2)
                 history[fork_ids[0]][1]['content'] = 'A different assistant reply.'
-                with self.assertRaisesRegex(gateway.CloudCliError, 'More than one CloudCLI conversation'):
+                with self.assertRaisesRegex(gateway.CloudCliError, '多个 CloudCLI 会话'):
                     backend.desktop_branch_source(db, new_scope, prefix, ())
                 history[fork_ids[0]][1]['content'] = reply['content']
                 history[fork_ids[0]][2]['content'] = 'A different earlier task.'
-                with self.assertRaisesRegex(gateway.CloudCliError, 'More than one CloudCLI conversation'):
+                with self.assertRaisesRegex(gateway.CloudCliError, '多个 CloudCLI 会话'):
                     backend.desktop_branch_source(db, new_scope, prefix, ())
 
     def test_stop_does_not_cancel_a_replacement_run(self):

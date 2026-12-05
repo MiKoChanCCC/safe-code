@@ -1195,6 +1195,18 @@ if sys.stdin.buffer.read(1) == b'\r':
                 server.diagnostic(stage='gateway_validation')
                 self.assertIsNone(handler.diagnostic_result(409, 'invalid_request_error'))
 
+    def test_device_error_preserves_codes_for_current_and_legacy_desktops(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.headers = {'X-SafeCode-Client': 'safecode-desktop'}
+        handler.reply = lambda status, body: (status, body['error'])
+        cases = [(403, 'device_not_allowed', '此 Key 无法使用设备控制。', 'Device control is unavailable for this Key'),
+                 (404, 'unknown_endpoint', '找不到请求的接口。', 'Unknown endpoint')]
+        for status, code, chinese, old in cases:
+            for language, explanation in [('', old), ('zh-CN', chinese)]:
+                handler.headers['Accept-Language'] = language
+                actual, error = handler.device_error(status, chinese, code)
+                self.assertEqual((actual, error['code'], error['message']), (status, code, explanation))
+
     def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
         handler = object.__new__(server.PublicHandler)
         handler.headers = {'X-SafeCode-Diagnostics': '1'}
@@ -1211,6 +1223,8 @@ if sys.stdin.buffer.read(1) == b'\r':
         self.assertEqual(event[0], 'event: error')
         payload = json.loads(event[1].removeprefix('data: '))
         self.assertNotIn('code', payload['error'])
+        self.assertIn('网关未能完成请求（HTTP 503）', payload['error']['message'])
+        self.assertNotIn('private error detail', payload['error']['message'])
         report = payload['safeCodeDiagnostic']
         self.assertEqual(report['gatewayStatus'], 503)
         self.assertEqual([r.getMessage() for r in logs.records], [

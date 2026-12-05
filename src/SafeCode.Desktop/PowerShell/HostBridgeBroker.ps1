@@ -14,9 +14,9 @@ public static class SafeCodeLeaseJob {
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
  public static IntPtr Attach(IntPtr process) {
-  IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw new InvalidOperationException("Cannot create SSH lifetime job");
+  IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw new InvalidOperationException("无法为 SSH 进程创建作业。");
   var limits=new Limits();limits.Basic.Flags=0x2000;int size=Marshal.SizeOf(typeof(Limits));IntPtr memory=Marshal.AllocHGlobal(size);
-  try {Marshal.StructureToPtr(limits,memory,false);if(!SetInformationJobObject(job,9,memory,(uint)size)||!AssignProcessToJobObject(job,process)){CloseHandle(job);throw new InvalidOperationException("Cannot isolate SSH lifetime");}return job;}
+  try {Marshal.StructureToPtr(limits,memory,false);if(!SetInformationJobObject(job,9,memory,(uint)size)||!AssignProcessToJobObject(job,process)){CloseHandle(job);throw new InvalidOperationException("无法隔离 SSH 进程的运行周期。");}return job;}
   finally {Marshal.FreeHGlobal(memory);}
  }
 }

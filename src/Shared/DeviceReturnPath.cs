@@ -83,7 +83,7 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
             ct.ThrowIfCancellationRequested();
             lifetime.ThrowIfCancellationRequested();
             failure=error switch {
-                InvalidOperationException or TimeoutException => error.Message,
+                InvalidOperationException or TimeoutException => SafeCode.Core.UserErrorText.Describe(error),
                 OperationCanceledException => VerificationTimeout,
                 HttpRequestException {HttpRequestError:HttpRequestError.SecureConnectionError} => "与设备网关的 TLS 握手未完成。请先检查网络，若持续失败再核对网关证书。",
                 HttpRequestException => "无法联系设备授权网关，请检查网络和网关证书。",

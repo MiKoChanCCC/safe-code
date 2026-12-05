@@ -54,7 +54,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const enabled=e.target.checked, diagnostics=id.includes('diagnostics');
       consentChanges=consentChanges.then(async()=>{
         try{showPreferences(await native(diagnostics?'diagnostics.consent':'services.consent',{enabled,confirmed:false}));}
-        catch(error){await refreshPreferences();showAppMessage(error.message);}
+        catch(error){await refreshPreferences();showAppMessage(userErrorText(error));}
       });
     };
     function displayUpdate(info){
@@ -68,13 +68,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#services-entry').textContent=available?'发现新版本':'更新与反馈';$('#services-entry').classList.toggle('has-update',available);
       const notice=$('#title-update-notice');notice.hidden=!available;notice.title=available?'发现新版本 '+info.version+'，点击查看更新':'打开更新与反馈';notice.setAttribute('aria-label',notice.title);
     }
-    async function checkUpdate(force=false){$('#check-update').disabled=true;$('#update-status').textContent='正在检查 GitHub…';try{displayUpdate(await native('updates.check',{force}));}catch(e){$('#update-status').textContent='检查失败：'+e.message;}finally{$('#check-update').disabled=false;}}
+    async function checkUpdate(force=false){$('#check-update').disabled=true;$('#update-status').textContent='正在检查 GitHub…';try{displayUpdate(await native('updates.check',{force}));}catch(e){$('#update-status').textContent='检查失败：'+userErrorText(e);}finally{$('#check-update').disabled=false;}}
     $('#check-update').onclick=()=>checkUpdate(true);
     $('#release-page').onclick=()=>{if(update?.page)window.open(update.page,'_blank');};
     window.safeCodeUpdateProgress=(done,total)=>{$('#update-status').textContent='正在下载 '+Math.round(done/total*100)+'%';};
-    $('#download-update').onclick=async()=>{$('#download-update').disabled=true;try{await native('updates.download');$('#update-status').textContent='下载完成，SHA256 校验通过。'+(isMac?'请先安全卸载目录，再打开镜像替换应用。':'安装时会关闭当前客户端。');$('#download-update').hidden=true;$('#install-update').hidden=false;}catch(e){$('#update-status').textContent=e.message;}finally{$('#download-update').disabled=false;}};
-    $('#install-update').onclick=()=>{if(busy){$('#update-status').textContent='请等待当前操作完成后安装更新。';return;}native('updates.install').catch(e=>{$('#update-status').textContent=e.message;});};
-    $('#feedback-form').onsubmit=async e=>{e.preventDefault();$('#feedback-send').disabled=true;try{await native('feedback.send',{message:$('#feedback-message').value});$('#feedback-message').value='';$('#feedback-status').textContent='已提交，谢谢你的反馈。';}catch(e){$('#feedback-status').textContent=e.message;}finally{$('#feedback-send').disabled=!servicePreferences?.serviceAvailable;}};
+    $('#download-update').onclick=async()=>{$('#download-update').disabled=true;try{await native('updates.download');$('#update-status').textContent='下载完成，SHA256 校验通过。'+(isMac?'请先安全卸载目录，再打开镜像替换应用。':'安装时会关闭当前客户端。');$('#download-update').hidden=true;$('#install-update').hidden=false;}catch(e){$('#update-status').textContent=userErrorText(e);}finally{$('#download-update').disabled=false;}};
+    $('#install-update').onclick=()=>{if(busy){$('#update-status').textContent='请等待当前操作完成后安装更新。';return;}native('updates.install').catch(e=>{$('#update-status').textContent=userErrorText(e);});};
+    $('#feedback-form').onsubmit=async e=>{e.preventDefault();$('#feedback-send').disabled=true;try{await native('feedback.send',{message:$('#feedback-message').value});$('#feedback-message').value='';$('#feedback-status').textContent='已提交，谢谢你的反馈。';}catch(e){$('#feedback-status').textContent=userErrorText(e);}finally{$('#feedback-send').disabled=!servicePreferences?.serviceAvailable;}};
 
     if(servicesWindow){
       document.documentElement.classList.add('macos-services-window');
@@ -171,6 +171,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     const originalRenderTasks=renderTasks;renderTasks=function(){originalRenderTasks();syncAdvancedButtons();};
     const ids = ['account','localization','desktop','chrome','input','claude','ssh'];
     window.safeCodeNativeLog = (step,line) => {
+      if (/Traceback \(most recent call last\)|\b\w*(?:Error|Exception):|^\s*(?:E:|ERROR:|fatal:)|no space left on device|permission denied/i.test(line)) {
+        line=userErrorText(line,'当前步骤遇到错误，请查看部署结果。');
+      }
       if(step==='gateway_repair'&&repairing&&repairDialog.open){repairStatus.textContent=line;}
       else if(step==='codex_bridge'&&bridgeBusy){$('#bridge-progress').textContent=line;}
       else if(step==='mount_apply'&&mountSaving){mountProgressText.textContent=line;}
@@ -213,7 +216,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       setMetrics(null);for(const value of $$('.network-top strong'))value.textContent='—';
       setEnvironmentAssessment(null,'未连接');
     }
-    $('#enter-preview').onclick=async()=>{try{await beginPreview();}catch(error){await showAppMessage(error.message);}};
+    $('#enter-preview').onclick=async()=>{try{await beginPreview();}catch(error){await showAppMessage(userErrorText(error));}};
     $('#login-help').onclick=async()=>{if(!window.__safeCodeNativeDialogs)await native('window.resize',{wide:true});$('#login-help-dialog').showModal();};
     $('#login-help-dialog').addEventListener('close',()=>{if(!window.__safeCodeNativeDialogs&&!$('#login-screen').hidden)native('window.resize',{wide:false});});
     function applyServer(server){
@@ -258,7 +261,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function setEnvironmentAssessment(result,message){
       const output=$('#environment-rating-result');
       const complete=Number.isInteger(result?.riskScore)&&result.riskScore>=0&&result.riskScore<=100;
-      output.textContent=complete?result.message+' · '+result.riskScore+'/100':result?.message||message||'暂不可用';
+      output.textContent=complete?result.message+' · '+result.riskScore+'/100':userErrorText(result?.message||message,'暂不可用');
       output.dataset.level=complete?result.level:'unavailable';
       $('.environment-rating').title='在VPS工作用户的Chrome环境检测，每分钟刷新。风险分越低越好，属于非官方估计。'+(result?.username?'\nVPS用户：'+result.username:'')+(result?.signals?.length?'\n'+result.signals.map(s=>s.label+'：'+s.value+'（+'+s.contribution+'）').join('\n'):'');
     }
@@ -392,7 +395,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(result.activeJobs?.length)void resumeJob(result.activeJobs[0]);return result;
       }catch(error){
         if(attempt!==connectionAttempt)return null;
-        connectionReady=false;connectionInFlight=false;lockWorkspace(true);connectionProgress(error.message,true);
+        connectionReady=false;connectionInFlight=false;lockWorkspace(true);connectionProgress(userErrorText(error),true);
         $('#connection-progress-text').focus({preventScroll:true});return null;
       }finally{if(attempt===connectionAttempt)resetLogin();}
     }
@@ -400,7 +403,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       clearTimeout(startupRetryTimer);const attempt=++connectionAttempt;resetHostControl();connectionInFlight=false;
       connectionProgress('正在取消连接…');$('#cancel-connect').disabled=true;
       try{await native('connection.cancel');if(attempt===connectionAttempt)connectionProgress('已取消连接。',true);}
-      catch(error){if(attempt===connectionAttempt)connectionProgress(error.message,true);}
+      catch(error){if(attempt===connectionAttempt)connectionProgress(userErrorText(error),true);}
       finally{$('#cancel-connect').disabled=false;}
     };
     $('#edit-connection').onclick=()=>{
@@ -467,7 +470,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           endServerEntry();sshPort=lastSettings.port||22;$('#ip').value=lastSettings.host;
           $('#username').value=lastSettings.username;$('#password').value='';showScreen('workspace');
         }
-        void showAppMessage(error.message,{title:target?'暂时无法切换服务器':'尚未退出服务器'});
+        void showAppMessage(userErrorText(error),{title:target?'暂时无法切换服务器':'尚未退出服务器'});
         return;
       }finally{
         button.textContent=label;
@@ -485,7 +488,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const password=$('#password').value;
       if(isDeveloperHost(host)){
         if(enteringServer){$('#connection-message').textContent='请填写远程服务器地址。';return;}
-        try{await beginPreview();}catch(error){await showAppMessage(error.message);}return;
+        try{await beginPreview();}catch(error){await showAppMessage(userErrorText(error));}return;
       }
       if(!host||!username){
         $('#connection-message').textContent='请填写 IP 地址和用户名。';
@@ -515,13 +518,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         }
         if(advanced){appendOperationLog('后台安装任务已完成。');advancedOperation.status='安装完成。';}
       }catch(error){
-        if(advanced){appendOperationLog('安装未完成：'+error.message);advancedOperation.status='安装未完成，请查看日志后重试。';}
+        if(advanced){appendOperationLog('安装未完成：'+userErrorText(error));advancedOperation.status='安装未完成，请查看日志后重试。';}
         else{
           if(currentTask>=0){
             states[currentTask]=nativeServer?.statuses?.[ids[currentTask]]?'done':'pending';
-            taskLogs[currentTask]=error.message;
+            taskLogs[currentTask]=userErrorText(error);
           }
-          showAppMessage(error.message);
+          showAppMessage(userErrorText(error));
         }
       }finally{
         if(advanced){advancedOperation.done=true;if(displayedOperation===advancedOperation)$('#operation-log-status').textContent=advancedOperation.status;}
@@ -547,25 +550,25 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         }
       }catch(error){
         states[index]=removal||index===0?previousState:'pending';
-        taskLogs[index]=error.message;
+        taskLogs[index]=userErrorText(error);
         throw error;
       }finally{currentTask=-1;renderTasks();}
     }
-    deployOne=async function(index){if(busy||!connectionReady||!deploymentSettingsReady()||!canDeployTask(index))return;selecting=false;selectedTasks.clear();busy=true;try{await runTask(index);}catch(error){showAppMessage(error.message);}finally{busy=false;renderTasks();}};
+    deployOne=async function(index){if(busy||!connectionReady||!deploymentSettingsReady()||!canDeployTask(index))return;selecting=false;selectedTasks.clear();busy=true;try{await runTask(index);}catch(error){showAppMessage(userErrorText(error));}finally{busy=false;renderTasks();}};
     removeChineseInput=async()=>{
       if(busy||!connectionReady||!inputManaged)return;
       const attempt=connectionAttempt;
       const confirmed=await showAppMessage('将卸载当前工作用户的 SafeCode 中文输入法。中文字体、词库和其他输入法会保留。卸载后请重新登录远程桌面。',{title:'卸载中文输入法',confirm:'卸载',cancel:'取消'});
       if(!confirmed||busy||attempt!==connectionAttempt||!connectionReady||!inputManaged)return;
       busy=true;
-      try{await runTask(ids.indexOf('input'),true);}catch(error){showAppMessage(error.message);}
+      try{await runTask(ids.indexOf('input'),true);}catch(error){showAppMessage(userErrorText(error));}
       finally{busy=false;renderTasks();}
     };
     $('#deploy-all').onclick=async()=>{
       if(busy||!connectionReady||!deploymentSettingsReady())return;if(!selecting){selecting=true;selectedTasks.clear();renderTasks();return;}
       const queue=[...selectedTasks].filter(i=>states[i]!=='done').sort((a,b)=>a-b);if(!queue.length)return;
       selecting=false;selectedTasks.clear();busy=true;
-      try{for(const i of queue)await runTask(i);}catch(error){showAppMessage(error.message);}finally{busy=false;renderTasks();}
+      try{for(const i of queue)await runTask(i);}catch(error){showAppMessage(userErrorText(error));}finally{busy=false;renderTasks();}
     };
     function fillCredentialRows(container,fields){
       container.replaceChildren();
@@ -585,7 +588,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const account=await native('account');
         fillCredentialRows($('#result-body'),[['用户名',account.username],['密码',account.password]]);
         $('#maintenance-result').showModal();
-      }catch(error){showAppMessage(error.message);}
+      }catch(error){showAppMessage(userErrorText(error));}
     };
     if(isMac){
       const button=$('#desktop-credentials');
@@ -598,7 +601,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           const {ip,port,username,password}=await native('desktop.credentials');
           fillCredentialRows(fields,[['公网 IP',ip],['端口',port],['用户名',username],['密码',password]]);
           dialog.showModal();
-        }catch(error){showAppMessage(error.message);}
+        }catch(error){showAppMessage(userErrorText(error));}
         finally{button.disabled=false;}
       };
       dialog.addEventListener('close',()=>fields.replaceChildren());
@@ -616,7 +619,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const caption=card.querySelector('span'), text=caption.textContent;
       card.disabled=true;card.setAttribute('aria-busy','true');caption.textContent='正在连接…';
       try{await action();}
-      catch(e){showAppMessage(e.message);}
+      catch(e){showAppMessage(userErrorText(e));}
       finally{
         card.removeAttribute('aria-busy');card.disabled=false;caption.textContent=text;
         refresh?.();
@@ -656,7 +659,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(busy){if(advancedOperation&&!advancedOperation.done)$('#operation-log-dialog').showModal();else showAppMessage('已有任务正在执行，请等待完成。');return;}
       busy=true;const id=key==='cloud'?'cloud':'mount_install';beginOperation(id,key==='cloud'?'安装 CloudCLI 网页界面':'安装目录挂载组件');renderTasks();syncAdvancedButtons();
       try{applyServer(await native(key==='cloud'?'cloud.install':'mount.install'));appendOperationLog('安装完成，已通过服务器状态检查。');advancedOperation.status='安装完成。';if(displayedOperation===advancedOperation)$('#operation-log-status').textContent=advancedOperation.status;}
-      catch(e){appendOperationLog('安装失败：'+e.message);advancedOperation.status='安装未完成，请查看日志后重试。';if(displayedOperation===advancedOperation)$('#operation-log-status').textContent=advancedOperation.status;$('#'+key+'-state').textContent='安装失败';}
+      catch(e){appendOperationLog('安装失败：'+userErrorText(e));advancedOperation.status='安装未完成，请查看日志后重试。';if(displayedOperation===advancedOperation)$('#operation-log-status').textContent=advancedOperation.status;$('#'+key+'-state').textContent='安装失败';}
       finally{advancedOperation.done=true;busy=false;renderTasks();syncAdvancedButtons();}
     }
     $('#install-cloud').onclick=()=>installAdvanced('cloud');$('#install-mount').onclick=()=>installAdvanced('mount');
@@ -675,7 +678,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(cloudLoginAttempt===attempt){cloudLoginAttempt=null;syncAdvancedButtons();}
       }
     };
-    $('#open-cloud').onclick=()=>native('cloud.open').catch(e=>showAppMessage(e.message));
+    $('#open-cloud').onclick=()=>native('cloud.open').catch(e=>showAppMessage(userErrorText(e)));
     let cloudRemoteUrl=null;
     let cloudRemoteRunning=false;
     function appendCloudRemoteLog(line){
@@ -696,8 +699,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         cloudRemoteUrl=url;
         window.showCloudRemoteSuccess?.(url);
       }catch(err){
-        $('#cloud-remote-log-status').textContent='开放公网访问失败：'+err.message;
-        appendCloudRemoteLog('错误：'+err.message);
+        $('#cloud-remote-log-status').textContent='开放公网访问失败：'+userErrorText(err);
+        appendCloudRemoteLog('错误：'+userErrorText(err));
       }finally{
         cloudRemoteRunning=false;busy=false;renderTasks();
       }
@@ -717,7 +720,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         lastFolderPath=result.path;$('#folder-path').textContent=result.path;$('#folder-up').disabled=result.path===result.parent;$('#folder-up').onclick=()=>listRemote(result.parent);$('#folder-list').replaceChildren();
         for(const dir of result.directories){const button=document.createElement('button');button.textContent=dir.name;button.onclick=()=>listRemote(dir.path);$('#folder-list').append(button);}
         if(!result.directories.length)$('#folder-list').textContent='此目录没有下级文件夹。';$('#folder-confirm').disabled=false;$('#folder-new').disabled=false;appendFolderLog('读取完成：'+result.directories.length+' 个目录。'+(result.truncated?'仅显示前 300 个，可手动填写更具体路径。':''));
-      }catch(e){if(epoch!==folderEpoch)return;$('#folder-list').textContent='';$('#folder-error').textContent=e.message;appendFolderLog('读取未完成，可点击重试或返回上一级。');$('#folder-retry').hidden=false;const current=$('#folder-path').textContent;if(current.startsWith('/')&&current!=='/'){const parent=current.slice(0,current.lastIndexOf('/'))||'/';$('#folder-up').disabled=false;$('#folder-up').onclick=()=>listRemote(parent);}}
+      }catch(e){if(epoch!==folderEpoch)return;$('#folder-list').textContent='';$('#folder-error').textContent=userErrorText(e);appendFolderLog('读取未完成，可点击重试或返回上一级。');$('#folder-retry').hidden=false;const current=$('#folder-path').textContent;if(current.startsWith('/')&&current!=='/'){const parent=current.slice(0,current.lastIndexOf('/'))||'/';$('#folder-up').disabled=false;$('#folder-up').onclick=()=>listRemote(parent);}}
       finally{if(epoch===folderEpoch)clearInterval(folderTimer);}
     }
     let creatingFolder=false;
@@ -728,7 +731,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(!name||name==='.'||name==='..'||/[\\/\x00-\x1f]/.test(name)){$('#create-folder-error').textContent='请输入有效的文件夹名称，不能包含路径分隔符。';return;}
       creatingFolder=true;const button=$('#create-folder-form [type=submit]');const controls=[...$('#create-folder-dialog').querySelectorAll('button,input')];for(const control of controls)control.disabled=true;button.textContent='正在创建…';
       try{const result=await native('folder.create',{path:$('#folder-path').textContent,name});if(selectedRemoteField)selectedRemoteField.value=result.path;$('#create-folder-dialog').close();$('#remote-folder-dialog').close();}
-      catch(error){$('#create-folder-error').textContent=error.message;}
+      catch(error){$('#create-folder-error').textContent=userErrorText(error);}
       finally{creatingFolder=false;for(const control of controls)control.disabled=false;button.textContent='创建并选择';}
     };
     window.safeCodeMountStatus=status=>{
@@ -737,11 +740,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(status.authenticationRequired)$('#update-login-password').classList.add('needs-credentials');else $('#update-login-password').classList.remove('needs-credentials');
       if(status.count)$('#mount-summary').textContent='已挂载 '+status.count+' 个目录，'+(status.state==='connected'?'断线自动恢复。':status.message+'。');
     };
-    $('#mount-guard-status').onclick=()=>native('mount.status.open').catch(error=>showAppMessage(error.message));
+    $('#mount-guard-status').onclick=()=>native('mount.status.open').catch(error=>showAppMessage(userErrorText(error)));
     $('#folder-retry').onclick=()=>listRemote(lastFolderPath);
     $('#remote-folder-dialog').addEventListener('close',()=>{folderEpoch++;clearInterval(folderTimer);native('folder.cancel').catch(()=>{});});
     $('#folder-confirm').onclick=()=>{if(selectedRemoteField)selectedRemoteField.value=$('#folder-path').textContent;$('#remote-folder-dialog').close();};
-    const originalAppendMountPair=appendMountPair;appendMountPair=function(pair){originalAppendMountPair(pair);const row=$('#mount-list').lastElementChild;for(const key of ['local','remote']){const field=row.querySelector('[data-path='+key+']');if(key==='remote'&&nativeServer?.homeDirectory)field.placeholder=nativeServer.homeDirectory+'/workspace/projects';const wrap=document.createElement('span');wrap.className='folder-input';field.replaceWith(wrap);wrap.append(field);const picker=document.createElement('button');picker.type='button';picker.textContent='选择目录';picker.onclick=async()=>{if(key==='local'){try{const selected=await native('pickFolder');if(selected)field.value=selected;}catch(e){showAppMessage(e.message);}}else{selectedRemoteField=field;$('#remote-folder-dialog').showModal();await listRemote();}};wrap.append(picker);}};
+    const originalAppendMountPair=appendMountPair;appendMountPair=function(pair){originalAppendMountPair(pair);const row=$('#mount-list').lastElementChild;for(const key of ['local','remote']){const field=row.querySelector('[data-path='+key+']');if(key==='remote'&&nativeServer?.homeDirectory)field.placeholder=nativeServer.homeDirectory+'/workspace/projects';const wrap=document.createElement('span');wrap.className='folder-input';field.replaceWith(wrap);wrap.append(field);const picker=document.createElement('button');picker.type='button';picker.textContent='选择目录';picker.onclick=async()=>{if(key==='local'){try{const selected=await native('pickFolder');if(selected)field.value=selected;}catch(e){showAppMessage(userErrorText(e));}}else{selectedRemoteField=field;$('#remote-folder-dialog').showModal();await listRemote();}};wrap.append(picker);}};
     const localeForm=$('#localization-form');
     const localeRegion=$('#locale-region');
     localeForm.onsubmit=async event=>{
@@ -756,7 +759,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(saved?.localeRegion!==region)throw new Error('服务器设置未保存，请重试。');
         applyDeploymentSettings(saved);taskLogs[1]='';selectedTasks.delete(1);applyServer(nativeServer);
         $('#localization-dialog').close();
-      }catch(error){if(attempt===connectionAttempt)await showAppMessage(error.message);}
+      }catch(error){if(attempt===connectionAttempt)await showAppMessage(userErrorText(error));}
       finally{localeSaving=false;localeRegion.disabled=false;$('#close-localization').disabled=false;updateLocalePreview();}
     };
     openAccountSettings=async function(){
@@ -764,7 +767,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       try{const draft=await native('account.draft.get',isMac?{interactive:true}:{});if(attempt!==connectionAttempt)return;accountOptions=draft||{};accountDraftPending=!!draft;
         $('#custom-hostname').value=draft?.hostname||nativeServer?.hostname||'safe-workstation';$('#custom-username').value=draft?.username||nativeServer?.username||'workspace';$('#custom-password').type='password';$('#custom-password').value=draft?.password||'';validateWorkPassword();setEye($('#account-settings [data-reveal]'),false);
         $('#account-custom-hint').textContent='工作密码用于工作用户和远程桌面。保存工作用户和本土化设置后即可部署。更换用户名会创建新环境，保留旧项目，需先注销旧桌面并卸载目录，旧 CloudCLI 将停止。';$('#account-settings').showModal();
-      }catch(e){showAppMessage(e.message);}
+      }catch(e){showAppMessage(userErrorText(e));}
     };
     const workPassword=$('#custom-password');
     function validateWorkPassword(){
@@ -792,7 +795,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         accountSettingsSaved=true;accountOptions=draft;accountDraftPending=true;$('#custom-password').value='';$('#account-settings').close();
         taskLogs[0]='参数已保存，等待'+(states[0]==='done'?'更新':'开始部署')+'后应用。';renderTasks();
         if(status?.requiresConfirmation&&deploymentSettingsReady())await deployOne(0);
-      }catch(e){await showAppMessage(e.message);}
+      }catch(e){await showAppMessage(userErrorText(e));}
       finally{accountSaving=false;save.disabled=false;}
     };
     let credentialSaving=false;
@@ -801,7 +804,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       try{const info=await native('connection.info');if(!info)throw new Error('请先登录服务器。');
         $('#credential-target').textContent=info.username+' @ '+info.host+':'+info.port;
         $('#credential-password').value='';$('#credential-password').type='password';setEye($('#credential-form [data-reveal]'),false);$('#credential-error').textContent='';$('#credential-dialog').showModal();$('#credential-password').focus();
-      }catch(error){showAppMessage(error.message);}
+      }catch(error){showAppMessage(userErrorText(error));}
     };
     $('#close-credential').onclick=()=>{if(!credentialSaving)$('#credential-dialog').close();};
     $('#credential-dialog').addEventListener('cancel',event=>{if(credentialSaving)event.preventDefault();});
@@ -817,7 +820,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         window.safeCodeMountStatus(result.mount);$('#credential-dialog').close();
         void refreshPublicGateway();
         await showAppMessage(result.mount.authenticationRequired?'新密码已验证；挂载仍需处理，请查看挂载守护状态。':'新密码已验证，登录信息已更新。'+(result.mount.count?'挂载状态：'+result.mount.message+'。':''),{title:'登录密码已更新'});
-      }catch(error){$('#credential-error').textContent=error.message+' 原挂载和缓存已保留，可重新输入密码。';}
+      }catch(error){$('#credential-error').textContent=userErrorText(error)+' 原挂载和缓存已保留，可重新输入密码。';}
       finally{credentialSaving=false;busy=false;for(const control of controls)control.disabled=false;renderTasks();}
     };
     if(isMac){
@@ -833,7 +836,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           $('#rdp-fullscreen').checked=!!value.fullscreen;
         }
         $('#resolution-dialog').showModal();
-      }catch(error){showAppMessage(error.message);}
+      }catch(error){showAppMessage(userErrorText(error));}
     };
     $('#resolution-form').onsubmit=async event=>{
       event.preventDefault();
@@ -844,7 +847,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const result=await native('desktop.resolution.save',settings);
         $('#resolution-dialog').close();
         if(result.deferred>0)showAppMessage(isMac?'已保存，下次打开远程桌面时生效。':'窗口大小已调整。当前服务器未接受在线分辨率切换，新像素分辨率将在下次打开桌面时使用。');
-      }catch(error){showAppMessage(error.message);}
+      }catch(error){showAppMessage(userErrorText(error));}
     };
     function fillSavedLogin(saved){
       if(!saved||enteringServer||!$('#workspace-screen').hidden)return;
@@ -874,10 +877,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         restore.hidden=true;
         const saved=await native('gateways.resume-settings');
         if(saved&&!$('#login-screen').hidden&&!connectionInFlight)await connect(saved,true);
-      }catch(error){await showAppMessage(error.message);}
+      }catch(error){await showAppMessage(userErrorText(error));}
       finally{restore.disabled=false;}
     };
-    $('#mount-settings').onclick=async()=>{try{mountPairs=await native('mount.settings');$('#mount-list').replaceChildren();(mountPairs.length?mountPairs:[{local:'',remote:''}]).forEach(appendMountPair);$('#mount-dialog').showModal();}catch(e){showAppMessage(e.message);}};
+    $('#mount-settings').onclick=async()=>{try{mountPairs=await native('mount.settings');$('#mount-list').replaceChildren();(mountPairs.length?mountPairs:[{local:'',remote:''}]).forEach(appendMountPair);$('#mount-dialog').showModal();}catch(e){showAppMessage(userErrorText(e));}};
     let mountSaving=false;
     const mountProgress=document.createElement('div');mountProgress.className='connection-progress';mountProgress.hidden=true;mountProgress.setAttribute('role','status');mountProgress.setAttribute('aria-live','polite');
     const mountSpinner=document.createElement('span');mountSpinner.className='connection-spinner';mountSpinner.setAttribute('aria-hidden','true');
@@ -889,7 +892,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       mountSaving=true;busy=true;const form=$('#mount-form'),button=form.querySelector('[type="submit"]');const controls=[...form.querySelectorAll('button,input'),$('#close-mount')].map(control=>[control,control.disabled]);
       for(const [control] of controls)control.disabled=true;form.setAttribute('aria-busy','true');button.textContent='正在挂载…';mountProgress.hidden=false;mountProgressText.textContent=mappings.length?'正在建立文件通道并检查目录…':'正在同步并卸载目录…';mountElapsed.textContent='已用时 0 秒';
       const started=Date.now();const timer=setInterval(()=>{mountElapsed.textContent='已用时 '+Math.floor((Date.now()-started)/1000)+' 秒';},1000);renderTasks();
-      try{const result=await native('mount.apply',{mappings});mountPairs=mappings;$('#mount-summary').textContent=mappings.length?'已挂载 '+mappings.length+' 组目录。':'已卸载所有目录。';$('#mount-dialog').close();if(result?.cloudWarning)showAppMessage(result.cloudWarning);}catch(error){showAppMessage(error.message);}
+      try{const result=await native('mount.apply',{mappings});mountPairs=mappings;$('#mount-summary').textContent=mappings.length?'已挂载 '+mappings.length+' 组目录。':'已卸载所有目录。';$('#mount-dialog').close();if(result?.cloudWarning)showAppMessage(userErrorText(result.cloudWarning));}catch(error){showAppMessage(userErrorText(error));}
       finally{clearInterval(timer);mountSaving=false;busy=false;mountProgress.hidden=true;form.removeAttribute('aria-busy');for(const [control,disabled] of controls)control.disabled=disabled;button.textContent='保存设置';renderTasks();}
     };
     function renderGatewayBadge(id,name,enabled){const badge=$('#'+id);badge.textContent=name+'网关'+(enabled?'已启用':'未启用');badge.classList.toggle('inactive',!enabled);}
@@ -935,17 +938,17 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       event.preventDefault();if(bridgeBusy||!$('#bridge-consent').checked||!$('#bridge-form').reportValidity())return;
       bridgeBusy=true;renderClaudeBridge();$('#bridge-progress').textContent='正在校验第三方组件、准备专用 SSH 授权并启动本机接口…';
       try{bridgeStatus=await native('bridge.start',{port:Number($('#bridge-port').value),model:$('#bridge-model').value.trim().toLowerCase(),writable:$('#bridge-write').checked,thirdPartyAccepted:true});$('#bridge-progress').textContent=bridgeStatus.message+'。可复制配置与本机密钥到 CC Switch；模型调用尚未自动测试。';}
-      catch(error){$('#bridge-consent').checked=false;$('#bridge-progress').textContent=error.message;}
+      catch(error){$('#bridge-consent').checked=false;$('#bridge-progress').textContent=userErrorText(error);}
       finally{bridgeBusy=false;renderClaudeBridge();}
     };
     $('#bridge-stop').onclick=async()=>{
       if(bridgeBusy)return;bridgeBusy=true;renderClaudeBridge();$('#bridge-progress').textContent='正在关闭本机接口并撤销专用授权，尝试取消本机发起的远端任务…';
       try{bridgeStatus=await native('bridge.stop');$('#bridge-consent').checked=false;$('#bridge-progress').textContent=bridgeStatus.cleanupPending?'本机接口已停止，远端清理尚未确认，可恢复连接后重试。':'适配器已停止，专用授权已移除。';}
-      catch(error){$('#bridge-progress').textContent=error.message;}
+      catch(error){$('#bridge-progress').textContent=userErrorText(error);}
       finally{bridgeBusy=false;renderClaudeBridge();}
     };
-    $('#bridge-copy-config').onclick=async()=>{try{await native('bridge.copy-config');$('#bridge-progress').textContent='供应商配置已复制，不包含密钥。请在 CC Switch 中新增 Codex 供应商。';}catch(error){$('#bridge-progress').textContent=error.message;}};
-    $('#bridge-copy-key').onclick=async()=>{try{await native('bridge.copy-key');$('#bridge-progress').textContent='本机适配器密钥已复制。只填写到本机 CC Switch/Codex，勿发给他人。';}catch(error){$('#bridge-progress').textContent=error.message;}};
+    $('#bridge-copy-config').onclick=async()=>{try{await native('bridge.copy-config');$('#bridge-progress').textContent='供应商配置已复制，不包含密钥。请在 CC Switch 中新增 Codex 供应商。';}catch(error){$('#bridge-progress').textContent=userErrorText(error);}};
+    $('#bridge-copy-key').onclick=async()=>{try{await native('bridge.copy-key');$('#bridge-progress').textContent='本机适配器密钥已复制。只填写到本机 CC Switch/Codex，勿发给他人。';}catch(error){$('#bridge-progress').textContent=userErrorText(error);}};
     setInterval(()=>{if(!$('#workspace-screen').hidden)pollClaudeBridge();},4000);
 
     function connectionLabel(){
@@ -1076,7 +1079,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           const status=await readPublicGatewayStatus();
           if(attempt===connectionAttempt)renderPublicGatewayStatus(status);
         }catch(error){
-          if(attempt===connectionAttempt)renderPublicGatewayStatus(null,error.message);
+          if(attempt===connectionAttempt)renderPublicGatewayStatus(null,userErrorText(error));
         }finally{
           if(attempt===connectionAttempt){
             publicGatewayLoading=false;
@@ -1233,7 +1236,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           void showCloudCliLogin(status.cloudcliLogin,{repaired:true,needsSetup:status.cloudcliNeedsSetup,
             showIf:()=>attempt===connectionAttempt&&connectionReady});
       }catch(error){
-        if(attempt===connectionAttempt)repairStatus.textContent=error.message;
+        if(attempt===connectionAttempt)repairStatus.textContent=userErrorText(error);
       }finally{
         setRepairBusy(false);
         if(attempt===connectionAttempt){
@@ -1247,7 +1250,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const attempt=connectionAttempt;
       if(!publicGatewayOperation)native('cloud.open').catch(error=>{
         if(attempt!==connectionAttempt)return;
-        publicGatewayError={message:error.message};renderDesktopAccess();
+        publicGatewayError={message:userErrorText(error)};renderDesktopAccess();
       });
     };
     $('#safe-code-api-form').onsubmit=async event=>{
@@ -1320,7 +1323,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(error){
         if(attempt===connectionAttempt){
           publicGatewayReachable=false;
-          publicGatewayError={action:updating?'update':'enable',message:error.message+(publicGatewayNeedsCloudKey?'':updating?' 检查连接后重试更新。':' 检查连接后，点击「启用」重试。')};
+          publicGatewayError={action:updating?'update':'enable',message:userErrorText(error)+(publicGatewayNeedsCloudKey?'':updating?' 检查连接后重试更新。':' 检查连接后，点击「启用」重试。')};
         }
       }finally{
         if(attempt===connectionAttempt){
@@ -1342,7 +1345,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         });
         if(attempt===connectionAttempt)publicGatewayDialog.close();
       }catch(error){
-        if(attempt===connectionAttempt)publicGatewayError={action:'manage',message:error.message};
+        if(attempt===connectionAttempt)publicGatewayError={action:'manage',message:userErrorText(error)};
       }finally{
         if(attempt===connectionAttempt){
           setPublicGatewayOperation('');
@@ -1358,7 +1361,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(result?.installationRequired)await showAppMessage(result.message);
         else if(progress)progress.textContent=result;
       }
-      catch(error){if(progress)progress.textContent=error.message;else showAppMessage(error.message);}
+      catch(error){if(progress)progress.textContent=userErrorText(error);else showAppMessage(userErrorText(error));}
       finally{openingClients.delete(button);onSettled();}
     }
     const keyDialog=$('#desktop-key-dialog'), keyInput=$('#desktop-key-input'), keyProgress=$('#desktop-key-progress');
@@ -1459,7 +1462,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         usageSnapshot=null;$('#api-models').replaceChildren();apiTable.hidden=true;
         apiUsage.hidden=false;apiUsage.textContent='列表已清空，模型再次产生用量时会显示累计值。';
       }catch(error){
-        if(request===apiRequest){apiUsage.hidden=false;apiUsage.textContent=error.message;}
+        if(request===apiRequest){apiUsage.hidden=false;apiUsage.textContent=userErrorText(error);}
       }finally{
         if(request===apiRequest){apiFetching=false;renderApi();}
       }
@@ -1496,7 +1499,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           : '已启用 Claude Desktop 的简体中文菜单。';
         await showAppMessage(result + ' 下次打开 Claude Desktop 时生效。', {title});
       } catch (error) {
-        await showAppMessage(error.message, {title});
+        await showAppMessage(userErrorText(error), {title});
       } finally {
         languageButton.disabled = false;
         if (!apiScreen.hidden) languageButton.focus();
@@ -1555,7 +1558,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
             if(libraryBusy||!await showAppMessage('从本机移除「'+entry.name+'」？',{confirm:'移除',cancel:'取消'}))return;
             lockLibrary(true);
             try{await native('desktopKey.forget',{id:entry.id});await loadKeyList();}
-            catch(error){keyMessage.textContent=error.message;}
+            catch(error){keyMessage.textContent=userErrorText(error);}
             finally{lockLibrary(false);}
           };
           actions.append(forget);
@@ -1570,12 +1573,12 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(keyBusy||libraryBusy)return;
       keyForm.hidden=true;keyForm.reset();keyMessage.textContent='';keyList.replaceChildren();
       keyListDialog.showModal();keyListDialog.scrollTop=0;
-      try{await loadKeyList();}catch(error){keyMessage.textContent=error.message;}
+      try{await loadKeyList();}catch(error){keyMessage.textContent=userErrorText(error);}
     }
     async function finishKeySwitch(){
       switchPending=false;keyListDialog.close();showApiAccess();
       try{const result=await native('claudeDesktop.reopen');if(result?.installationRequired)await showAppMessage(result.message);}
-      catch(error){await showAppMessage('已切换 Key。'+error.message);}
+      catch(error){await showAppMessage('已切换 Key。'+userErrorText(error));}
     }
     async function refreshSwitchState(){
       keyState=await native('desktopKey.status');
@@ -1594,7 +1597,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const id=await native('desktopKey.websiteTrial',{code});
         await openKeyList();
         await switchSavedKey({id,name:'群内试用'});
-      }catch(error){await showAppMessage(error.message);}
+      }catch(error){await showAppMessage(userErrorText(error));}
       finally{websiteTrialBusy=false;}
     };
     async function switchSavedKey(entry){
@@ -1606,10 +1609,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           switchPending=true;keyDeviceSetup=result;openHostControl();return;
         }
         keyState=result;
-        if(!keyState.running)throw new Error(keyState.error||'接入未启动。');
+        if(!keyState.running)throw new Error(userErrorText(keyState.error,'接入未启动。'));
         await finishKeySwitch();
       }catch(error){
-        keyMessage.textContent=error.message;
+        keyMessage.textContent=userErrorText(error);
         try{await refreshSwitchState();}catch{}
       }finally{lockLibrary(false);}
     }
@@ -1629,7 +1632,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         else await native('desktopKey.save',{name,key:$('#key-code').value.trim()});
         keyForm.reset();keyForm.hidden=true;keyMessage.textContent='';
         await loadKeyList();
-      }catch(error){keyMessage.textContent=error.message;}
+      }catch(error){keyMessage.textContent=userErrorText(error);}
       finally{lockLibrary(false);}
     };
     const legacyEntry = $('#legacy-history-entry'), legacyDialog = $('#legacy-history-dialog');
@@ -1647,7 +1650,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         legacyListing = listing;
         legacyEntry.hidden = !listing?.sessions?.length;
       } catch (error) {
-        if (request === legacyRequest && legacyDialog.open) legacyStatus.textContent = error.message;
+        if (request === legacyRequest && legacyDialog.open) legacyStatus.textContent = userErrorText(error);
       }
     }
 
@@ -1689,7 +1692,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         legacyStatus.textContent = '已恢复 ' + result.restored + ' 个。' +
           (result.skipped ? '另有 ' + result.skipped + ' 个已存在或暂时无法读取。' : '') +
           (result.restored ? '重新打开 Claude Desktop 后可查看。' : '');
-      } catch (error) { legacyStatus.textContent = error.message; }
+      } catch (error) { legacyStatus.textContent = userErrorText(error); }
       finally {
         await readLegacyHistory();
         renderLegacyList();
@@ -1719,8 +1722,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     document.addEventListener('visibilitychange',refreshDesktopConnection);
     function describeKey(op,args){
       const target=keyState.deviceAlias?'\n工具目标：已授权的本机设备 '+keyState.deviceAlias:'';
-      if(keyState.unbindPending)return keyState.error;
-      if(keyState.error)return (keyState.configured?'已保存 Key，暂未恢复接入。\n':'')+keyState.error;
+      if(keyState.unbindPending)return userErrorText(keyState.error);
+      if(keyState.error)return (keyState.configured?'已保存 Key，暂未恢复接入。\n':'')+userErrorText(keyState.error);
       if(keyState.running){
         const authorization=keyState.missingWebAccount===true?'\n'+$('#api-web-account-warning').textContent:'';
         if(op==='refreshModels')return '模型列表已更新。'+authorization+'\n请完全退出并重新打开 Claude Desktop。';
@@ -1774,7 +1777,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(op==='enable'&&keyState.running)showApiAccess();
         if(op==='disable'&&!keyState.unbindPending&&!apiScreen.hidden){keyDialog.close();closeApiAccess();}
       }catch(error){
-        keyProgress.textContent=error.message;
+        keyProgress.textContent=userErrorText(error);
       }finally{keyBusy=false;renderKey();if(keyDialog.open)void readLegacyHistory();}
     }
     for(const id of ['desktop-key-login','desktop-key-settings','desktop-key-workspace']){
@@ -1891,7 +1894,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       try{
         await readHostControl(attempt);
         if(isHostSetupCurrent(attempt)&&!hostDialog.open&&!hostBusy)openHostControl();
-      }catch(error){if(attempt===connectionAttempt)await showAppMessage(error.message);}
+      }catch(error){if(attempt===connectionAttempt)await showAppMessage(userErrorText(error));}
     };
     $('#host-close').onclick=()=>{if(!hostBusy)hostDialog.close();};
     hostDialog.addEventListener('cancel',event=>{if(hostBusy)event.preventDefault();});
@@ -1923,7 +1926,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(keyState.running){if(switchPending)await finishKeySwitch();else showApiAccess();}
         }catch(error){
           $('#host-risk').checked=false;
-          $('#host-progress').textContent=error.message;
+          $('#host-progress').textContent=userErrorText(error);
           if(switchPending)try{await refreshSwitchState();}catch{}
         }finally{hostBusy=false;renderHostControl();}
         return;
@@ -1937,7 +1940,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         renderHostControl(status);
         $('#host-progress').textContent=hostVerified(status)?'部署完成，已通过实际 SSH 登录验证。复制下方命令发给服务器上的 AI。':(status?.message||'正在验证本机远程控制。');
       }
-      catch(error){if(attempt===connectionAttempt){$('#host-risk').checked=false;$('#host-progress').textContent=error.message;}}
+      catch(error){if(attempt===connectionAttempt){$('#host-risk').checked=false;$('#host-progress').textContent=userErrorText(error);}}
       finally{hostBusy=false;renderHostControl();}
     };
     $('#host-disable').onclick=async()=>{
@@ -1948,10 +1951,10 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(attempt!==connectionAttempt)return;
         renderHostControl(status);$('#host-risk').checked=false;$('#host-progress').textContent='本机远程控制已停用。';
       }
-      catch(error){if(attempt===connectionAttempt)$('#host-progress').textContent=error.message;}
+      catch(error){if(attempt===connectionAttempt)$('#host-progress').textContent=userErrorText(error);}
       finally{hostBusy=false;renderHostControl();}
     };
-    $('#host-copy').onclick=async()=>{if(!hostStatus?.command)return;try{await native('copy',{text:hostStatus.command});$('#host-progress').textContent='命令已复制。请发给当前服务器上的 AI。';}catch(error){$('#host-progress').textContent=error.message;}};
+    $('#host-copy').onclick=async()=>{if(!hostStatus?.command)return;try{await native('copy',{text:hostStatus.command});$('#host-progress').textContent='命令已复制。请发给当前服务器上的 AI。';}catch(error){$('#host-progress').textContent=userErrorText(error);}};
     setInterval(()=>{if(!$('#workspace-screen').hidden)pollHostControl();},2000);
     let ipSaving=false;
     const ipProgress=document.createElement('div');ipProgress.className='connection-progress';ipProgress.hidden=true;ipProgress.setAttribute('role','status');ipProgress.setAttribute('aria-live','polite');
@@ -1985,7 +1988,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(lastSettings)lastSettings.host=ingressIp;
         applyServer(result);serverConnection={ingressIp,egressIp:result.observedEgressIp||''};$('#server-ingress').textContent=serverConnection.ingressIp;$('#server-address').textContent=serverConnection.egressIp||'待确认';
         $('#ip-policy-dialog').close();void queryIpInfo(serverConnection.egressIp);
-      }catch(error){$('#ip-policy-hint').textContent='设置未完成，填写内容已保留。请查看错误，确认当前状态后重试。';showAppMessage(error.message);}
+      }catch(error){$('#ip-policy-hint').textContent='设置未完成，填写内容已保留。请查看错误，确认当前状态后重试。';showAppMessage(userErrorText(error));}
       finally{clearInterval(timer);ipSaving=false;busy=false;ipProgress.hidden=true;form.removeAttribute('aria-busy');for(const [control,disabled] of controls)control.disabled=disabled;button.textContent='保存设置';renderTasks();}
     };
     const originalNativeLog=window.safeCodeNativeLog;window.safeCodeNativeLog=function(step,line){if(ipSaving&&step==='ip_policy')ipProgressText.textContent=line;originalNativeLog?.(step,line);};
@@ -2047,7 +2050,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         server.socksEgress=status;
         if(status?.enabled)updateSocksCard(status);
         $('#socks-status').textContent=socksStatusText();
-      }catch(error){$('#socks-status').textContent=error.message;}
+      }catch(error){$('#socks-status').textContent=userErrorText(error);}
       finally{socksReading=false;renderSocks();}
     };
     socksDialog.addEventListener('cancel',event=>{if(socksBusy)event.preventDefault();});
@@ -2062,7 +2065,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       busy=socksBusy=true;$('#socks-status').textContent=message;
       renderSocks();renderTasks();
       try{await action();}
-      catch(error){$('#socks-status').textContent=error.message;}
+      catch(error){$('#socks-status').textContent=userErrorText(error);}
       finally{busy=socksBusy=false;renderSocks();renderTasks();}
     }
     $('#socks-test').onclick=()=>runSocksOperation('正在从服务器检测 TCP 和 UDP 转发…',async()=>{
@@ -2134,7 +2137,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       if(attempt===connectionAttempt&&settings&&!$('#login-screen').hidden&&!connectionInFlight)await connect(settings,true);
     }).catch(()=>{});
     for(const button of document.querySelectorAll('[data-open-services]')){
-      if(isMac)button.onclick=()=>native('services.open').catch(error=>showAppMessage(error.message));
+      if(isMac)button.onclick=()=>native('services.open').catch(error=>showAppMessage(userErrorText(error)));
       else button.addEventListener('click',refreshPreferences);
     }
     // 版本查询与统计授权相互独立，验收模式不调用外部服务。

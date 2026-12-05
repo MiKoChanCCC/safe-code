@@ -90,10 +90,10 @@ def read_text(root, args):
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_TEXT:
-                return {'error': 'This tool only reads regular text files up to 64 KiB.'}
+                return {'error': '仅支持读取不超过 64 KiB 的普通文本文件。'}
             data = stream.read(MAX_TEXT + 1)
             if len(data) > MAX_TEXT:
-                return {'error': 'This tool only reads regular text files up to 64 KiB.'}
+                return {'error': '仅支持读取不超过 64 KiB 的普通文本文件。'}
             return {'text': data.decode('utf-8')}
     finally:
         os.close(parent)
@@ -106,7 +106,7 @@ def create_text(root, args):
     try:
         data = args['text'].encode('utf-8')
         if len(data) > MAX_TEXT:
-            return {'error': 'This tool only creates text files up to 64 KiB.'}
+            return {'error': '仅支持创建不超过 64 KiB 的文本文件。'}
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, 'wb') as stream:
@@ -128,13 +128,13 @@ def move_path(root, args):
         try:
             info = os.stat(source, dir_fd=source_dir, follow_symlinks=False)
             if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                return {'error': 'Only regular files and directories can be moved.'}
+                return {'error': '只能移动普通文件和目录。'}
             # macOS RENAME_EXCL atomically refuses to replace an existing name.
             rename = ctypes.CDLL(None, use_errno=True).renameatx_np
             rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
             rename.restype = ctypes.c_int
             if rename(source_dir, os.fsencode(source), target_dir, os.fsencode(target), 0x00000004):
-                raise OSError(ctypes.get_errno(), 'Exclusive move failed')
+                raise OSError(ctypes.get_errno(), '移动失败，目标未覆盖。')
             return {'moved': True}
         finally:
             os.close(target_dir)
@@ -179,10 +179,10 @@ def desktop_workspace(session):
 
 def request():
     if sys.platform != 'darwin':
-        return {'error': 'These tools require an authorized Mac.'}
+        return {'error': '请先在 Mac 上授权本机控制。'}
     payload = sys.stdin.buffer.read(MAX_FRAME + 1)
     if len(payload) > MAX_FRAME:
-        return {'error': 'Tool request is too large.'}
+        return {'error': '工具请求超过大小限制。'}
     call = json.loads(payload)
     if call['name'] == 'desktop_workspace':
         return desktop_workspace(call['session'])
@@ -206,19 +206,19 @@ def request():
 try:
     result = request()
 except UnicodeError:
-    result = {'error': 'The file is not valid UTF-8 text.'}
+    result = {'error': '文件不是有效的 UTF-8 文本。'}
 except OSError as error:
     result = {'error': {
-        errno.ENOENT: 'The workspace or requested path does not exist.',
-        errno.EACCES: 'The Mac account cannot access this workspace or path.',
-        errno.EPERM: 'The Mac account cannot access this workspace or path.',
-        errno.EEXIST: 'The destination already exists.',
-        errno.ELOOP: 'Symlinks are unavailable in this workspace.',
-        errno.ENOTDIR: 'A path component is a symlink or is not a directory.',
-        errno.EXDEV: 'This move crosses filesystems.',
-    }.get(error.errno, 'The Mac could not complete the file operation.')}
+        errno.ENOENT: '工作目录或请求的路径不存在。',
+        errno.EACCES: '当前 Mac 账号无权访问此工作目录或路径。',
+        errno.EPERM: '当前 Mac 账号无权访问此工作目录或路径。',
+        errno.EEXIST: '目标已存在。',
+        errno.ELOOP: '此工作目录不允许使用符号链接。',
+        errno.ENOTDIR: '路径中包含符号链接或非目录项。',
+        errno.EXDEV: '无法跨文件系统移动。',
+    }.get(error.errno, 'Mac 未能完成文件操作。')}
 except (KeyError, TypeError, ValueError):
-    result = {'error': 'Use a relative path inside the selected workspace.'}
+    result = {'error': '请使用所选工作目录内的相对路径。'}
 print(json.dumps(result))
 '''
 
@@ -264,7 +264,7 @@ def private_path(path, file_type):
 
 def bridge_arguments(client_id):
     if not re.fullmatch('[a-f0-9]{20}', client_id):
-        raise ToolError('Invalid SafeCode host control identifier.')
+        raise ToolError('SafeCode 本机控制标识无效。')
     home = Path.home().resolve()
     directory = home / '.ssh/safe-code-host' / client_id
     config = directory / 'config'
@@ -297,7 +297,7 @@ def bridge_arguments(client_id):
                 or not re.fullmatch(re.escape(alias) + r' ssh-ed25519 [A-Za-z0-9+/=]+\n?', pin)):
             raise ValueError()
     except (KeyError, OSError, ValueError):
-        raise ToolError('Enable or reconnect SafeCode 本机远程控制 on the selected Mac.') from None
+        raise ToolError('请在所选 Mac 上启用或重新连接 SafeCode 本机远程控制。') from None
     # Use only validated fields from SafeCode's connection. Do not run directives
     # from an SSH config or use a connection agent, inherited proxy, or fallback.
     return [
@@ -326,7 +326,7 @@ def exchange_ssh(args, body, *, timeout=SSH_TIMEOUT):
                 while channels.get_map():
                     wait = deadline - time.monotonic()
                     if wait <= 0:
-                        raise ToolError('The Mac file tool timed out.')
+                        raise ToolError('Mac 文件工具响应超时，请检查连接后重试。')
                     for key, event in channels.select(wait):
                         pipe = key.fileobj
                         if event == selectors.EVENT_WRITE:
@@ -340,9 +340,9 @@ def exchange_ssh(args, body, *, timeout=SSH_TIMEOUT):
                                 channels.unregister(pipe)
                             output.extend(data)
                             if len(output) > MAX_FRAME:
-                                raise ToolError('The Mac file tool response is too large.')
+                                raise ToolError('Mac 文件工具的响应超过大小限制。')
             if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                raise ToolError('The Mac file tool could not run. Check SafeCode 本机远程控制 and Python 3 on the Mac.')
+                raise ToolError('Mac 文件工具未能运行，请检查本机远程控制和 Python 3。')
             result = json.loads(output)
             if not isinstance(result, dict):
                 raise ValueError()
@@ -355,20 +355,20 @@ def exchange_ssh(args, body, *, timeout=SSH_TIMEOUT):
 def call_tool(client_id, workspace, name, arguments):
     tool = TOOL_DEFINITIONS.get(name) if isinstance(name, str) else None
     if not tool or not isinstance(arguments, dict) or arguments.keys() != tool[1].keys():
-        raise ToolError('Invalid Mac file tool arguments.')
+        raise ToolError('Mac 文件工具参数无效。')
     for key, val in arguments.items():
         limit = MAX_TEXT if key == 'text' else 4096
         if not isinstance(val, str) or len(val.encode('utf-8')) > limit:
-            raise ToolError('Invalid or oversized Mac file tool argument.')
+            raise ToolError('Mac 文件工具参数无效或超过大小限制。')
     body = json.dumps({'name': name, 'workspace': workspace, 'arguments': arguments}).encode()
     if len(body) > MAX_FRAME:
-        raise ToolError('The Mac file tool request is too large.')
+        raise ToolError('Mac 文件工具的请求超过大小限制。')
     try:
         return exchange_ssh(bridge_arguments(client_id), body)
     except subprocess.TimeoutExpired:
-        raise ToolError('The Mac file tool timed out.') from None
+        raise ToolError('Mac 文件工具响应超时，请检查连接后重试。') from None
     except (OSError, ValueError):
-        raise ToolError('The Mac file tool could not run. Check SafeCode 本机远程控制 and Python 3 on the Mac.') from None
+        raise ToolError('Mac 文件工具未能运行，请检查本机远程控制和 Python 3。') from None
 
 
 def mac_workspace_path(value):
@@ -391,7 +391,7 @@ def managed_workspace_allowed(client_id, workspace):
         host = json.loads(data)['hostControl']
         roots = host.get('projectWorkspaces', [host['workspace']])
         return (host['clientId'] == client_id and isinstance(roots, list) and mac_workspace_path(workspace)
-                and any(mac_workspace_path(root) and Path(workspace).is_relative_to(root) for root in roots))
+                and any(mac_workspace_path(root) and (workspace == root or Path(root) in Path(workspace).parents) for root in roots))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
 
@@ -400,7 +400,7 @@ def dispatch(request, client_id, workspace, *, managed_project=False):
     method = request.get('method')
     params = request.get('params') or {}
     if not isinstance(params, dict):
-        raise ToolError('Invalid request parameters.')
+        raise ToolError('请求参数无效。')
     if method == 'initialize':
         version = params.get('protocolVersion')
         return {
@@ -419,15 +419,15 @@ def dispatch(request, client_id, workspace, *, managed_project=False):
     if method == 'tools/call':
         try:
             if managed_project and not managed_workspace_allowed(client_id, workspace):
-                raise ToolError('The SafeCode workspace authorization for this project is no longer active.')
+                raise ToolError('此项目的工作目录授权已失效，请重新授权。')
             result = call_tool(client_id, workspace, params.get('name'), params.get('arguments'))
         except (ToolError, UnicodeError) as error:
-            result = {'error': str(error) if isinstance(error, ToolError) else 'The tool request is not valid UTF-8.'}
+            result = {'error': str(error) if isinstance(error, ToolError) else '工具请求不是有效的 UTF-8 文本。'}
         if 'error' in result:
             return {'isError': True, 'content': [{'type': 'text', 'text': result['error']}]}
         text = result.get('text') if params.get('name') == 'read_text_file' else json.dumps(result, ensure_ascii=False)
         if not isinstance(text, str):
-            return {'isError': True, 'content': [{'type': 'text', 'text': 'Invalid Mac file tool response.'}]}
+            return {'isError': True, 'content': [{'type': 'text', 'text': 'Mac 文件工具返回的响应无效。'}]}
         return {'content': [{'type': 'text', 'text': text}]}
     raise NotImplementedError()
 
@@ -442,18 +442,18 @@ def serve(client_id, workspace, *, managed_project=False):
         try:
             request = json.loads(line)
             if not isinstance(request, dict) or request.get('jsonrpc') != '2.0' or not isinstance(request.get('method'), str):
-                raise ToolError('Invalid JSON-RPC request.')
+                raise ToolError('JSON-RPC 请求无效。')
             if 'id' not in request:
                 continue
             request_id = request['id']
             if request_id is not None and type(request_id) not in (str, int):
                 request_id = None
-                raise ToolError('Invalid JSON-RPC request id.')
+                raise ToolError('JSON-RPC 请求编号无效。')
             result['result'] = dispatch(request, client_id, workspace, managed_project=managed_project)
         except (ValueError, UnicodeError):
-            result['error'] = {'code': -32700, 'message': 'Invalid JSON input.'}
+            result['error'] = {'code': -32700, 'message': '输入的 JSON 格式无效。'}
         except NotImplementedError:
-            result['error'] = {'code': -32601, 'message': 'Method not found.'}
+            result['error'] = {'code': -32601, 'message': '找不到请求的方法。'}
         except ToolError as error:
             result['error'] = {'code': -32600, 'message': str(error)}
         print(json.dumps({'jsonrpc': '2.0', 'id': request_id, **result}), flush=True)
@@ -468,19 +468,19 @@ def main():
     parser.add_argument('--managed-project', action='store_true', help='Require the current SafeCode workspace binding')
     args = parser.parse_args()
     if not re.fullmatch('[a-f0-9]{20}', args.client_id):
-        parser.error('invalid SafeCode host control identifier')
+        parser.error('SafeCode 本机控制标识无效。')
     if args.resolve_desktop_session is not None:
         try:
             body = json.dumps({'name': 'desktop_workspace', 'session': args.resolve_desktop_session}).encode()
             print(json.dumps(exchange_ssh(bridge_arguments(args.client_id), body, timeout=7)))
         except (ToolError, OSError, ValueError, subprocess.TimeoutExpired):
-            parser.exit(1, 'SafeCode could not resolve the Mac desktop session.\n')
+            parser.exit(1, 'SafeCode 无法识别当前 Mac 桌面会话。\n')
         return
     if not mac_workspace_path(args.workspace):
-        parser.error('workspace must be an absolute Mac directory')
+        parser.error('请填写 Mac 工作目录的绝对路径。')
     if args.check:
         if args.managed_project and not managed_workspace_allowed(args.client_id, args.workspace):
-            parser.exit(1, 'The SafeCode workspace authorization for this project is no longer active.\n')
+            parser.exit(1, '此项目的工作目录授权已失效，请重新授权。\n')
         try:
             outcome = call_tool(args.client_id, args.workspace, 'list_files', {'path': '.'})
         except ToolError as error:

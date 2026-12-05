@@ -39,7 +39,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
     window.usageLookups++;
     result = {state: 'available', windows: {five_hour: {used: 23.5}, seven_day: {used: 92}}};
   } else if (args.action === 'model_catalog') {
-    if (window.failModelCatalog) error = '模拟目录读取失败。';
+    if (window.failModelCatalog) error = window.failModelCatalog;
     else result = {models: [
       {id: 'fable', name: 'Fable 5'}, {id: 'sonnet', name: 'Sonnet 5.5'},
       {id: 'opus[1m]', name: 'Opus 5.5 (1M)'}, {id: 'haiku', name: 'Haiku 5.5'},
@@ -85,7 +85,7 @@ def intercept(route):
     if url == CREATOR_URL:
         route.fulfill(status=200, body='External link fixture')
     elif url in {f'https://safe-code.local/web/{name}' for name in
-                 ('gateway.html', 'gateway.css', 'gateway.js', 'gateway-charts.js', 'gateway-status.js')}:
+                 ('gateway.html', 'gateway.css', 'gateway.js', 'gateway-charts.js', 'gateway-status.js', 'user-errors.js')}:
         route.fulfill(path=str(ROOT / 'web' / url.rsplit('/', 1)[-1]))
     else:
         route.abort()
@@ -272,7 +272,7 @@ def test_key_policy(screenshots=None):
 
         page.evaluate("""Object.assign(addFixtureKey(), {note:'团队体验 Key'});
             Object.assign(addFixtureKey(), {note:'短期演示 Key', expires_at:1763769600, expired:true,
-                allowed_models:['haiku']});window.failModelCatalog = true""")
+                allowed_models:['haiku']});window.failModelCatalog = '模拟目录读取失败。'""")
         page.locator('#refresh').click()
         team = page.get_by_role('row').filter(has_text='团队体验 Key')
         team.get_by_role('button', name='编辑').click()
@@ -282,6 +282,10 @@ def test_key_policy(screenshots=None):
         save.click()
         expect(page.locator('#editor-status')).to_have_text('请至少选择一个允许使用的模型。')
         assert page.evaluate('updates.length') == 0
+        page.evaluate("window.failModelCatalog = 'Unexpected fixture failure'")
+        page.locator('#reload-models').click()
+        expect(page.locator('#model-status')).to_contain_text('无法读取模型。操作未完成')
+        expect(page.locator('#model-status')).not_to_contain_text('fixture')
         page.evaluate('window.failModelCatalog = false')
         page.locator('#reload-models').click()
         page.locator('input[value="fable"]').check()

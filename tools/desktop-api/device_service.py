@@ -277,4 +277,4 @@ if __name__ == '__main__':
     elif len(sys.argv) == 4:
         provision(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3]))
     else:
-        raise SystemExit('Usage: device_service.py linux-user gateway-program gateway-state')
+        raise SystemExit('用法：device_service.py 工作账号 网关程序目录 网关状态目录')

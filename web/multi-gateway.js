@@ -101,7 +101,7 @@
   function note(text, error = false) {
     const message = find('[data-step]:not([hidden]) [data-notice]');
     if (!message) return;
-    message.textContent = text;
+    message.textContent = error && text ? userErrorText(text) : text;
     message.dataset.error = String(error);
     message.hidden = !text;
   }
@@ -154,7 +154,7 @@
           await load();
         } catch (error) {
           remove.disabled = false;
-          detail.textContent = error.message;
+          detail.textContent = userErrorText(error);
         }
       });
       const actions = document.createElement('div');

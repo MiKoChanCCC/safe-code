@@ -412,7 +412,7 @@ class Tests(unittest.TestCase):
             with patch.object(g, 'auxiliary_request', return_value=True), self.assertRaises(g.GatewayError) as error:
                 self.manager.run(first, session_header=scope)
             self.assertEqual(error.exception.status, 502)
-            self.assertIn('complete tool call batch', str(error.exception))
+            self.assertIn('完整返回本批工具调用', str(error.exception))
             self.assertFalse(self.manager.conversations)
 
     def test_failed_admission_preserves_resume_pointer(self):

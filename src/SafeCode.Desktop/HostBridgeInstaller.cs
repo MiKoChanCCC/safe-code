@@ -1,3 +1,4 @@
+using SafeCode.Core;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -55,10 +56,10 @@ internal static class HostBridgeInstaller
             foreach(string arg in new[]{"-NoProfile","-NonInteractive","-EncodedCommand",Convert.ToBase64String(Encoding.Unicode.GetBytes(script))})start.ArgumentList.Add(arg);
             using var process=Process.Start(start)??throw new IOException("无法启动本机 SSH 安装任务。");
             var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();await process.WaitForExitAsync();
-            if(process.ExitCode!=0){try{File.Delete(Path.Combine(Root,"lease"));}catch{}throw new IOException("本机 SSH 安装失败："+(await error).Trim());}
+            if(process.ExitCode!=0){try{File.Delete(Path.Combine(Root,"lease"));}catch{}throw new IOException("本机 SSH 安装失败："+UserErrorText.Format((await error).Trim()));}
             return 0;
         }
-        catch(Exception error){System.Windows.MessageBox.Show(error.Message,"本机远程控制部署失败");return 1;}
+        catch(Exception error){System.Windows.MessageBox.Show(ConnectionErrors.DescribeOperation(error),"本机远程控制部署失败");return 1;}
     }
     private static void SecureDirectory(string path)
     {

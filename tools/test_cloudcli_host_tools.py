@@ -95,7 +95,7 @@ class McpTests(unittest.TestCase):
     def test_transport_sends_one_request_and_bounds_output(self):
         cmd = [sys.executable, '-c', "import json, sys; print(json.dumps(json.load(sys.stdin)))"]
         self.assertEqual(mcp.exchange_ssh(cmd, b'{"fixture": true}'), {'fixture': True})
-        with patch.object(mcp, 'MAX_FRAME', 20), self.assertRaisesRegex(mcp.ToolError, 'response is too large'):
+        with patch.object(mcp, 'MAX_FRAME', 20), self.assertRaisesRegex(mcp.ToolError, '响应超过大小限制'):
             mcp.exchange_ssh(cmd, b'{"fixture": "a long local response"}')
 
 

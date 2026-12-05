@@ -93,7 +93,7 @@ function mountGatewayDashboard(root, route) {
   function notice(id, text, error = false) {
     const node = byId(id);
     node.hidden = !text;
-    node.textContent = text;
+    node.textContent = error && text ? userErrorText(text) : text;
     node.dataset.error = String(error);
     if (id === 'editor-status' && error) node.scrollIntoView({block: 'nearest'});
   }
@@ -615,7 +615,7 @@ function mountGatewayDashboard(root, route) {
       byId('reload-models').hidden = catalogLoaded;
     } catch (error) {
       if (!editor.open || epoch !== editorEpoch) return;
-      notice('model-status', '无法读取模型。' + error.message, true);
+      notice('model-status', '无法读取模型。' + userErrorText(error), true);
       byId('reload-models').hidden = false;
     } finally {
       if (epoch === editorEpoch) catalogPending = false;
@@ -699,7 +699,7 @@ function mountGatewayDashboard(root, route) {
       notice('project-status', projects.length ? '' : 'CloudCLI 当前没有可绑定的项目。');
     } catch (error) {
       if (!editor.open || epoch !== editorEpoch) return;
-      notice('project-status', '无法读取项目。' + error.message, true);
+      notice('project-status', '无法读取项目。' + userErrorText(error), true);
       byId('reload-projects').hidden = false;
     } finally {
       if (epoch === editorEpoch) projectCatalogPending = false;

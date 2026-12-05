@@ -97,7 +97,7 @@ def native_model_catalog(home=None, timeout=25, *, include_options=False):
             chunk = os.read(child.stdout.fileno(), 65536)
             if not chunk:break
             total += len(chunk)
-            if total > 4*1024*1024:raise GatewayError('Native model catalog response too large')
+            if total > 4*1024*1024:raise GatewayError('原生模型列表超过大小限制。')
             pending += chunk
             while b'\n' in pending:
                 line, pending = pending.split(b'\n', 1)
@@ -107,7 +107,7 @@ def native_model_catalog(home=None, timeout=25, *, include_options=False):
                 if event.get('type') == 'control_response' and response.get('request_id') == 'safe-code-models':
                     rows = response.get('response', {}).get('models', [])
                     return model_catalog(rows, home, include_options=include_options)
-        raise GatewayError('Native Claude Code model discovery did not complete')
+        raise GatewayError('原生 Claude Code 未能完成模型查询。')
     finally:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -156,7 +156,7 @@ def model_catalog(rows, home, *, include_options=False):
             models[identity] = {'id': identity, 'type': 'model', 'display_name': row.get('label', identity),
                                 'description': row.get('description', ''), 'supported_effort_levels': [],
                                 'anthropic_family_tier': None, 'is_family_default': False, 'supports_1m': identity.endswith('[1m]')}
-    if not models and not include_options:raise GatewayError('Native Claude Code returned no model choices')
+    if not models and not include_options:raise GatewayError('原生 Claude Code 没有返回可选模型。')
     result = {'data': list(models.values()), 'has_more': False,
               'first_id': next(iter(models), None), 'last_id': next(reversed(models), None)}
     if include_options:
@@ -225,6 +225,14 @@ def anthropic_error(event, detail=None):
                   'anthropicError': kind, 'anthropicRequestId': request}
         diagnostic(stage='anthropic_response', **{key: value for key, value in fields.items() if value is not None})
     return status
+
+
+def gateway_error_text(message, status=None):
+    if isinstance(message, str) and re.search(r'[\u3400-\u9fff]', message) and not re.search(
+            r'Traceback|\w+(?:Error|Exception):|(?:[A-Za-z]+ ){2,}[a-z]{2,}\b', message):
+        return message
+    code = f'（HTTP {status}）' if status is not None else ''
+    return f'网关未能完成请求{code}，请检查网关状态或通过「更新与反馈」提交问题。'
 
 
 class GatewayError(Exception):
@@ -298,7 +306,7 @@ def load_cloudcli_config(home=None):
             raise ValueError()
         return cloudcli_config(json.loads(raw))
     except (OSError, ValueError, TypeError, OverflowError):
-        raise GatewayError('CloudCLI configuration is invalid or is not private to the work account', 503) from None
+        raise GatewayError('CloudCLI 配置无效或权限过宽，请检查工作账号的配置。', 503) from None
 
 
 def require_cloudcli_config():
@@ -330,20 +338,20 @@ def cloudcli_web_origin(origin):
     if origin is None:
         return None
     if not isinstance(origin, str) or not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?', origin):
-        raise ValueError('CloudCLI web address must be an HTTPS origin without a path or credentials.')
+        raise ValueError('CloudCLI 网页地址应使用 HTTPS，仅填写域名和可选端口。')
     try:
         if urlsplit(origin).port != 0:
             return origin.rstrip('/')
     except ValueError:
         pass
-    raise ValueError('CloudCLI web address has an invalid port.')
+    raise ValueError('CloudCLI 网页地址的端口无效。')
 
 
 def cloudcli_extended_context(value, models):
     if (not isinstance(value, list) or len(value) > len(models)
             or any(not isinstance(model, str) or model not in models for model in value)
             or len(set(value)) != len(value)):
-        raise ValueError('Each 1M context model must be in the CloudCLI model allowlist.')
+        raise ValueError('每个 1M 上下文模型都必须列在 CloudCLI 允许使用的模型中。')
     return value
 
 
@@ -397,7 +405,7 @@ def cloudcli_config(value):
             if set(questions) != {'tokenFile'} or not isinstance(questions['tokenFile'], str):
                 raise ValueError()
             token_file = PurePosixPath(questions['tokenFile'])
-            if token_file == PurePosixPath('/run') or not token_file.is_relative_to('/run') or '..' in token_file.parts:
+            if PurePosixPath('/run') not in token_file.parents or '..' in token_file.parts:
                 raise ValueError()
             questions = {'tokenFile': str(token_file)}
         else:
@@ -407,7 +415,7 @@ def cloudcli_config(value):
             questions = {field: questions[field] for field in ('username', 'password')}
     tool_approvals = value.get('desktopToolApprovals', False)
     if type(tool_approvals) is not bool or (tool_approvals and questions is None):
-        raise ValueError('Desktop tool approvals require the authenticated CloudCLI connection.')
+        raise ValueError('桌面工具审批需要已验证身份的 CloudCLI 连接。')
     extended_context = cloudcli_extended_context(value.get('extendedContextModels', []), models)
     return {'port': port, 'apiKey': api_key, 'projectPath': str(Path(project).resolve()), 'models': models,
             'hostControl': host, 'webOrigin': cloudcli_web_origin(value.get('webOrigin')), 'desktopQuestions': questions,
@@ -459,7 +467,7 @@ def blocks(value):
     if isinstance(value, str):
         return [{'type': 'text', 'text': value}] if value else []
     if not isinstance(value, list):
-        raise GatewayError('Invalid message content', 400)
+        raise GatewayError('消息内容格式无效。', 400)
     return copy.deepcopy(value)
 
 
@@ -495,7 +503,7 @@ def desktop_retry_fingerprint(data, context_1m):
 
 def validate_request(data):
     if not isinstance(data, dict) or not MODEL.fullmatch(str(data.get('model', ''))):
-        raise GatewayError('A native Claude model identifier is required', 400)
+        raise GatewayError('请指定原生 Claude 模型 ID。', 400)
     messages = data.get('messages')
     if isinstance(messages,list) and any(isinstance(m,dict) and m.get('role')=='system' for m in messages):
         system=blocks(data.get('system',''))
@@ -504,34 +512,34 @@ def validate_request(data):
         data={**data,'system':system,'messages':[m for m in messages if m.get('role')!='system']}
         messages=data['messages']
     if not isinstance(messages, list) or not messages or messages[-1].get('role') != 'user':
-        raise GatewayError('Messages must end with a user turn', 400)
+        raise GatewayError('最后一条消息必须来自用户。', 400)
     for message in messages:
         if message.get('role') not in ('user', 'assistant'):
-            raise GatewayError('Unsupported message role', 400)
+            raise GatewayError('消息角色不受支持。', 400)
         blocks(message.get('content', []))
     tools = data.get('tools', [])
     if not isinstance(tools, list) or len(tools) > 128:
-        raise GatewayError('Too many tools', 400)
+        raise GatewayError('工具数量超过上限。', 400)
     names = set()
     for tool in tools:
         if tool.get('type') not in (None, 'custom'):
-            raise GatewayError('Provider-side server tools are not supported by this CLI bridge', 400)
+            raise GatewayError('当前 CLI 桥接不支持供应商端的服务工具。', 400)
         name = tool.get('name', '')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name) or name in names or not isinstance(tool.get('input_schema'), dict):
-            raise GatewayError('Only unique client-defined tools are supported', 400)
+            raise GatewayError('仅支持客户端定义且名称唯一的工具。', 400)
         names.add(name)
     effort = data.get('output_config', {}).get('effort')
     if effort is not None and effort not in EFFORTS:
-        raise GatewayError('Unsupported effort', 400)
+        raise GatewayError('不支持所选的推理强度。', 400)
     choice = data.get('tool_choice', {}).get('type', 'auto')
     if choice not in ('auto', 'none'):
-        raise GatewayError('Forced tool selection is not supported by this CLI bridge', 400)
+        raise GatewayError('当前 CLI 桥接不支持强制指定工具。', 400)
     # CLI 没有等价的采样/停止序列控制，拒绝而非悄悄改变其语义。
     if data.get('stop_sequences') or data.get('temperature') not in (None, 1) or data.get('top_k') is not None or data.get('top_p') is not None:
-        raise GatewayError('Sampling overrides and stop sequences are not supported by this CLI bridge', 400)
+        raise GatewayError('当前 CLI 桥接不支持自定义采样参数或停止序列。', 400)
     maximum = data.get('max_tokens')
     if not isinstance(maximum, int) or isinstance(maximum, bool) or not 1 <= maximum <= 128000:
-        raise GatewayError('max_tokens must be between 1 and 128000', 400)
+        raise GatewayError('max_tokens 必须介于 1 和 128000 之间。', 400)
     return data
 
 
@@ -701,9 +709,9 @@ def conversation_scope(data, header=None):
         body_id = str(uuid.UUID(candidate)) if isinstance(candidate, str) else None
         header_id = str(uuid.UUID(header)) if header else None
     except ValueError:
-        raise GatewayError('Invalid Desktop session ID', 400)
+        raise GatewayError('桌面会话 ID 无效。', 400)
     if body_id and header_id and body_id != header_id:
-        raise GatewayError('Conflicting Desktop session IDs', 400)
+        raise GatewayError('请求中包含互相冲突的桌面会话 ID。', 400)
     return body_id or header_id or ''
 
 
@@ -813,7 +821,7 @@ def cloudcli_title_response(task):
     description, close, suffix = task[start.end():].rpartition('</description>')
     instruction = DESKTOP_TITLE_INSTRUCTION.match(suffix.strip())
     if not close or instruction is None:
-        raise CloudCliError('Unrecognized Desktop title request', 400)
+        raise CloudCliError('无法识别桌面会话标题请求。', 400)
     description = description.replace('<', '').replace('>', '')
     label = desktop_title([{'role': 'user', 'content': ' '.join(description.split()[:5])}])
     response = f'<title>{label}</title>'
@@ -1063,7 +1071,7 @@ def split_desktop_interruptions(messages):
         if pending:
             result.append({'role':'user','content':pending})
     if len(result)-1 in stopped:
-        raise CloudCliError('CloudCLI requires a new user task after stopping', 400)
+        raise CloudCliError('上一轮已停止，请发送新的任务。', 400)
     # A rejected attempt can still appear in the UI even though the gateway
     # never ran it. Try earlier checkpoints only through marked user turns.
     prefixes = []
@@ -1164,7 +1172,7 @@ class DesktopHistory:
                                  (scope, request_id)).fetchone()
                 if row:
                     if row[0] is None:
-                        raise GatewayError('This Desktop request has already completed', 409)
+                        raise GatewayError('这条桌面请求已完成。', 409)
                     return None, json.loads(row[0])
             if not prefix:
                 return None, None
@@ -1181,7 +1189,7 @@ class DesktopHistory:
             changed = db.execute('DELETE FROM turns WHERE chat=? AND expected=?',
                                  (conversation.client_id, conversation.checkpoint)).rowcount
             if not changed:
-                raise GatewayError('Conversation history has already advanced', 409)
+                raise GatewayError('对话已有新消息，请刷新历史后重试。', 409)
 
     def save(self, conversation, tail, request_id, response):
         reply = json.dumps(response, ensure_ascii=False) if conversation.scope else None
@@ -1262,7 +1270,7 @@ def cloudcli_web_login(port, credentials):
             return token
     except (OSError, HTTPException, ValueError, AttributeError):
         pass
-    raise CloudCliError('CloudCLI could not authenticate Desktop questions', 503)
+    raise CloudCliError('CloudCLI 未能验证桌面追问的身份。', 503)
 
 
 def cloudcli_local_token(path):
@@ -1281,14 +1289,14 @@ def cloudcli_local_token(path):
                 return token
     except (OSError, ValueError, RecursionError):
         pass
-    raise CloudCliWebAuthorizationError('CloudCLI desktop session token is unavailable or expired')
+    raise CloudCliWebAuthorizationError('CloudCLI 桌面会话凭据缺失或已过期，请重新授权。')
 
 
 def cloudcli_websocket():
     try:
         from websocket import create_connection, WebSocketException
     except ImportError:
-        raise CloudCliError('Desktop questions require the websocket-client package on the gateway', 503) from None
+        raise CloudCliError('桌面追问需要在网关上安装 websocket-client。', 503) from None
     return create_connection, WebSocketException
 
 
@@ -1300,22 +1308,22 @@ def cloudcli_attachment(block, number):
         media = 'text/plain'
     image = block.get('type') == 'image'
     if not isinstance(media, str) or not isinstance(value, str):
-        raise CloudCliError('CloudCLI attachments must include inline data and a MIME type', 400)
+        raise CloudCliError('附件需要包含内嵌数据和 MIME 类型。', 400)
     if image:
         if not media.startswith('image/') or media not in CLOUDCLI_MEDIA:
-            raise CloudCliError('CloudCLI supports PNG, JPEG, GIF and WebP images', 400)
+            raise CloudCliError('CloudCLI 支持 PNG、JPEG、GIF 和 WebP 格式的图片。', 400)
     elif not DESKTOP_DOCUMENT_MEDIA.fullmatch(media):
-        raise CloudCliError('CloudCLI received an unsupported document MIME type', 400)
+        raise CloudCliError('CloudCLI 不支持该文档的 MIME 类型。', 400)
     if encoding != 'base64' and (encoding != 'text' or media not in DESKTOP_PREVIEW_MEDIA.values()):
-        raise CloudCliError('CloudCLI attachments must contain inline base64 or text data', 400)
+        raise CloudCliError('请以 Base64 或文本形式提供附件内容。', 400)
     try:
         data = base64.b64decode(value, validate=True) if encoding == 'base64' else value.encode()
     except (ValueError, binascii.Error, UnicodeError):
-        raise CloudCliError('Desktop sent invalid attachment data', 400) from None
+        raise CloudCliError('附件数据无效，请重新添加附件。', 400) from None
     if not data:
-        raise CloudCliError('Desktop sent an empty attachment', 400)
+        raise CloudCliError('桌面客户端发送了空附件。', 400)
     if len(data) > MAX_CLOUDCLI_ATTACHMENT:
-        raise CloudCliError('Desktop attachment must be smaller than 10 MiB', 413)
+        raise CloudCliError('每个附件必须小于 10 MiB。', 413)
     name = block.get('title')
     name = re.sub(r'[^\w.-]+', '_', name).strip('._')[:100] if isinstance(name, str) else ''
     if not name:
@@ -1385,10 +1393,10 @@ def cloudcli_failure(event, progress=None):
             status = 401
         else:
             if progress is not None:
-                return progress.incomplete('CloudCLI agent did not report a successful result')
+                return progress.incomplete('CloudCLI 未确认任务成功，请查看原会话。')
             status = 502
-    return CloudCliError(f'CloudCLI agent reported an error (HTTP {status})' if status != 502
-                         else 'CloudCLI agent did not report a successful result', status)
+    return CloudCliError(f'CloudCLI 任务失败（HTTP {status}）。' if status != 502
+                         else 'CloudCLI 未确认任务成功，请查看原会话。', status)
 
 
 @dataclass
@@ -1584,7 +1592,7 @@ class CloudCliApproval:
     def decision(self, result, *, note='', review=None):
         decision = {'type': 'chat.permission-response', 'requestId': self.request_id, 'allow': False}
         if note and (self.tool_name != 'AskUserQuestion' or result.get('is_error') is True):
-            raise CloudCliError('Please send additional text separately from a tool approval or dismissed question', 400)
+            raise CloudCliError('请将补充文字作为单独一条消息发送，再处理工具审批或关闭追问。', 400)
         if result.get('is_error') is True:
             return {**decision, 'message': 'The user declined or dismissed the request in Claude Desktop.'}
         content = result.get('content')
@@ -1592,18 +1600,18 @@ class CloudCliApproval:
                                               and isinstance(item.get('text'), str) for item in content):
             content = ''.join(item['text'] for item in content)
         if not isinstance(content, str) or len(content) > 32000:
-            raise CloudCliError('Claude Desktop did not return a supported answer', 400)
+            raise CloudCliError('Claude Desktop 返回了无法识别的答复。', 400)
         if self.plan is not None:
             approved = 'User has approved exiting plan mode. You can now proceed.'
             if content.startswith(approved) and self.only_context(content[len(approved):]):
                 return {**decision, 'allow': True, 'updatedInput': self.original}
             if not content.startswith('User has approved your plan. You can now start coding.'):
-                raise CloudCliError('Claude Desktop did not return an explicit plan approval', 400)
+                raise CloudCliError('Claude Desktop 未明确批准此计划。', 400)
             _, found, local_plan = content.partition('\n\n## Approved Plan:\n')
             if found:
                 local_plan = re.split(r'\n\n<system-reminder>\s*## Exited Plan Mode\b', local_plan, maxsplit=1)[0]
             if not found or local_plan.strip() != self.plan.strip():
-                raise CloudCliError('The plan approved in Desktop differs from the CloudCLI plan', 409)
+                raise CloudCliError('桌面端批准的计划与 CloudCLI 当前计划不一致。', 409)
             return {**decision, 'allow': True, 'updatedInput': self.original}
         answers, questions = self.question_answers(self.block, content)
         if self.form is not None:
@@ -1614,7 +1622,7 @@ class CloudCliApproval:
                 return {**decision, 'allow': True, 'updatedInput': self.original}
             if selected == '拒绝':
                 return {**decision, 'message': 'The user denied this tool request in Claude Desktop.'}
-            raise CloudCliError('Choose Allow once or Deny for this CloudCLI tool request', 400)
+            raise CloudCliError('请为此次工具请求选择「允许一次」或「拒绝」。', 400)
         updated = {**self.original, 'answers': answers}
         if note:
             # The native tool returns annotations alongside the choices, in question order.
@@ -1622,7 +1630,7 @@ class CloudCliApproval:
             annotations = updated.get('annotations', {})
             previous = annotations.get(last, {}) if isinstance(annotations, dict) else None
             if not isinstance(previous, dict) or not isinstance(previous.get('notes', ''), str):
-                raise CloudCliError('CloudCLI returned invalid question annotations')
+                raise CloudCliError('CloudCLI 返回的追问标注无效。')
             text = review(note) if review is not None else note
             notes = '\n\n'.join(filter(None, (previous.get('notes'), text)))
             updated['annotations'] = {**annotations, last: {**previous, 'notes': notes}}
@@ -1640,7 +1648,7 @@ class CloudCliApproval:
         end = content.rfind(suffix)
         tail = content[end+len(suffix):]
         if not content.startswith(prefix) or end < len(prefix) or not CloudCliApproval.only_context(tail):
-            raise CloudCliError('Claude Desktop did not return a supported answer', 400)
+            raise CloudCliError('Claude Desktop 返回了无法识别的答复。', 400)
         body = content[len(prefix):end]
         questions = [item['question'] for item in block['input']['questions']]
         names = '|'.join(re.escape(question) for question in questions)
@@ -1648,13 +1656,13 @@ class CloudCliApproval:
         matches = list(re.finditer(pattern, body))
         if (not matches or matches[0].start() != 0 or not body.endswith('"')
                 or {match[1] for match in matches} != set(questions) or len(matches) != len(questions)):
-            raise CloudCliError('Claude Desktop answer does not match the original questions', 400)
+            raise CloudCliError('Claude Desktop 的答复与原问题不匹配。', 400)
         answers = {match[1]: body[match.end():matches[index+1].start() if index+1 < len(matches) else -1]
                    for index, match in enumerate(matches)}
         if any(re.search(r'", "[^"\n]*"="', answer) for answer in answers.values()):
-            raise CloudCliError('Claude Desktop answer contains an unrecognized question', 400)
+            raise CloudCliError('Claude Desktop 答复中包含无法识别的问题。', 400)
         if any(not answer.strip() or len(answer) > 4096 for answer in answers.values()):
-            raise CloudCliError('Claude Desktop returned an empty or oversized answer', 400)
+            raise CloudCliError('Claude Desktop 的答复为空或超过大小限制。', 400)
         return answers, questions
 
     @staticmethod
@@ -1782,7 +1790,7 @@ class CloudCliProgress:
             return
         self.reply_bytes += len(text.encode('utf-8'))
         if self.reply_bytes > MAX_CLOUDCLI_REPLY:
-            raise CloudCliError('CloudCLI reply exceeds the gateway response size limit')
+            raise CloudCliError('CloudCLI 回复超过网关允许的大小。')
         if self.stream is not None and not self.client_detached.is_set():
             try:
                 if kind == 'thinking':
@@ -2129,7 +2137,7 @@ class CloudCliProgress:
             if parent:
                 return
             if len(self.pending) + len(delta) > MAX_CLOUDCLI_REPLY:
-                raise CloudCliError('CloudCLI reply exceeds the gateway response size limit')
+                raise CloudCliError('CloudCLI 回复超过网关允许的大小。')
             self.pending += delta
             # A provider can surface an error as text before it identifies the error.
             prefixes = ('API Error:', 'Not logged in')
@@ -2250,7 +2258,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
     # Bound an unacknowledged dispatch. After a session is confirmed, the
     # provider's completion, cancellation or transport failure ends the turn.
     deadline = time.monotonic() + CLOUDCLI_START_TIMEOUT
-    startup_error = 'CloudCLI did not confirm a session before the gateway timed out'
+    startup_error = '等待 CloudCLI 确认会话超时，请查看原会话后重试。'
     while True:
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining <= 0:
@@ -2266,7 +2274,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 line = response.readline(MAX_REQUEST + 1)
         except TimeoutError:
             if deadline is None:
-                raise CloudCliError('CloudCLI transport timed out while reading an active session', 504) from None
+                raise CloudCliError('读取运行中的 CloudCLI 会话时连接超时。', 504) from None
             raise CloudCliError(startup_error, 504) from None
         if deadline is not None and time.monotonic() >= deadline:
             raise CloudCliError(startup_error, 504)
@@ -2276,15 +2284,15 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         if not line:
             break
         if len(line) > MAX_REQUEST:
-            raise CloudCliError('CloudCLI response exceeds the gateway limit')
+            raise CloudCliError('CloudCLI 响应超过网关允许的大小。')
         if not line.startswith(b'data:'):
             continue
         try:
             event = json.loads(line[5:])
         except (ValueError, UnicodeError):
-            raise CloudCliError('CloudCLI returned an invalid event') from None
+            raise CloudCliError('CloudCLI 返回了无效事件。') from None
         if not isinstance(event, dict):
-            raise CloudCliError('CloudCLI returned an invalid event')
+            raise CloudCliError('CloudCLI 返回了无效事件。')
         kind, event_type = event.get('kind'), event.get('type')
         if kind == 'error' or event_type == 'error' or (kind != 'tool_result' and event.get('is_error') is True):
             if progress.budget_exhausted and progress.stopping.is_set():
@@ -2298,11 +2306,11 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         if event_type == 'session-id':
             candidate = event.get('sessionId')
             if not isinstance(candidate, str) or not CLOUDCLI_SESSION_ID.fullmatch(candidate):
-                raise CloudCliError('CloudCLI returned an invalid session identifier')
+                raise CloudCliError('CloudCLI 返回的会话 ID 无效。')
             if expected_session is not None and expected_session != candidate:
-                raise CloudCliError('CloudCLI unexpectedly changed the resumed session')
+                raise CloudCliError('CloudCLI 恢复的会话与原会话不一致。')
             if progress.session is not None and progress.session != candidate:
-                raise CloudCliError('CloudCLI changed the run session identifier')
+                raise CloudCliError('CloudCLI 更改了当前任务的会话 ID。')
             opened = progress.session is None
             progress.session = candidate
             deadline = None
@@ -2336,10 +2344,10 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 if progress.budget_exhausted and progress.stopping.is_set():
                     raise CloudCliBalanceStop()
                 if progress.stopping.is_set():
-                    raise CloudCliStopped('Desktop stopped its CloudCLI turn')
+                    raise CloudCliStopped('桌面端已停止本轮 CloudCLI 任务。')
                 if progress.session and progress.dispatched:
                     raise CloudCliNativeStop('本轮已在 CloudCLI 中停止。请在原对话发送下一条消息。', 400)
-                raise progress.incomplete('CloudCLI run was canceled', 409)
+                raise progress.incomplete('CloudCLI 任务已取消。', 409)
             if type(event.get('exitCode')) is not int or event['exitCode'] != 0 or event.get('success') is False:
                 raise cloudcli_failure(possible_error or event, progress)
             complete = True
@@ -2348,14 +2356,14 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 raise CloudCliBalanceStop()
             if progress.session and complete:
                 if progress.awaiting_decision:
-                    raise CloudCliError('CloudCLI did not confirm the Desktop answer', 409)
+                    raise CloudCliError('CloudCLI 尚未确认桌面端提交的答复。', 409)
                 if possible_error is not None:
                     progress.feed(possible_error)
                 return progress.session, progress.finish(usage), usage
             break
         if progress.awaiting_decision and event.get('requestId') == progress.awaiting_decision:
             if kind == 'permission_cancelled':
-                raise CloudCliError('The CloudCLI question was cancelled before the Desktop answer was accepted', 409)
+                raise CloudCliError('桌面答复被接收前，CloudCLI 追问已取消。', 409)
             if kind == 'permission_resolved':
                 progress.awaiting_decision = None
         if (progress.native_tools and not progress.output_closed and not progress.awaiting_decision
@@ -2390,7 +2398,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
         raise CloudCliBalanceStop()
     if possible_error is not None:
         raise cloudcli_failure(possible_error, progress)
-    raise progress.incomplete('CloudCLI ended without a confirmed assistant reply')
+    raise progress.incomplete('CloudCLI 已结束，本轮未收到经确认的回复。')
 
 
 class CloudCliSocketEvents:
@@ -2542,7 +2550,7 @@ class CloudCliSocketEvents:
                 opcode, line = self.connection.recv_data(control_frame=True)
             except WebSocketTimeoutException:
                 if self.text_only_deadline is not None and effective_deadline == self.text_only_deadline:
-                    raise CloudCliError('CloudCLI text-only request timed out', 504) from None
+                    raise CloudCliError('CloudCLI 纯文本请求超时。', 504) from None
                 raise TimeoutError() from None
             if opcode == ABNF.OPCODE_CLOSE:
                 return b''
@@ -2551,23 +2559,23 @@ class CloudCliSocketEvents:
             if not line:
                 return b''
             if len(line) > limit:
-                raise CloudCliError('CloudCLI response exceeds the gateway limit')
+                raise CloudCliError('CloudCLI 响应超过网关允许的大小。')
             event = json.loads(line)
             if not isinstance(event, dict):
-                raise CloudCliError('CloudCLI returned an invalid chat event')
+                raise CloudCliError('CloudCLI 返回了无效的聊天事件。')
             kind, session = event.get('kind'), event.get('sessionId')
             if session and session != self.session:
                 continue
             if self.text_only_deadline is not None and session == self.session and kind in (
                     'tool_use', 'tool_result', 'permission_request', 'task_started'):
-                raise CloudCliError('CloudCLI attempted to use a tool during a text-only request')
+                raise CloudCliError('CloudCLI 在纯文本请求中尝试调用工具。')
             if kind == 'protocol_error':
                 code = event.get('code')
                 if code == 'RUN_IN_PROGRESS':
-                    raise CloudCliEditRefused('This CloudCLI session already has an active run', 409)
+                    raise CloudCliEditRefused('此 CloudCLI 会话已有任务正在运行。', 409)
                 if code in ('ANCHOR_NOT_FOUND', 'ANCHOR_REQUIRED', 'ANCHOR_LOOKUP_FAILED', 'EDIT_NOT_SUPPORTED'):
-                    raise CloudCliEditRefused('CloudCLI could not verify the message being edited', 409)
-                raise CloudCliError('CloudCLI did not accept the Desktop chat message', 400)
+                    raise CloudCliEditRefused('CloudCLI 无法确认要编辑的原消息。', 409)
+                raise CloudCliError('CloudCLI 未接受桌面端发送的消息。', 400)
             if session == self.session and kind not in ('session_upserted', 'chat_subscribed', 'side_question',
                                                         'scheduled_messages_changed', 'loading_progress'):
                 if kind == 'complete':
@@ -2879,7 +2887,7 @@ class ActiveCloudCliTurn:
                         response = receipt.after(response)
                     return {**response, 'id': stream.message_id} if stream.started else response
                 stream.queue_ping()
-            raise ConnectionAbortedError('Desktop disconnected while restoring a CloudCLI turn')
+            raise ConnectionAbortedError('恢复 CloudCLI 对话时桌面客户端已断开。')
         finally:
             with self.changed:
                 if self.reader is stream:
@@ -2990,7 +2998,7 @@ class CloudCliBackend:
                            if isinstance(entry, dict) and isinstance(entry.get('value'), str)
                            and CLOUDCLI_MODEL_ID.fullmatch(entry['value'])}
                 if refresh and not options:
-                    raise ValueError('CloudCLI returned an empty model catalog')
+                    raise ValueError('CloudCLI 返回的模型列表为空。')
                 self.model_options = options, listing.get('CUSTOM_MODELS_ONLY') is True
                 self.model_options_expires = time.monotonic()+600
             except CloudCliWebAuthorizationError:
@@ -2999,7 +3007,7 @@ class CloudCliBackend:
                 self.model_options_expires = time.monotonic()+60
             except (CloudCliError, OSError, HTTPException, ValueError, TypeError, KeyError, RecursionError):
                 if refresh:
-                    raise CloudCliError('CloudCLI web model catalog is unavailable', 503) from None
+                    raise CloudCliError('CloudCLI 网页模型列表暂不可用。', 503) from None
                 self.model_options_expires = time.monotonic()+60
             return self.model_options
 
@@ -3151,7 +3159,7 @@ class CloudCliBackend:
                     and 'ultracode' in self.supported_efforts(extended_option))
             data.append(row)
         if not data and allowed_models is None:
-            raise CloudCliError('The configured CloudCLI provider has no model choices', 503)
+            raise CloudCliError('当前 CloudCLI 供应商没有可选模型。', 503)
         return {'data': data, 'has_more': False, 'first_id': data[0]['id'] if data else None,
                 'last_id': data[-1]['id'] if data else None}
 
@@ -3186,13 +3194,13 @@ class CloudCliBackend:
             if base in CLAUDE_MODEL_FAMILIES:
                 base = next((model.removesuffix('[1m]') for model in choices if cloudcli_model_family(model) == base), None)
             if base is None or (base not in choices and base+'[1m]' not in choices):
-                raise CloudCliError('The requested model is not configured for the CloudCLI gateway', 404)
+                raise CloudCliError('网关尚未配置所选 CloudCLI 模型。', 404)
         selected = base+'[1m]' if extended or base not in choices else base
         if selected not in choices:
-            raise CloudCliError('1M context is not enabled for the requested CloudCLI model', 400)
+            raise CloudCliError('此 CloudCLI 模型尚未启用 1M 上下文。', 400)
         target = choices[selected].get('route', selected)
         if effort == 'ultracode' and effort not in self.supported_efforts(choices.get(target, {})):
-            raise CloudCliError('CloudCLI does not offer Ultracode for the requested model', 400)
+            raise CloudCliError('所选模型不支持 CloudCLI 的 Ultracode 模式。', 400)
         return target, effort
 
     def default_project(self):
@@ -3208,7 +3216,7 @@ class CloudCliBackend:
         if host is None or not isinstance(cwd, PurePosixPath):
             return None
         roots = host.get('projectWorkspaces', [host['workspace']])
-        return str(cwd) if any(cwd.is_relative_to(PurePosixPath(root)) for root in roots) else None
+        return str(cwd) if any(cwd == PurePosixPath(root) or PurePosixPath(root) in cwd.parents for root in roots) else None
 
     def desktop_directory(self, data, scope):
         cwd = desktop_working_directory(data)
@@ -3342,7 +3350,7 @@ class CloudCliBackend:
                 path = projects[0] if projects else bucket/label
                 self.private_project_directory(path)
         except (OSError, ValueError):
-            raise CloudCliError('SafeCode could not resolve the CloudCLI project directory', 409) from None
+            raise CloudCliError('无法确定 CloudCLI 项目目录。', 409) from None
         return str(path), self.allowed_workspace(cwd)
 
     def managed_projects(self, *, strict=False):
@@ -3710,7 +3718,7 @@ class CloudCliBackend:
                     self.project_settings(path/'.mcp.json', {'mcpServers': {'safecode_host': entry}},
                                           remove=self.config['hostControl'].get('allowSshShell', False))
         except (OSError, ValueError):
-            raise CloudCliError('SafeCode could not prepare the CloudCLI project directory', 409) from None
+            raise CloudCliError('无法准备 CloudCLI 项目目录，请检查目录权限。', 409) from None
 
     def host_tool_entry(self, workspace):
         return {'type': 'stdio', 'command': '/usr/bin/python3',
@@ -3781,7 +3789,7 @@ class CloudCliBackend:
                 if tools.get('safecode_host') != expected:
                     raise ValueError()
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
-            raise CloudCliError('SafeCode local host control is unavailable for the CloudCLI project', 409) from None
+            raise CloudCliError('此 CloudCLI 项目的本机控制不可用。', 409) from None
         target = host['deviceName'] or 'the computer selected by the user'
         if command is not None:
             return self.ssh_workspace_instruction(target, 'macOS', workspace, command)
@@ -3814,21 +3822,21 @@ class CloudCliBackend:
                                 reason = None
                             if reason == f'Session "{payload["sessionId"]}" was not found':
                                 progress.dispatched = False
-                                raise CloudCliSessionMissing('CloudCLI session no longer exists', 404)
+                                raise CloudCliSessionMissing('此 CloudCLI 会话已不存在。', 404)
                         if status in (401, 403):
-                            raise error('CloudCLI rejected the configured gateway credential', 403)
-                        raise error(f'CloudCLI Agent API returned HTTP {response.status}', status)
+                            raise error('CloudCLI 拒绝了配置的网关凭据，请检查授权。', 403)
+                        raise error(f'CloudCLI 任务接口返回 HTTP {response.status}。', status)
                     if response.getheader('Content-Type', '').split(';', 1)[0].strip().lower() != 'text/event-stream':
-                        raise CloudCliError('CloudCLI Agent API returned an unexpected response')
+                        raise CloudCliError('CloudCLI 任务接口返回了意外响应。')
                     with self.observe_turn(progress, dispatch_ms):
                         return (yield from cloudcli_events(response, progress, payload.get('sessionId'),
                                                           transport_socket=transport_socket))
         except ConnectionAbortedError:
             raise
         except TimeoutError:
-            raise CloudCliError('CloudCLI did not finish before the gateway timed out', 504) from None
+            raise CloudCliError('网关等待 CloudCLI 完成任务超时。', 504) from None
         except (OSError, HTTPException):
-            raise CloudCliError('CloudCLI connection ended before a result was confirmed') from None
+            raise CloudCliError('CloudCLI 连接已断开，尚未确认任务结果。请先查看对话历史。') from None
 
     def web_request(self, method, path, data=None, content_type='application/json', timeout=12, *,
                     response_limit=512 * 1024):
@@ -3842,9 +3850,9 @@ class CloudCliBackend:
                 token = self.question_token(rejected=token)
                 return self.web_exchange(method, path, data, content_type, timeout, response_limit, token)
         except TimeoutError:
-            raise CloudCliError('CloudCLI web API timed out', 504) from None
+            raise CloudCliError('等待 CloudCLI 网页接口响应超时。', 504) from None
         except (OSError, HTTPException, ValueError, RecursionError):
-            raise CloudCliError('CloudCLI did not return a valid web API response', 502) from None
+            raise CloudCliError('CloudCLI 网页接口返回了无效响应。', 502) from None
 
     def web_exchange(self, method, path, data, content_type, timeout, response_limit, token):
         headers = {'Authorization': 'Bearer '+token}
@@ -3863,16 +3871,16 @@ class CloudCliBackend:
                         except (ValueError, AttributeError):
                             error = None
                         if isinstance(error,dict) and error.get('code') == 'SESSION_NOT_FOUND':
-                            raise CloudCliSessionMissing('CloudCLI session no longer exists',404)
-                    raise CloudCliError(f'CloudCLI web API returned HTTP {response.status}', status)
+                            raise CloudCliSessionMissing('此 CloudCLI 会话已不存在。',404)
+                    raise CloudCliError(f'CloudCLI 网页接口返回 HTTP {response.status}。', status)
                 raw = response.read(response_limit + 1)
                 if len(raw) > response_limit:
-                    raise CloudCliWebResponseTooLarge('CloudCLI web response exceeds the gateway limit')
+                    raise CloudCliWebResponseTooLarge('CloudCLI 网页响应超过网关允许的大小。')
                 return json.loads(raw)
 
     def history_pages(self, session, timeout, *, page_timeout=5):
         if not CLOUDCLI_SESSION_ID.fullmatch(session):
-            raise CloudCliError('CloudCLI returned an invalid session identifier')
+            raise CloudCliError('CloudCLI 返回的会话 ID 无效。')
         # CloudCLI returns the newest page first, ordered oldest-to-newest
         # within each page. A single tool-heavy turn can fill several pages.
         deadline = time.monotonic() + timeout
@@ -3882,7 +3890,7 @@ class CloudCliBackend:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise CloudCliError('CloudCLI history anchor lookup timed out', 504)
+                raise CloudCliError('查找 CloudCLI 历史消息位置超时，请稍后重试。', 504)
             path = f'/api/providers/sessions/{session}/messages?limit={page_size}&offset={offset}'
             try:
                 result = self.web_request('GET', path, timeout=min(page_timeout, remaining), response_limit=CLOUDCLI_HISTORY_LIMIT)
@@ -3894,16 +3902,16 @@ class CloudCliBackend:
             data = result.get('data') if isinstance(result, dict) else None
             rows = data.get('messages') if isinstance(data, dict) else None
             if not isinstance(rows, list):
-                raise CloudCliError('CloudCLI did not return conversation anchors')
+                raise CloudCliError('CloudCLI 未返回会话消息的位置。')
             if offset and (data.get('offset') != offset or data.get('total') != total):
-                raise CloudCliError('CloudCLI history changed while locating conversation anchors', 409)
+                raise CloudCliError('查找消息位置期间历史已更新，请刷新后重试。', 409)
             total = data.get('total')
             has_more = data.get('hasMore') is True
             yield rows, has_more
             if not has_more:
                 return
             if len(rows) != page_size or type(total) is not int or total <= offset + len(rows):
-                raise CloudCliError('CloudCLI did not return its history pagination')
+                raise CloudCliError('CloudCLI 未返回历史记录的分页信息。')
             offset += len(rows)
 
     def history_users(self, session, *, since=None, anchor=None, minimum=1, timeout=12):
@@ -3926,11 +3934,11 @@ class CloudCliBackend:
             target = None
             for rows, _ in self.history_pages(session, deadline-time.monotonic()):
                 if not all(isinstance(row, dict) and row.get('sessionId') == session for row in rows):
-                    raise CloudCliError('CloudCLI did not return verified Desktop history', 409)
+                    raise CloudCliError('CloudCLI 未返回可核实的桌面历史记录。', 409)
                 for index, row in enumerate(rows):
                     if row.get('transcriptAnchorId') == anchor:
                         if target is not None or row.get('kind') != 'text' or row.get('role') != 'user':
-                            raise CloudCliError('CloudCLI did not return a unique Desktop edit anchor', 409)
+                            raise CloudCliError('CloudCLI 无法唯一确定要编辑的原消息。', 409)
                         target = row
                         rows = rows[:index]
                 if target is not None:
@@ -3940,7 +3948,7 @@ class CloudCliBackend:
             if target is not None:
                 return history, target.get('content')
             if deadline-time.monotonic() <= .25:
-                raise CloudCliError('CloudCLI did not return a verified Desktop edit anchor', 409)
+                raise CloudCliError('CloudCLI 未返回可核实的待编辑消息位置。', 409)
             # A branch can read an earlier view of the transcript before the saved edit is visible.
             time.sleep(.25)
 
@@ -3987,17 +3995,17 @@ class CloudCliBackend:
         data = result.get('data') if isinstance(result, dict) else None
         sessions = data.get('sessions') if isinstance(data, dict) else None
         if not isinstance(sessions, list):
-            raise CloudCliError('CloudCLI did not return its running sessions')
+            raise CloudCliError('CloudCLI 未返回运行中的会话列表。')
         return sessions
 
     def require_idle_branch_source(self, session):
         sessions = self.running_sessions()
         if any(isinstance(row, dict) and row.get('sessionId') == session for row in sessions):
-            raise CloudCliError('The original CloudCLI conversation is still running', 409,
+            raise CloudCliError('原 CloudCLI 会话仍在运行，请等待当前任务完成。', 409,
                                 route_reason='source_session_running')
         if any(not isinstance(row, dict) or not isinstance(row.get('sessionId'), str)
                or not row['sessionId'].strip() for row in sessions):
-            raise CloudCliError('CloudCLI could not confirm whether the original conversation is idle', 409,
+            raise CloudCliError('暂时无法确认原 CloudCLI 会话是否空闲，请稍后重试。', 409,
                                 route_reason='source_state_unknown')
 
     def running_since(self, session, *, interruptible=True, timeout=None):
@@ -4052,14 +4060,14 @@ class CloudCliBackend:
                                   'multipart/form-data; boundary='+boundary)
         records = result.get('attachments') if isinstance(result, dict) else None
         if not isinstance(records, list) or len(records) != len(attachments):
-            raise CloudCliError('CloudCLI did not confirm the uploaded attachments')
+            raise CloudCliError('CloudCLI 尚未确认收到上传的附件。')
         descriptors = []
         for record, (name, media, data) in zip(records, attachments):
             path = record.get('path') if isinstance(record, dict) else None
             if (not isinstance(path, str) or not PurePosixPath(path).is_absolute()
                     or '..' in PurePosixPath(path).parts or record.get('size') != len(data)
                     or record.get('mimeType') != media):
-                raise CloudCliError('CloudCLI returned an invalid attachment reference')
+                raise CloudCliError('CloudCLI 返回的附件引用无效。')
             descriptors.append({'path': path, 'name': name, 'mimeType': media, 'size': len(data)})
         return descriptors
 
@@ -4078,11 +4086,11 @@ class CloudCliBackend:
             if edit is not None:
                 head = self.history_users(session)
                 if not head or head[-1].get('transcriptAnchorId') != edit[1]:
-                    raise CloudCliHistoryMismatch('CloudCLI history changed after the last Desktop turn', 409)
+                    raise CloudCliHistoryMismatch('上一轮结束后原会话已有更新，请刷新历史后重试。', 409)
             descriptors = self.upload_attachments(attachments)
             with closing(self.web_socket(connect, timeout=8 if text_only else 90)) as ws:
                 if progress.stream is not None and progress.stream.disconnected():
-                    raise ConnectionAbortedError('Desktop disconnected before CloudCLI dispatch')
+                    raise ConnectionAbortedError('分发任务前桌面客户端已断开。')
                 if session is None:
                     if desktop_project:
                         self.ensure_desktop_project(payload['projectPath'])
@@ -4098,7 +4106,7 @@ class CloudCliBackend:
                     created = self.web_request('POST', '/api/providers/sessions', json.dumps(fields).encode())
                     session = created.get('data', {}).get('sessionId')
                     if not isinstance(session, str) or not CLOUDCLI_SESSION_ID.fullmatch(session):
-                        raise CloudCliError('CloudCLI did not return an attachment session identifier')
+                        raise CloudCliError('CloudCLI 未返回附件的会话 ID。')
                     if text_only:
                         temporary_session = session
                         with closing(sqlite3.connect(self.path)) as db, db:
@@ -4114,7 +4122,7 @@ class CloudCliBackend:
                 if 'effort' in payload:
                     options['effort'] = payload['effort']
                 if progress.stream is not None and progress.stream.disconnected():
-                    raise ConnectionAbortedError('Desktop disconnected before CloudCLI dispatch')
+                    raise ConnectionAbortedError('分发任务前桌面客户端已断开。')
                 progress.dispatched = True
                 dispatch_ms = int(time.time()*1000)
                 progress.dispatch_ms = dispatch_ms
@@ -4146,7 +4154,7 @@ class CloudCliBackend:
         except ConnectionAbortedError:
             raise
         except (OSError, ValueError, AttributeError, TypeError, websocket_error):
-            raise CloudCliError('CloudCLI chat connection ended before a result was confirmed') from None
+            raise CloudCliError('CloudCLI 聊天连接已断开，尚未确认结果。请先查看对话历史。') from None
         finally:
             if temporary_session:
                 with closing(sqlite3.connect(self.path)) as db:
@@ -4181,7 +4189,7 @@ class CloudCliBackend:
                 content = [block for block in content if isinstance(block, dict) and block.get('type') == 'text'
                            and isinstance(block.get('text'), str)]
             elif not isinstance(content, str):
-                raise CloudCliError('Invalid message content', 400)
+                raise CloudCliError('消息内容格式无效。', 400)
             visible.append({'role': message['role'], 'content': content})
         context = portable_history(recovery_transcript(visible), 24000)
         prompt = ('Answer the side question using only this conversation. The main conversation continues '
@@ -4275,10 +4283,10 @@ class CloudCliBackend:
                         if action is not None:
                             socket.send(json.dumps(action, ensure_ascii=False))
                         return
-                    raise CloudCliError('This CloudCLI question has already closed', 409)
+                    raise CloudCliError('此 CloudCLI 追问已结束。', 409)
         except (OSError, ValueError, AttributeError, TypeError, websocket_error):
             pass
-        raise CloudCliError('CloudCLI did not accept the Desktop question response', 503)
+        raise CloudCliError('CloudCLI 未接受桌面端提交的追问答复。', 503)
 
     def abandon_question(self, turn):
         turn.events.close()
@@ -4337,7 +4345,7 @@ class CloudCliBackend:
         if history not in histories or (card is not None and card != issued_card):
             return None
         if any(not isinstance(entry, dict) or entry.get('sessionId') == session for entry in self.running_sessions()):
-            raise CloudCliError('The original CloudCLI question is still closing; retry shortly', 409,
+            raise CloudCliError('原追问仍在关闭，请稍后重试。', 409,
                                 route_reason='question_closing')
         return session, project, workspace, model, None
 
@@ -4412,13 +4420,13 @@ class CloudCliBackend:
     def answer(self, manager, data, messages, latest, namespace, stream, check_model=None):
         answers = [part for part in latest if isinstance(part, dict) and part.get('type') == 'tool_result']
         if len(answers) != 1:
-            raise CloudCliError('Expected a single Claude Desktop answer', 400)
+            raise CloudCliError('请只提交一份 Claude Desktop 答复。', 400)
         follow_up = []
         for part in latest:
             if part is answers[0]:
                 continue
             if not isinstance(part, dict) or part.get('type') != 'text' or not isinstance(part.get('text'), str):
-                raise CloudCliError('Expected a single Claude Desktop answer', 400)
+                raise CloudCliError('请只提交一份 Claude Desktop 答复。', 400)
             text = SYSTEM_REMINDER.sub('', part['text']).strip()
             if text:
                 follow_up.append(text)
@@ -4435,7 +4443,7 @@ class CloudCliBackend:
                                    (card_identity, card_identity + ':*')).fetchone()
             if prior is not None:
                 if note and prior[0] != identity:
-                    raise CloudCliError('This answer was already submitted. Send the new follow-up as a separate message.', 400)
+                    raise CloudCliError('已收到这次答复。请另发一条消息继续追问。', 400)
                 # A Desktop retry may omit the original note or replace it with "continue".
                 identity = prior[0]
             if prior is not None and prior[1] is not None:
@@ -4466,7 +4474,7 @@ class CloudCliBackend:
                             source = candidates[0][0]
                             with self.active_lock:
                                 if source in self.paused_turns:
-                                    raise CloudCliError('The question belongs to another active Desktop conversation', 409)
+                                    raise CloudCliError('此问题属于另一条正在进行的桌面对话。', 409)
                             closed = self.closed_question_binding(db, source, [expected], card)
                     if closed:
                         session, project, workspace, model, _ = closed
@@ -4485,7 +4493,7 @@ class CloudCliBackend:
                         # Keep the receipt until the next task so a retry under a new UUID can be explained.
                         return reply
             if turn is None or expected not in turn.histories or card != turn.question.block['id']:
-                raise CloudCliError('No matching pending question for this Desktop conversation', 409)
+                raise CloudCliError('找不到与当前桌面对话匹配的待答问题。', 409)
             if check_model is not None:
                 check_model(turn.progress.model)
             review = manager.review_prompt
@@ -4494,7 +4502,7 @@ class CloudCliBackend:
             action = turn.question.decision(answers[0], note=note, review=review)
             with self.active_lock:
                 if self.paused_turns.get(namespace) is not turn:
-                    raise CloudCliError('This Desktop question has expired', 409)
+                    raise CloudCliError('此桌面追问已过期。', 409)
                 del self.paused_turns[namespace]
             turn.timer.cancel()
             try:
@@ -4819,7 +4827,7 @@ class CloudCliBackend:
                             return binding, (anchor, anchor)
                         if self.stopped_before_user_message(db,namespace,prefix,binding[0]):
                             return binding, None
-                raise CloudCliHistoryMismatch('No verified CloudCLI message anchor for this Desktop edit', 409)
+                raise CloudCliHistoryMismatch('无法在 CloudCLI 中确认此次编辑对应的原消息。', 409)
             if position:
                 alternatives = tuple(interrupted_prefixes) + ((legacy_prefix,) if legacy_prefix else ())
                 branch = self.desktop_branch_source(db, namespace, prefix, alternatives)
@@ -4849,7 +4857,7 @@ class CloudCliBackend:
                         return branch[1:6], None
                     return self.fork_desktop_branch(branch)
         if position and history_signature([], 'cloudcli') not in interrupted_prefixes:
-            raise CloudCliHistoryMismatch('No matching CloudCLI session; start a new Desktop conversation', 409,
+            raise CloudCliHistoryMismatch('找不到匹配的 CloudCLI 会话，请在桌面端新建对话。', 409,
                                           route_reason='session_unmatched')
         return None, None
 
@@ -4896,7 +4904,7 @@ class CloudCliBackend:
         if checkpoint is None:
             return False
         if any(not isinstance(row,dict) or row.get('sessionId') == session for row in self.running_sessions()):
-            raise CloudCliError('CloudCLI is still stopping the previous Desktop turn',409)
+            raise CloudCliError('CloudCLI 正在停止上一轮对话，请稍后重试。',409)
         users = self.history_users(session)
         # The provider can stop before appending the old prompt. In that case
         # a verified unchanged transcript accepts the edit as a normal send.
@@ -4954,13 +4962,13 @@ class CloudCliBackend:
             if len(candidates) == 1:
                 return candidates[0]
             if candidates:
-                raise CloudCliHistoryMismatch('More than one CloudCLI conversation matches this Desktop branch', 409)
+                raise CloudCliHistoryMismatch('多个 CloudCLI 会话与此分支匹配，无法确定原会话。', 409)
         return None
 
     def common_rewind_source(self, candidates):
         # Repeated saves create new Desktop UUIDs for the same rewind point.
         # Identify the unmodified prefix before choosing which native chat to fork.
-        error = 'More than one CloudCLI conversation matches this Desktop branch'
+        error = '多个 CloudCLI 会话与此分支匹配，无法确定原会话。'
         if any(candidate[2:4] != candidates[0][2:4] for candidate in candidates):
             raise CloudCliHistoryMismatch(error, 409)
         deadline = time.monotonic() + 12
@@ -4991,19 +4999,19 @@ class CloudCliBackend:
                     # Poll its read endpoint before issuing a single verified fork.
                     tip = self.recover_tip(db,source_scope,source,timeout=12)
                 if tip is None:
-                    raise CloudCliError('CloudCLI has not published the verified Desktop anchor',409)
+                    raise CloudCliError('CloudCLI 尚未提供已核实的原消息位置，请稍后重试。',409)
             if anchor == '':
                 anchor = tip
             users = self.history_users(source)
             if not users or users[-1].get('transcriptAnchorId') != tip:
-                raise CloudCliHistoryMismatch('CloudCLI history changed after the last Desktop turn', 409)
+                raise CloudCliHistoryMismatch('上一轮结束后原会话已有更新，请刷新历史后重试。', 409)
             previous = None
             if anchor:
                 # Read through the target and its preceding user prompt.
                 users = self.history_users(source,anchor=anchor)
                 matches = [index for index,row in enumerate(users) if row.get('transcriptAnchorId') == anchor]
                 if len(matches) != 1 or users[-1].get('transcriptAnchorId') != tip:
-                    raise CloudCliHistoryMismatch('No verified CloudCLI message anchor for this Desktop branch', 409)
+                    raise CloudCliHistoryMismatch('无法在 CloudCLI 中确认此次分叉对应的原消息。', 409)
                 index = matches[0]
                 original = users[index]
                 previous = users[index-1] if index else None
@@ -5016,13 +5024,13 @@ class CloudCliBackend:
                                       json.dumps(options).encode())
             fork = result.get('data', {}).get('sessionId')
             if not isinstance(fork,str) or fork == source or not CLOUDCLI_SESSION_ID.fullmatch(fork):
-                raise CloudCliError('CloudCLI did not return a valid Desktop branch')
+                raise CloudCliError('CloudCLI 未返回有效的对话分支。')
             minimum = 2 if previous is not None else 1
             deadline = time.monotonic() + 12
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
+                    raise CloudCliError('分叉或编辑前的历史与已核实的原对话不一致。',409)
                 try:
                     fork_users = self.history_users(fork,minimum=minimum,timeout=remaining)
                 except CloudCliError as error:
@@ -5047,7 +5055,7 @@ class CloudCliBackend:
                     # the same fork to catch up. Reject unrelated history immediately.
                     if timestamp is None or not any(row.get('content') == head.get('content')
                                                     and self.history_timestamp(row) == timestamp for row in preceding):
-                        raise CloudCliError('CloudCLI did not preserve the verified Desktop prefix',409)
+                        raise CloudCliError('分叉或编辑前的历史与已核实的原对话不一致。',409)
                 time.sleep(min(.25,max(0,deadline-time.monotonic())))
         return (fork,project,workspace,model,fork_anchor), (fork_anchor,fork_anchor) if anchor else None
 
@@ -5057,7 +5065,7 @@ class CloudCliBackend:
         bindings = db.execute('SELECT DISTINCT session FROM sessions WHERE scope=? LIMIT 2', (namespace,)).fetchall()
         if len(bindings) != 1 or not db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
                                                 (namespace, history)).fetchone():
-            raise CloudCliHistoryMismatch('Cannot verify the conversation history for Desktop compaction', 409)
+            raise CloudCliHistoryMismatch('无法核实用于桌面对话压缩的历史记录。', 409)
         session = bindings[0][0]
         row = db.execute('SELECT marker FROM compact_receipts WHERE scope=? AND history=? AND session=?',
                          (namespace, history, session)).fetchone()
@@ -5151,18 +5159,18 @@ class CloudCliBackend:
                                                               or active.history in stopped_requests):
                 raise CloudCliError(API_ONLY_TURN_RUNNING, 400)
             elif active.history not in stopped_requests:
-                raise CloudCliError('Another turn is already running in this CloudCLI conversation', 409)
+                raise CloudCliError('此 CloudCLI 对话已有另一轮任务正在运行。', 409)
         if active is not None:
             # Desktop may send the next message before the relay closes the old
             # stream. Only a stop marker for that exact request can cancel it.
             active.stop_requested.set()
             if not active.finished.wait(15):
-                raise CloudCliError('CloudCLI is still stopping the previous Desktop turn', 409)
+                raise CloudCliError('CloudCLI 正在停止上一轮对话，请稍后重试。', 409)
             if stream is not None and stream.disconnected():
-                raise ConnectionAbortedError('Desktop disconnected while stopping the previous turn')
+                raise ConnectionAbortedError('停止上一轮对话时桌面客户端已断开。')
             with self.active_lock:
                 if conversation in self.active_conversations:
-                    raise CloudCliError('Another turn is already running in this CloudCLI conversation', 409)
+                    raise CloudCliError('此 CloudCLI 对话已有另一轮任务正在运行。', 409)
                 self.active_conversations[conversation] = turn
         try:
             yield turn
@@ -5347,12 +5355,12 @@ class CloudCliBackend:
             lock_info = os.fstat(serial.fileno())
             if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.geteuid()
                 or lock_info.st_mode & 0o077):
-                raise CloudCliError('CloudCLI task lock is not private to the work account', 503)
+                raise CloudCliError('CloudCLI 任务锁的访问权限过宽，应仅允许工作账号访问。', 503)
             try:
                 mode = fcntl.LOCK_SH if self.parallel else fcntl.LOCK_EX
                 fcntl.flock(serial, mode | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise CloudCliError('CloudCLI is busy; wait for the current operation to finish', 409) from None
+                raise CloudCliError('CloudCLI 正忙，请等待当前操作完成。', 409) from None
             yield
 
     def request_previous_stop(self, data, session_header):
@@ -5378,21 +5386,21 @@ class CloudCliBackend:
 
     def run(self, manager, data, context_1m, session_header, stream=None, *, check_model=None, permission_mode=None):
         if not isinstance(data, dict) or not isinstance(data.get('model'), str):
-            raise CloudCliError('A configured CloudCLI model is required', 400)
+            raise CloudCliError('请指定已在 CloudCLI 配置的模型。', 400)
         effort = data.get('output_config', {})
         effort = effort.get('effort') if isinstance(effort, dict) else None
         if effort not in (None, 'default') and (not isinstance(effort, str) or effort not in CLOUDCLI_EFFORTS):
-            raise CloudCliError('Unsupported Claude effort', 400)
+            raise CloudCliError('Claude 不支持所选的推理强度。', 400)
         model, effort = self.resolve_model(data['model'], context_1m, effort)
         if check_model is not None:
             check_model(model)
         original = data.get('messages')
         if not isinstance(original, list) or any(not isinstance(m, dict) or m.get('role') not in ('system', 'user', 'assistant')
                                                   for m in original):
-            raise CloudCliError('Invalid CloudCLI messages', 400)
+            raise CloudCliError('CloudCLI 消息格式无效。', 400)
         messages = [m for m in original if m['role'] != 'system']
         if not messages or messages[-1]['role'] != 'user':
-            raise CloudCliError('CloudCLI messages must end with a user task', 400)
+            raise CloudCliError('最后一条 CloudCLI 消息必须是用户任务。', 400)
         scope = conversation_scope(data, session_header)
         side = desktop_side_question(data)
         if side is not None:
@@ -5411,14 +5419,14 @@ class CloudCliBackend:
             if partial_history is None and len(messages) >= 2:
                 partial_history = messages[:-1]
         if not messages or messages[-1]['role'] != 'user':
-            raise CloudCliError('CloudCLI requires a new user task after stopping', 400)
+            raise CloudCliError('上一轮已停止，请发送新的任务。', 400)
         latest = blocks(messages[-1].get('content'))
         namespace = self.identity+':'+scope
         skipped_card = skip_checkpoint = None
         if any(isinstance(part, dict) and part.get('type') == 'tool_result' for part in latest):
             diagnostic(stage='session_route')
             if not scope or self.config.get('desktopQuestions') is None:
-                raise CloudCliError('No matching pending question for this Desktop conversation', 409)
+                raise CloudCliError('找不到与当前桌面对话匹配的待答问题。', 409)
             skip = self.skipped_form_followup(messages, latest)
             if skip is None:
                 return self.answer(manager, data, messages, latest, namespace, stream, check_model)
@@ -5430,10 +5438,10 @@ class CloudCliBackend:
                 texts.append(part['text'])
             elif isinstance(part, dict) and part.get('type') in ('image', 'document'):
                 if len(attachments) == 10:
-                    raise CloudCliError('Desktop can send up to 10 attachments per turn', 413)
+                    raise CloudCliError('每轮最多可发送 10 个附件。', 413)
                 attachments.append(cloudcli_attachment(part, len(attachments)+1))
             else:
-                raise CloudCliError('CloudCLI cannot use this Desktop content block', 400)
+                raise CloudCliError('CloudCLI 不支持此桌面消息内容类型。', 400)
         desktop_mode = desktop_permission_mode(data, permission_mode)
         if any(PLAN_MODE_REMINDER.search(text) for text in texts):
             desktop_mode = 'plan'
@@ -5446,7 +5454,7 @@ class CloudCliBackend:
             files, attachment_previews = desktop_read_attachments(messages, visible_task, len(attachments)+1)
             attachments.extend(files)
         if len(attachments) > 10:
-            raise CloudCliError('Desktop can send up to 10 attachments per turn', 413)
+            raise CloudCliError('每轮最多可发送 10 个附件。', 413)
         # The composer can include an already executed /compact command in
         # the next message. Keep its raw text only for request identity.
         dispatch_task = (DESKTOP_LOCAL_COMMAND.sub('', task).strip()
@@ -5463,14 +5471,14 @@ class CloudCliBackend:
             desktop_mode = 'auto'
         tool_approvals = self.config.get('desktopToolApprovals', False)
         if not dispatch_task and not attachments:
-            raise CloudCliError('CloudCLI requires text for the user task', 400)
+            raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
         # Model checks can carry the current Desktop conversation ID. Reply
         # before opening a conversation slot or considering a history edit.
         if not attachments and desktop_model_probe(data, original, latest):
             return self.local_reply(data['model'], 'OK')
         if (not attachments and len(original) == 1 and not scope
                 and not data.get('tools') and not data.get('system') and task == '.'):
-            raise CloudCliError('CloudCLI requires text for the user task', 400)
+            raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
         if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
             title = cloudcli_title_response(title_task)
@@ -5479,13 +5487,13 @@ class CloudCliBackend:
         if not attachments and desktop_suggestion(messages):
             return self.local_reply(data['model'], '')
         if not attachments and webfetch_summary_request({**data, 'messages': messages}):
-            raise CloudCliError('Desktop WebFetch helper has no matching CloudCLI tool', 400)
+            raise CloudCliError('桌面网页读取请求没有对应的 CloudCLI 工具。', 400)
         if scope and len(messages) > 1 and not attachments and desktop_compaction_request(data.get('system', ''), task):
             before = history_signature(messages[:-1], 'cloudcli')
             with (self.conversation_slot(namespace), self.configuration_lock(),
                   closing(sqlite3.connect(self.path)) as db, db):
                 if namespace in self.paused_turns:
-                    raise CloudCliError('This CloudCLI conversation is waiting for a Desktop answer', 409)
+                    raise CloudCliError('此 CloudCLI 会话正在等待桌面端答复。', 409)
                 try:
                     receipt = self.compact_checkpoint(db, namespace, before, data['model'])
                     if manager.restore_desktop_history:
@@ -5542,12 +5550,12 @@ class CloudCliBackend:
                 if skipped_card:
                     if (paused.question.form is None or paused.question.block['id'] != skipped_card
                             or before not in paused.histories):
-                        raise CloudCliError('No matching pending MCP form for this Desktop conversation', 409)
+                        raise CloudCliError('当前桌面对话没有匹配的待填 MCP 表单。', 409)
                     if check_model is not None:
                         check_model(paused.progress.model)
                     interrupted_prefixes = [paused.expected]
                 if not set(interrupted_prefixes).intersection(paused.histories):
-                    raise CloudCliError('This CloudCLI conversation is waiting for a Desktop answer', 409)
+                    raise CloudCliError('此 CloudCLI 会话正在等待桌面端答复。', 409)
                 # Desktop explicitly stopped this exact card before sending a new task.
                 paused.timer.cancel()
                 self.expire_question(namespace, paused)
@@ -5627,7 +5635,7 @@ class CloudCliBackend:
                     # an old or foreign card through generic history recovery.
                     if not db.execute('SELECT 1 FROM sessions WHERE scope=? AND history=?',
                                       (namespace,skip_checkpoint)).fetchone():
-                        raise CloudCliError('No matching skipped MCP form for this Desktop conversation', 409)
+                        raise CloudCliError('当前桌面对话没有匹配的已跳过 MCP 表单。', 409)
                     saved, _ = self.session_binding(db, namespace, skip_checkpoint, position, None)
                 edit = None
                 restore_from = None
@@ -5709,7 +5717,7 @@ class CloudCliBackend:
                     host = self.config['hostControl']
                     if self.device:
                         if not project:
-                            raise CloudCliError('The paired session lacks a device project', 409)
+                            raise CloudCliError('已配对的会话缺少对应的设备项目。', 409)
                         if workspace is None:
                             workspace = self.allowed_workspace(self.desktop_directory(data, scope))
                     elif not host or 'projectWorkspaces' not in host:
@@ -5718,7 +5726,7 @@ class CloudCliBackend:
                     elif project is None or project == default:
                         cwd = self.desktop_directory(data, scope) if workspace != default_workspace else desktop_working_directory(data)
                         if cwd != PurePosixPath(default_workspace) and not (cwd is None and workspace == default_workspace):
-                            raise CloudCliError('The original CloudCLI session uses another file workspace; start a new Desktop conversation', 409)
+                            raise CloudCliError('原 CloudCLI 会话使用了其他工作目录，请在桌面端新建对话。', 409)
                         project, workspace = self.default_project()
                     else:
                         workspace = self.allowed_workspace(PurePosixPath(workspace)) if workspace else None
@@ -5908,7 +5916,9 @@ class Channel:
         # Unix socket 路径有约 108 字节上限；客户端 UUID 的完整状态路径过长。
         self.directory = Path(directory) if directory else Path.home()/'.local/state/scd'/hashlib.sha256(
             str(manager.directory).encode()).hexdigest()[:12]/client_id.removeprefix('desktop_')[:20]
-        if not self.directory.resolve().is_relative_to(Path.home().resolve()):raise GatewayError('Invalid CLI channel directory')
+        directory = self.directory.resolve()
+        home = Path.home().resolve()
+        if directory != home and home not in directory.parents:raise GatewayError('CLI 通道目录无效。')
         self.directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.maximum = data['max_tokens']
         project = desktop_project()
@@ -5933,18 +5943,18 @@ class Channel:
         hello = self.next(25)
         if hello.get('op') != 'hello.ok':
             self.close()
-            raise GatewayError('VPS CLI channel handshake failed')
+            raise GatewayError('VPS 的 CLI 通道握手失败，请检查连接。')
 
     def send(self, header):
         encoded = json.dumps(header, ensure_ascii=False).encode()
         if len(encoded) > 16 * 1024 * 1024:
-            raise GatewayError('CLI channel request too large', 413)
+            raise GatewayError('CLI 通道请求超过大小限制。', 413)
         with self.lock:
             try:
                 self.process.stdin.write(struct.pack('>II', len(encoded), 0) + encoded)
                 self.process.stdin.flush()
             except (OSError, ValueError):
-                raise GatewayError('VPS CLI channel disconnected')
+                raise GatewayError('VPS 的 CLI 通道已断开。')
 
     def reader(self):
         def read_n(n):
@@ -5969,9 +5979,9 @@ class Channel:
 
     def next(self, timeout=180):
         try:event = self.events.get(timeout=timeout)
-        except queue.Empty:raise GatewayError('VPS Claude Code timed out', 504)
+        except queue.Empty:raise GatewayError('等待 VPS 上的 Claude Code 响应超时。', 504)
         if event.get('op') == 'channel.error':
-            raise GatewayError('VPS CLI channel disconnected')
+            raise GatewayError('VPS 的 CLI 通道已断开。')
         return event
 
     def close(self):
@@ -6022,16 +6032,16 @@ class Conversation:
 
     def run(self, data):
         if not self.lock.acquire(blocking=False):
-            raise GatewayError('This conversation already has an active request', 409)
+            raise GatewayError('当前对话已有请求正在运行，请等待完成。', 409)
         try:
             self.last_used = time.monotonic()
             messages = data['messages']
             if self.pending:
                 if data['max_tokens']!=self.channel.maximum or data['model']!=self.turn_model:
-                    raise GatewayError('Model/output budget cannot change while a CLI tool call is pending',409)
+                    raise GatewayError('工具调用尚未完成，暂时无法更改模型或输出上限。',409)
                 supplied = {b.get('tool_use_id'): b for b in blocks(messages[-1]['content']) if b.get('type') == 'tool_result'}
                 if set(supplied) != set(self.pending):
-                    raise GatewayError('All pending tool results are required', 400)
+                    raise GatewayError('请提交所有待处理的工具结果。', 400)
                 for external_id, call in self.pending.items():
                     result = supplied[external_id]
                     self.channel.send({'op': 'turn.toolresult', 'turnId': self.turn_id, 'callId': call['callId'],
@@ -6040,8 +6050,8 @@ class Conversation:
             else:
                 content = blocks(messages[-1]['content'])
                 if any(b.get('type') == 'tool_result' for b in content):
-                    raise GatewayError('Tool session expired; start a new conversation', 409)
-                if not self.slots.acquire(blocking=False):raise GatewayError('Native CLI turn capacity is busy',429)
+                    raise GatewayError('工具会话已过期，请新建对话。', 409)
+                if not self.slots.acquire(blocking=False):raise GatewayError('原生 CLI 的并发名额已满，请稍后重试。',429)
                 self.has_slot=True
                 channel_data = {**data, '_desktop_title': None if self.session_id else desktop_title(messages),
                                 '_desktop_transient': self.transient}
@@ -6053,7 +6063,7 @@ class Conversation:
                     content.insert(0, {'type': 'text', 'text': 'Previous conversation (JSON, preserve roles and tool results):\n'+json.dumps(messages[:-1], ensure_ascii=False)})
                 system = '\n'.join(b.get('text', '') for b in blocks(data.get('system', '')) if b.get('type') == 'text')
                 if data.get('thinking', {}).get('type') == 'disabled':
-                    raise GatewayError('The native CLI cannot guarantee per-request thinking=disabled', 400)
+                    raise GatewayError('原生 CLI 无法为单次请求保证关闭思考模式。', 400)
                 tools = [] if data.get('tool_choice', {}).get('type') == 'none' else data.get('tools', [])
                 if tools:
                     system = (system+'\n\n'+DESKTOP_WORKSPACE).strip()
@@ -6081,15 +6091,15 @@ class Conversation:
                 remaining = min(deadline, tool_batch_deadline or deadline) - time.monotonic()
                 try:
                     if remaining <= 0:
-                        raise GatewayError('VPS Claude Code timed out', 504)
+                        raise GatewayError('等待 VPS 上的 Claude Code 响应超时。', 504)
                     event = self.channel.next(remaining)
                 except GatewayError as error:
                     if error.status == 504 and tool_batch_deadline is not None:
-                        raise GatewayError('VPS Claude Code did not deliver the complete tool call batch', 502) from error
+                        raise GatewayError('VPS 上的 Claude Code 未完整返回本批工具调用。', 502) from error
                     raise
                 if event.get('turnId') != self.turn_id:continue
                 op = event.get('op')
-                if op == 'turn.error':raise GatewayError('VPS Claude Code refused this request: '+str(event.get('code', 'unknown')))
+                if op == 'turn.error':raise GatewayError('VPS 上的 Claude Code 拒绝了本次请求。')
                 if op == 'turn.event':
                     try:line = json.loads(event['line'])
                     except (KeyError, ValueError):continue
@@ -6128,14 +6138,14 @@ class Conversation:
                             if native_error=='max_output_tokens' or (native_error is None and status is None and (stream_message.stop=='max_tokens' or line.get('stop_reason')=='max_tokens')):
                                 truncated=True;content=stream_message.partial()
                             else:
-                                raise GatewayError('VPS Claude Code could not complete the model request', status or 502)
+                                raise GatewayError('VPS 上的 Claude Code 未能完成模型请求。', status or 502)
                 elif op == 'turn.toolcall':
                     calls[event['callId']] = event
                 elif op == 'turn.exit':
                     if (event.get('code') != 0 or event.get('spawnError')) and not truncated:
-                        raise GatewayError('VPS Claude Code exited unsuccessfully')
+                        raise GatewayError('VPS 上的 Claude Code 异常退出，请检查其运行状态。')
                     if not truncated and (calls or stream_message.stop == 'tool_use'):
-                        raise GatewayError('VPS Claude Code exited before delivering the complete tool call batch', 502)
+                        raise GatewayError('VPS 上的 Claude Code 在完整返回本批工具调用前已退出。', 502)
                     self.turn_id = None
                     stop = 'max_tokens' if truncated else 'end_turn'
                     if not truncated:content=stream_message.partial() or content
@@ -6183,7 +6193,7 @@ class Conversation:
                 calls.clear()
                 tool_batch_deadline = None
                 stream_message = StreamMessage()
-            if not content and stop!='max_tokens':raise GatewayError('VPS Claude Code returned no assistant content')
+            if not content and stop!='max_tokens':raise GatewayError('VPS 上的 Claude Code 未返回回复内容。')
             response = {'id': 'msg_'+uuid.uuid4().hex, 'type': 'message', 'role': 'assistant', 'model': data['model'],
                         'content': content, 'stop_reason': stop, 'stop_sequence': None,
                         'usage': {**usage, **{k: int(usage.get(k, 0)) for k in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}}}
@@ -6298,10 +6308,10 @@ class Manager:
             if results:
                 candidates = [c for c in self.conversations if c.scope == scope and results == set(c.pending)]
                 if len(candidates) != 1:
-                    raise GatewayError('Tool session expired; restart this conversation', 409)
+                    raise GatewayError('工具会话已过期，请重新开始对话。', 409)
                 conversation = candidates[0]
                 if conversation.handling:
-                    raise GatewayError('This conversation already has an active request', 409)
+                    raise GatewayError('当前对话已有请求正在运行，请等待完成。', 409)
             else:
                 # WebFetch summarizes the page before returning its tool result.
                 # Tie the helper to a pending WebFetch in this same client session.
@@ -6311,7 +6321,7 @@ class Manager:
                     transient = True
                 if not transient and any(not c.transient and c.scope == scope and (scope or (len(messages) > 1 and c.incoming == prefix))
                                          for c in self.conversations):
-                    raise GatewayError('This conversation already has an active request', 409)
+                    raise GatewayError('当前对话已有请求正在运行，请等待完成。', 409)
                 conversation = Conversation(self, self.webfetch_slots if webfetch_parent else self.live_slots)
                 conversation.scope = scope
                 conversation.transient = transient
@@ -6443,7 +6453,7 @@ class CloudCliMessagesStream:
             })
             self.last_output = time.monotonic()
         except OSError:
-            raise ConnectionAbortedError('Desktop disconnected during a CloudCLI stream') from None
+            raise ConnectionAbortedError('接收 CloudCLI 流式回复时桌面客户端已断开。') from None
 
     def close_block(self):
         if self.open_kind is not None:
@@ -6530,7 +6540,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def message_error(self, stream, code, error_type, message, *, error_code=None):
-        payload = {'type': 'error', 'error': {'type': error_type, 'message': message}}
+        payload = {'type': 'error', 'error': {'type': error_type, 'message': gateway_error_text(message, code)}}
         if error_code is not None:
             payload['error']['code'] = error_code
         try:
@@ -6545,13 +6555,13 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if not self.authorized():return self.reply(401, {'error': {'type': 'authentication_error', 'message': 'Local bridge token required'}})
+        if not self.authorized():return self.reply(401, {'error': {'type': 'authentication_error', 'message': '请提供本机桥接的访问凭据。'}})
         if self.path == '/health':return self.reply(200, self.manager.status())
         if self.path.split('?')[0] == '/v1/models':
             try:return self.reply(200, self.manager.catalog(web_desktop=self.path.partition('?')[2] == 'catalog=web'))
             except (GatewayError, OSError, ValueError, TypeError, AttributeError):
-                return self.reply(503, {'error': {'type': 'api_error', 'message': 'Native Claude Code model discovery unavailable'}})
-        self.reply(404, {'error': {'type': 'not_found_error', 'message': 'Unknown CLI bridge endpoint'}})
+                return self.reply(503, {'error': {'type': 'api_error', 'message': '暂时无法读取原生 Claude Code 的模型列表。'}})
+        self.reply(404, {'error': {'type': 'not_found_error', 'message': '找不到请求的 CLI 桥接接口。'}})
 
     def execute_message(self, data, **options):
         if self.manager.cloudcli is not None and desktop_side_question(data) is None:
@@ -6563,7 +6573,7 @@ class Handler(BaseHTTPRequestHandler):
                 if response is not None:
                     return response
         if not self.manager.capacity.acquire(blocking=False):
-            raise GatewayError('Too many active Desktop requests', 429)
+            raise GatewayError('桌面端同时运行的请求过多，请稍后重试。', 429)
         try:
             return self.manager.run(data, **options)
         finally:
@@ -6577,13 +6587,13 @@ class Handler(BaseHTTPRequestHandler):
     def desktop_stop(self, manager):
         turn_id = self.headers.get(DESKTOP_TURN_HEADER, '')
         if not re.fullmatch(r'[0-9a-f]{32}', turn_id):
-            return self.message_error(None, 400, 'invalid_request_error', 'Invalid Desktop turn identifier')
+            return self.message_error(None, 400, 'invalid_request_error', '桌面对话轮次标识无效。')
         backend = manager.cloudcli if manager is not None else None
         return self.reply(200, {'stopping': bool(backend and backend.stop_desktop_turn(turn_id))})
 
     def handle_messages(self):
         self.close_connection = True
-        if not self.authorized():return self.reply(401, {'error': {'type': 'authentication_error', 'message': 'Local bridge token required'}})
+        if not self.authorized():return self.reply(401, {'error': {'type': 'authentication_error', 'message': '请提供本机桥接的访问凭据。'}})
         if self.path == '/shutdown':
             self.reply(200, {'ok': True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -6592,14 +6602,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == DESKTOP_STOP_PATH:
             return self.desktop_stop(self.manager)
         if path not in (MESSAGES_PATH, COUNT_TOKENS_PATH):
-            return self.reply(501, {'error': {'type': 'api_error', 'message': 'This endpoint is not supported by the VPS CLI bridge'}})
+            return self.reply(501, {'error': {'type': 'api_error', 'message': 'VPS 的 CLI 桥接不支持该接口。'}})
         stream = None
         try:
             diagnostic(stage='request_decode')
-            if self.headers.get('Transfer-Encoding'):raise GatewayError('Content-Length required', 400)
+            if self.headers.get('Transfer-Encoding'):raise GatewayError('请求缺少 Content-Length。', 400)
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= MAX_MESSAGES_REQUEST:
-                raise GatewayError('Messages request exceeds 64 MiB or is empty', 413)
+                raise GatewayError('消息请求为空或超过 64 MiB 限制。', 413)
             self.connection.settimeout(30)
             diagnostic(requestBytes=length)
             data = json.loads(self.rfile.read(length))
@@ -6609,7 +6619,7 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(data.get(field), list):
                         diagnostic(**{name: min(1000000, len(data[field]))})
             if path == COUNT_TOKENS_PATH:
-                return self.message_error(None, 404, 'not_found_error', 'Token counting is unavailable on this CLI bridge')
+                return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。')
             if isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),
@@ -6635,9 +6645,9 @@ class Handler(BaseHTTPRequestHandler):
             self.route_conflict = getattr(error, 'route_reason', None)
             self.message_error(stream, error.status, getattr(error, 'error_type', 'api_error'), str(error))
         except (ValueError, TypeError, KeyError, AttributeError):
-            self.message_error(stream, 400, 'invalid_request_error', 'Invalid Messages request')
+            self.message_error(stream, 400, 'invalid_request_error', '消息请求格式无效。')
         except sqlite3.Error:
-            self.message_error(stream, 503, 'api_error', 'Desktop conversation history unavailable')
+            self.message_error(stream, 503, 'api_error', '桌面对话历史暂不可用，请稍后重试。')
         except (OSError, BrokenPipeError):pass
 
 
@@ -6698,12 +6708,12 @@ def manage(directory, request):
     directory = Path(directory)
     marker = directory/'component.json'
     if directory.is_symlink() or (directory.exists() and any(directory.iterdir()) and not marker.is_file()):
-        raise GatewayError('Unknown gateway directory; refusing to overwrite')
+        raise GatewayError('无法识别现有网关目录，已停止写入。')
     if marker.exists() and (marker.is_symlink() or json.loads(marker.read_text()).get('managedBy') != 'safe-code-desktop-vps'):
-        raise GatewayError('Unknown gateway owner')
+        raise GatewayError('无法确认网关所属账号。')
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     for name in ('config.json', 'running.json'):
-        if (directory/name).is_symlink():raise GatewayError('Gateway state must not be a symlink')
+        if (directory/name).is_symlink():raise GatewayError('网关状态目录不能是符号链接。')
     marker.write_text(json.dumps({'managedBy': 'safe-code-desktop-vps'}))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     running = directory/'running.json'
@@ -6712,26 +6722,26 @@ def manage(directory, request):
         return {'ready':False,'port':0,'instance':'','warning':None}
     if running.exists():
         state = json.loads(running.read_text())
-        if state.get('managedBy') != 'safe-code-desktop-vps':raise GatewayError('Unknown gateway state')
+        if state.get('managedBy') != 'safe-code-desktop-vps':raise GatewayError('无法识别网关状态。')
         config = json.loads(configpath.read_text())
         headers = {'Authorization': 'Bearer '+config['token']}
         try:
             with opener.open(urllib.request.Request('http://127.0.0.1:'+str(state['port'])+'/health', headers=headers), timeout=3) as response:
                 health = json.load(response)
-            if health.get('instance') != config['instance']:raise GatewayError('Gateway instance changed')
+            if health.get('instance') != config['instance']:raise GatewayError('网关实例已变更，请重新连接。')
             with opener.open(urllib.request.Request('http://127.0.0.1:'+str(state['port'])+'/shutdown', data=b'', headers=headers), timeout=3):pass
             for _ in range(100):
                 if not running.exists():break
                 time.sleep(.1)
-            if running.exists():raise GatewayError('Previous gateway is still stopping')
+            if running.exists():raise GatewayError('上一个网关实例仍在停止，请稍后重试。')
         except (OSError, ValueError):
             # 从未向不确定身份的 PID 发信号；过期监听文件本身不等于可杀的进程。
-            if Path('/proc/'+str(state.get('pid', -1))).exists():raise GatewayError('Gateway stop could not be verified')
+            if Path('/proc/'+str(state.get('pid', -1))).exists():raise GatewayError('无法确认网关已停止，请检查服务状态。')
             running.unlink(missing_ok=True)
     if request['action'] == 'stop':
         configpath.unlink(missing_ok=True)
         return {'ready': False, 'port': 0, 'instance': '', 'warning': None}
-    if request['action'] != 'start':raise GatewayError('Unknown gateway action', 400)
+    if request['action'] != 'start':raise GatewayError('无法识别网关操作。', 400)
     try:
         verify_cloudcli_agent(require_cloudcli_config())
     except GatewayError as error:
@@ -6746,7 +6756,7 @@ def manage(directory, request):
             if state.get('instance') == config['instance']:
                 return {'ready': True, 'port': state['port'], 'instance': config['instance'], 'warning': None}
         time.sleep(.1)
-    raise GatewayError('VPS gateway did not start')
+    raise GatewayError('VPS 网关未能启动，请检查服务状态。')
 
 
 if __name__ == '__main__':

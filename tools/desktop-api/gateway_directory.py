@@ -347,7 +347,7 @@ from connector import Connector, RemoteError
 from gateway_directory import DirectoryError, remote_issue
 client = Connector(Path(sys.argv[2]))
 if client.source.resolve() != Path(sys.argv[3]).resolve():
-    raise ValueError('Gateway identity is associated with another instance.')
+    raise ValueError('此网关身份已关联到其他实例。')
 request = json.load(sys.stdin)
 try:
     target = request.pop('gateway_target', None)

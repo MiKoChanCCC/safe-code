@@ -48,7 +48,7 @@ def digest(value):
 @contextmanager
 def pairing_lock(state, owner):
     if not isinstance(owner, str) or not KEY_ID.fullmatch(owner):
-        raise DeviceError('Invalid Key ID')
+        raise DeviceError('Key ID 无效。')
     folder = state/'device-locks'
     folder.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(folder/owner, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -174,9 +174,9 @@ class OwnerHosts:
 
     def path(self, owner, device):
         if not isinstance(owner, str) or not KEY_ID.fullmatch(owner) or not self.active_key(owner):
-            raise DeviceError('SafeCode Key cannot reuse an SSH device')
+            raise DeviceError('此 Key 无法复用该 SSH 设备。')
         if not isinstance(device, str) or not SSH_DEVICE.fullmatch(device):
-            raise DeviceError('Invalid SSH device')
+            raise DeviceError('SSH 设备无效。')
         return self.state/'ssh-devices'/(owner+'-'+device)
 
     def active_key(self, owner):
@@ -189,7 +189,7 @@ class OwnerHosts:
             with os.fdopen(os.open(folder/name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                    raise DeviceError('Invalid SSH device configuration')
+                    raise DeviceError('SSH 设备配置无效。')
                 return stream.read(8193)
         try:
             lines = read_private('config').decode().splitlines()
@@ -202,13 +202,13 @@ class OwnerHosts:
             login = next((m[1] for line in lines if (m := re.fullmatch(r'\s*User\s+([\w.@\\-]{1,128})\s*', line))), None)
             return alias[1], hashlib.sha256(public_key).hexdigest(), shlex.join(['ssh', '-F', str(folder/'config'), alias[1]]), login
         except (OSError, ValueError):
-            raise DeviceOffline('The verified SSH tunnel is unavailable') from None
+            raise DeviceOffline('已验证的 SSH 隧道不可用，请检查连接。') from None
 
     def bind(self, owner, client_id, hostname):
         device = 'ssh-'+client_id if isinstance(client_id, str) else ''
         target = self.path(owner, device)
         if not isinstance(hostname, str) or not re.fullmatch(r'[\w .-]{1,48}', hostname) or not hostname.strip():
-            raise DeviceError('Invalid SSH device name')
+            raise DeviceError('SSH 设备名称无效。')
         alias, identity, _, _ = self.identity(device)
         proof = secrets.token_urlsafe(32)
         with pairing_lock(self.state, owner):
@@ -223,7 +223,7 @@ class OwnerHosts:
     def authenticate(self, owner, platform, device, proof, *, missing_ok=False):
         target = self.path(owner, device)
         if platform not in ('windows', 'macos') or not isinstance(proof, str) or not PROOF.fullmatch(proof):
-            raise DeviceError('Invalid SSH device proof')
+            raise DeviceError('SSH 设备的验证凭据无效，请重新验证设备。')
         try:
             with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
                 record = json.loads(stream.read(4096))
@@ -231,10 +231,10 @@ class OwnerHosts:
                 raise ValueError()
         except FileNotFoundError:
             if not missing_ok:
-                raise DeviceError('Invalid SSH device proof') from None
+                raise DeviceError('SSH 设备的验证凭据无效，请重新验证设备。') from None
             return target, None
         except (OSError, KeyError, TypeError, ValueError):
-            raise DeviceError('Invalid SSH device proof') from None
+            raise DeviceError('SSH 设备的验证凭据无效，请重新验证设备。') from None
         return target, record
 
     def chat_binding(self, owner, platform, device, proof):
@@ -242,7 +242,7 @@ class OwnerHosts:
         require_paired_device(self.state, owner, device)
         alias, identity, command, login = self.identity(device)
         if not hmac.compare_digest(identity, record['identity']):
-            raise DeviceError('The SSH device was changed')
+            raise DeviceError('SSH 设备已变更，请重新验证。')
         return {'id':device,'platform':platform,'hostname':record['hostname'],'username':login,'alias':alias,
                 'command':command,'workspace_machine':self.workspace_machine(device, platform, login)}
 
@@ -304,24 +304,24 @@ class Devices:
 
     def enrolled(self, owner, platform, device, proof, *, require_current=True, missing_ok=False):
         if not isinstance(device, str) or not DEVICE.fullmatch(device) or not self.permitted(owner):
-            raise DeviceError('Device pairing is unavailable')
+            raise DeviceError('设备配对服务暂不可用。')
         with closing(self.connect()) as db:
             row = db.execute('SELECT * FROM devices WHERE id=? AND owner=? AND platform=?',
                              (device, owner, platform)).fetchone()
             if row is None and missing_ok and isinstance(proof, str) and PROOF.fullmatch(proof):
                 return None
             if row is None or not self.proof_matches(row, proof):
-                raise DeviceError('Unknown device pairing')
+                raise DeviceError('找不到该设备的配对记录。')
             if require_current and paired_device(self.state, owner, db) != device:
                 raise DeviceAlreadyBound('这把 Key 已绑定其他 Safe Code 设备，请先解除原设备绑定。')
         return row
 
     def prepare(self, owner, platform, hostname):
         if not self.permitted(owner):
-            raise DeviceError('Device pairing is unavailable')
+            raise DeviceError('设备配对服务暂不可用。')
         if (platform not in ('macos', 'windows') or not isinstance(hostname, str)
             or not re.fullmatch(r'[\w .-]{1,48}', hostname) or not hostname.strip()):
-            raise DeviceError('Invalid device name')
+            raise DeviceError('设备名称无效。')
         device = secrets.token_hex(10)
         alias = ('win-' if platform == 'windows' else 'mac-')+device
         proof = secrets.token_urlsafe(32)
@@ -329,7 +329,7 @@ class Devices:
         with pairing_lock(self.state, owner), closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             if not self.permitted(owner):
-                raise DeviceError('Device pairing is unavailable')
+                raise DeviceError('设备配对服务暂不可用。')
             pending = db.execute('SELECT * FROM devices WHERE owner=? AND ready=0 AND expires<=?',
                                  (owner, int(time.time()))).fetchall()
             for row in pending:
@@ -340,7 +340,7 @@ class Devices:
             occupied = {row[0] for row in db.execute('SELECT port FROM devices')}
             port = next((p for p in PORTS if p not in occupied), None)
             if port is None:
-                raise DeviceError('Device pairing capacity reached')
+                raise DeviceError('已达到设备配对数量上限。')
             folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             folder.mkdir(mode=0o700)
             key = folder/'identity'
@@ -356,19 +356,19 @@ class Devices:
                 for name in ('identity', 'identity.pub'):
                     (folder/name).unlink(missing_ok=True)
                 folder.rmdir()
-                raise DeviceError('Could not prepare the device identity') from None
+                raise DeviceError('无法准备设备身份凭据。') from None
         return {'deviceId': device, 'deviceProof': proof, 'alias': alias, 'port': port,
                 'publicKey': ' '.join(public[:2]), 'proxyName': alias}
 
     def configure(self, row, username, key):
         if (not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', username)
             or not isinstance(key, str) or not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,128}', key)):
-            raise DeviceError('Invalid SSH login or host public key')
+            raise DeviceError('SSH 登录信息或主机公钥无效。')
         if row['ready']:
             if row['username'] != username or row['hostkey'] != key:
-                raise DeviceError('Device SSH identity changed; pair it again')
+                raise DeviceError('设备的 SSH 身份已变更，请核对设备后重新配对。')
         if row['expires'] <= time.time():
-            raise DeviceError('Device pairing expired before verification')
+            raise DeviceError('配对在验证完成前已过期，请重新配对。')
         folder = self.ssh_folder(row['id'])
         pin = 'safecode-device-'+row['id']
         config = folder/'config'
@@ -399,12 +399,12 @@ class Devices:
             if result.stdout.strip().split('\\')[-1].casefold() != username.casefold():
                 raise ValueError()
         except (OSError, ValueError, subprocess.SubprocessError):
-            raise DeviceError('The private SSH connection could not be verified') from None
+            raise DeviceError('无法验证专用 SSH 连接。') from None
         with closing(self.connect()) as db, db:
             changed = db.execute('UPDATE devices SET ready=1,username=?,hostkey=? WHERE id=? AND proof=? AND expires>?',
                                  (username, key, row['id'], row['proof'], int(time.time()))).rowcount
         if not changed:
-            raise DeviceError('Device pairing expired before verification')
+            raise DeviceError('配对在验证完成前已过期，请重新配对。')
         return self.command(row)
 
     def command(self, row):
@@ -460,7 +460,7 @@ class Devices:
     def chat_binding(self, owner, platform, device, proof):
         row = self.enrolled(owner, platform, device, proof)
         if not row['ready'] or row['expires'] <= time.time():
-            raise DeviceOffline('SafeCode device control is offline')
+            raise DeviceOffline('SafeCode 设备控制已离线。')
         try:
             with socket.create_connection(('127.0.0.1', row['port']), timeout=2) as connection:
                 prefix = b'SSH-'
@@ -476,7 +476,7 @@ class Devices:
                     if not chunk or not prefix.startswith(received):
                         raise OSError()
         except OSError:
-            raise DeviceOffline('SafeCode device control is offline') from None
+            raise DeviceOffline('SafeCode 设备控制已离线。') from None
         return {'id': row['id'], 'platform': row['platform'], 'hostname': row['hostname'],
                 'username': row['username'], 'alias': row['alias'], 'command': self.command(row),
                 'workspace_machine':workspace_machine(row['platform'], row['username'], row['hostkey'])}
@@ -491,10 +491,10 @@ class Devices:
 def read_json(handler):
     length = int(handler.headers.get('Content-Length', '0'))
     if handler.headers.get('Transfer-Encoding') or not 0 < length <= MAX_JSON:
-        raise DeviceError('Invalid device request')
+        raise DeviceError('设备请求无效。')
     body = json.loads(handler.rfile.read(length))
     if not isinstance(body, dict):
-        raise DeviceError('Invalid device request')
+        raise DeviceError('设备请求无效。')
     return body
 
 
@@ -532,7 +532,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     callback = args.callback_file.read_text().strip()
     if not re.fullmatch(r'/[a-f0-9]{48}', callback):
-        parser.error('Invalid callback path')
+        parser.error('回调路径无效。')
     with ThreadingHTTPServer(('127.0.0.1', args.port), FrpAuthorization) as server:
         server.callback = callback
         server.devices = Devices(args.state)

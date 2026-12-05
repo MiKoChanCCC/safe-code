@@ -367,6 +367,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         c.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",t.Key);
         c.DefaultRequestHeaders.Add("X-SafeCode-Platform",OperatingSystem.IsMacOS()?"macos":"windows");
         c.DefaultRequestHeaders.Add("X-SafeCode-Client","safecode-desktop");
+        c.DefaultRequestHeaders.AcceptLanguage.ParseAdd("zh-CN");
         return c;
     }
 
@@ -398,12 +399,15 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 if(error.RootElement.ValueKind==JsonValueKind.Object &&
                     error.RootElement.TryGetProperty("error",out var details) && details.ValueKind==JsonValueKind.Object)
                 {
-                    if(optional && response.StatusCode==HttpStatusCode.Forbidden &&
-                        details.TryGetProperty("message",out var message) &&
-                        message.GetString()=="Device control is unavailable for this Key")return null;
-                    if(details.TryGetProperty("code",out var code) && code.ValueKind==JsonValueKind.String)
+                    string? code = details.TryGetProperty("code", out var reason) && reason.ValueKind == JsonValueKind.String
+                        ? reason.GetString() : null;
+                    if (optional && response.StatusCode == HttpStatusCode.Forbidden &&
+                        (code == "device_not_allowed" || (code is null && details.TryGetProperty("message", out var message) &&
+                         message.ValueKind == JsonValueKind.String && message.GetString() == "Device control is unavailable for this Key")))
+                        return null;
+                    if(code != null)
                     {
-                        string? explanation = code.GetString() switch
+                        string? explanation = code switch
                         {
                             "device_not_configured" => "此 VPS 尚未安装私有设备服务。请在「网关设置」升级或修复网关。",
                             "device_not_allowed" => "网关未允许这把 Key 配对。请联系签发人更新网关并检查 Key 状态。",
@@ -560,7 +564,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             if(path!="/v1/messages")headerWait.CancelAfter(TimeSpan.FromMinutes(11));
             using var res=await SendWithDeviceRecoveryAsync(client,req,connection,ctx.Request.Body,headerWait.Token);
             if (scopedMode && res.StatusCode == HttpStatusCode.NotFound &&
-                (await GatewayErrorDetailsAsync(res,ctx.RequestAborted)).Message == "Unknown endpoint")
+                (await GatewayErrorDetailsAsync(res,ctx.RequestAborted)) is { Code: "unknown_endpoint" } or { Message: "Unknown endpoint" or "找不到请求的接口。" })
             {
                 await RelayError(ctx,409,"invalid_request_error","gateway_permission_mode_unsupported",
                     "此网关版本不支持桌面权限模式，请让管理员在网关设置中更新网关后重试。");
@@ -712,6 +716,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private static Task RelayError(HttpContext ctx,int status,string type,string code,string message)
     {
         ctx.Response.StatusCode=status;
+        message=UserErrorText.Format(message);
         return ctx.Response.WriteAsJsonAsync(new {type="error",error=new {type,code,message}},ctx.RequestAborted);
     }
 
@@ -1281,7 +1286,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         bool unbindPending=saved?.UnbindPending==true;
         return new{configured=saved!=null,running=relay!=null&&!unbindPending,
             deviceAlias=saved?.Device?.Alias,connection.StartedAt,connection.GatewayConnected,connection.MissingWebAccount,unbindPending,
-            error=error??(unbindPending?UnbindPendingMessage:null)};
+            error=error!=null ? UserErrorText.Format(error) : unbindPending?UnbindPendingMessage:null};
     }
     // The classifier accepts permission checks only. Publishing it as a chat model
     // also makes it compete with the real Sonnet family default in Desktop.
@@ -1353,7 +1358,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var body=JsonNode.Parse(await response.Content.ReadAsStringAsync(ct));
             try{return ReadWebCatalog(body);}
             catch(IOException e){throw new InvalidOperationException("网关没有返回可用的聊天模型，请检查 Key 的模型权限。",e);}
-            catch(Exception e) when(e is InvalidOperationException or FormatException or InvalidCastException){throw new JsonException("Invalid model",e);}
+            catch(Exception e) when(e is InvalidOperationException or FormatException or InvalidCastException){throw new JsonException("模型配置无效。",e);}
         }
         catch(JsonException){throw new InvalidOperationException("网关返回的模型目录格式无效，请检查网关地址及登录页重定向。");}
         catch(HttpRequestException)
@@ -1856,7 +1861,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     catch(Exception error) when(error is IOException or HttpRequestException or InvalidOperationException
                                                 or OperationCanceledException or JsonException)
                     {
-                        return Status("解绑未确认："+error.Message);
+                        return Status("解绑未确认："+UserErrorText.Describe(error));
                     }
                 }
                 var lib=Library(s);

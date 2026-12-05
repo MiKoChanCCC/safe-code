@@ -20,6 +20,25 @@ def error_code(error):
     if isinstance(error,subprocess.TimeoutExpired):return 'timeout'
     return 'operation_failed'
 
+def deployment_error_text(error):
+    detail = str(error).strip()
+    # Command failures may contain a traceback, a translated filename or credentials.
+    for pattern, hint in (
+        ('is_relative_to', '服务器上的 Python 不支持当前部署脚本的路径检查，请更新 SafeCode 后重试。'),
+        ('no space left on device', '服务器磁盘空间不足，请清理空间后重新部署。'),
+        ('permission denied', '工作账号无权访问所需文件或目录，请检查权限后重试。'),
+        ('no such file or directory', '服务器上找不到所需的文件或目录，请检查安装状态。'),
+        ('timed out', '服务器操作超时，请检查连接和任务状态后重试。'),
+    ):
+        if pattern in detail.lower():
+            return hint
+    if re.search(r'[\u3400-\u9fff]', detail) and not re.search(
+            r'Traceback|\w+(?:Error|Exception):|(?:[A-Za-z]+ ){2,}[a-z]{2,}\b', detail):
+        return detail
+    if isinstance(error, json.JSONDecodeError):
+        return '服务器配置或任务结果无法解析，请提交反馈。'
+    return '服务器未完成此操作。请检查当前部署步骤，在「更新与反馈」中提交问题。'
+
 LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
@@ -27,6 +46,9 @@ INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nT
 INPUT_ENVIRONMENT='export XMODIFIERS="@im=fcitx"\nexport GTK_IM_MODULE=fcitx\nexport QT_IM_MODULE=fcitx\n'
 INPUT_PROFILE='[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=pinyin\n\n[Groups/0/Items/0]\nName=keyboard-us\nLayout=\n\n[Groups/0/Items/1]\nName=pinyin\nLayout=\n\n[GroupOrder]\n0=Default\n'
 TASKS=['account','localization','desktop','chrome','input','claude','ssh']
+def path_within(path, root):
+    return path == root or root in path.parents
+
 def os_info():
     data={}
     for line in Path('/etc/os-release').read_text().splitlines():
@@ -102,17 +124,20 @@ def account():
 def home():return Path(pwd.getpwnam(account()['username']).pw_dir)
 USER_FILES = r"""
 import json,os,pathlib,re,sys,tempfile
+def path_within(path, root):
+    return path == root or root in path.parents
+
 request=json.load(sys.stdin);base=pathlib.Path(os.environ['HOME']).resolve();relative=pathlib.Path(request['relative'])
 if relative.is_absolute() or '..' in relative.parts:raise ValueError('用户目录路径无效。')
 target=base/relative;operation=request['operation']
 checked=target.parent.resolve() if operation in ['alias','check_alias','remove_alias'] else target.resolve()
-if not checked.is_relative_to(base):raise ValueError('用户配置路径指向主目录之外，已拒绝操作。')
+if not path_within(checked, base):raise ValueError('用户配置路径指向主目录之外，已拒绝操作。')
 os.umask(0o077)
 if operation=='gateway_cleanup':
     import shutil
     for path in request['paths']:
         item=base/path
-        if not item.is_relative_to(base) or '..' in item.parts or item.resolve()!=item:
+        if not path_within(item, base) or '..' in item.parts or item.resolve()!=item:
             raise ValueError('检测到重定向的数据路径，已停止清理。')
         if item.exists():
             if item.is_dir():shutil.rmtree(item)
@@ -232,7 +257,7 @@ if operation=='codex_bridge':
     action=request['action'];state=target;marker=state/'safe-code-component.json';ssh=base/'.ssh';auth=ssh/'authorized_keys'
     if action not in ['install','remove']:raise ValueError('适配器操作无效。')
     for path in [state,ssh,auth]:
-        if not path.resolve().is_relative_to(base):raise ValueError('适配器配置路径越界，已拒绝。')
+        if not path_within(path.resolve(), base):raise ValueError('适配器配置路径越界，已拒绝。')
     if auth.is_symlink():raise ValueError('SSH 授权文件为链接，未修改。')
     if state.exists() and any(state.iterdir()) and not marker.is_file():raise ValueError('适配器状态目录已有未知内容，未覆盖。')
     if action=='remove' and not state.exists():print(json.dumps({'ready':False,'warning':None}));sys.exit(0)
@@ -240,7 +265,7 @@ if operation=='codex_bridge':
     state.mkdir(mode=0o700,parents=True,exist_ok=True);state.chmod(0o700)
     def atomic(path,content,mode=0o600):
         path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        if not path.parent.resolve().is_relative_to(base) or path.is_symlink():raise ValueError('适配器文件路径异常，未写入。')
+        if not path_within(path.parent.resolve(), base) or path.is_symlink():raise ValueError('适配器文件路径异常，未写入。')
         with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:f.write(content);tmp=pathlib.Path(f.name)
         tmp.chmod(mode);os.replace(tmp,path)
     if action=='install' and not marker.exists():atomic(marker,json.dumps({'managedBy':'safe-code','sourceHash':request['sourceHash']}))
@@ -294,7 +319,7 @@ if operation=='codex_bridge':
         if help_result.returncode or not all(flag in help_result.stdout+help_result.stderr for flag in ['--tools','--strict-mcp-config']):raise ValueError('Claude Code 不支持所需工具限制，请先更新 Claude Code。')
         if marker.exists() and json.loads(marker.read_text()).get('sourceHash')!=digest and (state/'run/daemon.sock').exists():raise ValueError('旧适配器组件仍在使用，请先结束相关会话再更新。')
         library=base/'.local/share/safe-code/codex-bridge'/digest[:16]
-        if not library.resolve().is_relative_to(base):raise ValueError('适配器程序目录越界。')
+        if not path_within(library.resolve(), base):raise ValueError('适配器程序目录越界。')
         for name,encoded in request['files'].items():
             rel=pathlib.Path(name)
             if rel.is_absolute() or '..' in rel.parts:raise ValueError('适配器文件名无效。')
@@ -323,7 +348,7 @@ if operation=='codex_bridge':
 if operation=='install_claude':
     import shutil
     directory=base/'.local/share/claude/versions'
-    if not directory.resolve().is_relative_to(base):raise ValueError('Claude Code 安装路径指向主目录之外。')
+    if not path_within(directory.resolve(), base):raise ValueError('Claude Code 安装路径指向主目录之外。')
     directory.mkdir(parents=True,exist_ok=True)
     destination=directory/request['release']
     with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
@@ -361,7 +386,7 @@ if operation=='read':
 if operation in ['alias','check_alias']:
     destination=pathlib.Path(request['destination'])
     if target.is_symlink():
-        if target.readlink()!=destination:raise ValueError('目标已存在其他符号链接，未覆盖。')
+        if pathlib.Path(os.readlink(target))!=destination:raise ValueError('目标已存在其他符号链接，未覆盖。')
         sys.exit(0)
     if target.exists():
         if not target.is_dir() or any(target.iterdir()):raise ValueError('服务器目录不是空目录，请选择新的或空的目录：'+str(target))
@@ -371,7 +396,7 @@ if operation in ['alias','check_alias']:
     target.parent.mkdir(parents=True,exist_ok=True);target.symlink_to(destination,target_is_directory=True);sys.exit(0)
 if operation=='remove_alias':
     destination=pathlib.Path(request['destination'])
-    if target.is_symlink() and target.readlink()==destination:target.unlink();target.mkdir(mode=0o700)
+    if target.is_symlink() and pathlib.Path(os.readlink(target))==destination:target.unlink();target.mkdir(mode=0o700)
     sys.exit(0)
 if operation in ['remove_exact','write_if_missing','session_environment']:
     if target.is_symlink() or target.exists() and (not target.is_file() or target.stat().st_size>1048576):
@@ -693,7 +718,7 @@ def create_directory(options):
     name=options.get('name','').strip();parent=options.get('path','') or str(home()/'workspace')
     if not name or len(name)>128 or name in ('.','..') or any(c in name for c in '/\\\0\r\n'):raise RuntimeError('文件夹名称须为 1–128 个字符，不能包含路径分隔符或换行。')
     target=Path(parent)/name
-    if not Path(parent).is_absolute() or '..' in Path(parent).parts or not target.is_relative_to(home()):raise RuntimeError('请在工作用户主目录内新建文件夹。')
+    if not Path(parent).is_absolute() or '..' in Path(parent).parts or not path_within(target, home()):raise RuntimeError('请在工作用户主目录内新建文件夹。')
     return json.loads(user_files('mkdir',str(target.relative_to(home()))).stdout)
 
 def locale_packages(locale):
@@ -828,10 +853,10 @@ def public_desktop_config(text, listen):
         raise RuntimeError('无法识别 xrdp 的监听设置。')
     port=port_lines[0]
     private_port=port['value'].strip()==RDP_LOOPBACK
-    managed_port=port['marker'] and re.fullmatch(r'tcp://127\.0\.0\.1:3389 tcp://[0-9.]+:3389',port['value'])
+    managed_port=port['marker'] and re.fullmatch(r'tcp://127\.0\.0\.1:3389 tcp://([0-9.]+):3389',port['value'])
     if not private_port and not managed_port:
         raise RuntimeError('xrdp 已使用自定义监听配置，请由管理员确认端口。')
-    previous=port['value'].split()[-1].removeprefix('tcp://').removesuffix(':3389') if managed_port else None
+    previous=managed_port.group(1) if managed_port else None
     settings=settings[:port.start()]+f'{RDP_PUBLIC_MARKER}port={RDP_LOOPBACK} tcp://{listen}:{RDP_PORT}'+settings[port.end():]
     settings,count=re.subn(r'(?mi)^security_layer=[^\n]+$', 'security_layer=tls', settings)
     if count!=1:
@@ -1269,9 +1294,9 @@ def cloud_project_targets():
         data=json.loads(record.read_text())
         for alias,path in zip(data.get('aliases',[]),data.get('paths',[])):
             # Records belonging to a different work user are never registered.
-            if path not in mounted or '..' in Path(path).parts or not Path(path).is_relative_to(managed):continue
+            if path not in mounted or '..' in Path(path).parts or not path_within(Path(path), managed):continue
             alias=Path(alias)
-            if not alias.is_absolute() or '..' in alias.parts or not alias.is_relative_to(home()) or alias==home():continue
+            if not alias.is_absolute() or '..' in alias.parts or not path_within(alias, home()) or alias==home():continue
             projects[path]={'path':path,'name':alias.name}
     return list(projects.values())
 
@@ -1347,7 +1372,7 @@ def gateway_node():
             if file_sha256(source_file)!=digest:
                 raise RuntimeError('Node.js 下载文件校验失败，未安装。')
         run(['tar','-xzf',archive,'--no-same-owner','-C',stage],timeout=24)
-        candidate=stage/filename.removesuffix('.tar.gz')
+        candidate=stage/filename[:-len('.tar.gz')]
         if not supports_gateway_node(candidate/'bin/node'):
             raise RuntimeError('官方 Node.js 运行时未通过版本检查。')
         candidate.rename(NODE_ROOT)
@@ -1497,7 +1522,7 @@ def gateway_public_origin(settings, hints):
         if not isinstance(candidate, str) or '%' in candidate:
             continue
         try:
-            address = ipaddress.ip_address(candidate.removeprefix('[').removesuffix(']'))
+            address = ipaddress.ip_address(candidate[1:-1] if candidate.startswith('[') and candidate.endswith(']') else candidate)
         except ValueError:
             continue
         if address.version == bind.version and address.is_global and not address.is_multicast:
@@ -1538,7 +1563,7 @@ def cleanup_paths(paths):
     mounts = [Path(re.sub(r'\\([0-7]{3})',lambda match:chr(int(match[1],8)), line.split()[4]))
               for line in Path('/proc/self/mountinfo').read_text().splitlines()]
     for path in paths:
-        if path.resolve()!=path or any(mount.is_relative_to(path) for mount in mounts):
+        if path.resolve()!=path or any(path_within(mount, path) for mount in mounts):
             raise RuntimeError('发现符号链接或挂载点，未清理 '+str(path)+'。')
 
 
@@ -1711,7 +1736,7 @@ def repair_safe_code_api(entry, command, options, work_python):
     cloud_unit=CLOUD_UNIT
     cloud_script='node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
     state=Path(entry.pw_dir)/API_STATE
-    if state.resolve().is_relative_to(API_DIRECTORY.resolve()):
+    if path_within(state.resolve(), API_DIRECTORY.resolve()):
         raise RuntimeError('网关数据位于程序目录，无法安全重装。')
     secure_root_directory(STATE,0o700)
     secure_root_directory(API_DIRECTORY.parent,0o755)
@@ -1841,7 +1866,7 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
             env_files=run(['systemctl','show','-p','EnvironmentFiles','--value',cloud_unit.name],timeout=8).stdout
             database=Path(cloud_env.get('DATABASE_PATH',''))
             cloud_home=Path(cloud_env.get('HOME',entry.pw_dir))
-            if env_files.strip() or any(not path.is_absolute() or path.resolve().is_relative_to(cloud.resolve())
+            if env_files.strip() or any(not path.is_absolute() or path_within(path.resolve(), cloud.resolve())
                                         for path in (database,cloud_home)):
                 raise RuntimeError('无法确认 CloudCLI 的账号和对话数据位于程序目录外，未更改服务。')
             port=cloud_env.get('SERVER_PORT','3001')
@@ -2327,10 +2352,10 @@ def apply_mounts(options,recover=False):
     log('正在检查服务器目录…')
     for mapping in mappings:
         value=mapping.get('remote','');target=Path(value)
-        if not target.is_absolute() or '..' in target.parts or not target.parent.resolve().is_relative_to(home()):raise OperationError('mount_target_invalid','挂载目标必须位于工作用户的主目录下。')
+        if not target.is_absolute() or '..' in target.parts or not path_within(target.parent.resolve(), home()):raise OperationError('mount_target_invalid','挂载目标必须位于工作用户的主目录下。')
         if target==home():raise OperationError('mount_target_invalid','不能覆盖整个用户目录。')
         if str(target) in aliases:raise OperationError('mount_target_invalid','挂载目标不能重复。')
-        if any(target.is_relative_to(Path(alias)) or Path(alias).is_relative_to(target) for alias in aliases):raise OperationError('mount_target_invalid','挂载目录不能相互包含，请选择独立的目录。')
+        if any(path_within(target, Path(alias)) or path_within(Path(alias), target) for alias in aliases):raise OperationError('mount_target_invalid','挂载目录不能相互包含，请选择独立的目录。')
         try:user_files('check_alias',str(target.relative_to(home())),destination=previous_targets.get(str(target),''))
         except Exception as error:raise OperationError('mount_target_invalid',str(error)) from error
         aliases.append(str(target))
@@ -2566,7 +2591,7 @@ def main():
 if __name__=='__main__':
     try:main()
     except Exception as error:
-        message=str(error)
+        message=deployment_error_text(error)
         for secret in REDACTIONS:
             if secret:message=message.replace(secret,'[已隐藏]')
         if JOB_DIR is not None:write(JOB_DIR/'error.json',json.dumps({'error':message,'code':error_code(error)},ensure_ascii=False),0o600)

@@ -7,7 +7,7 @@ if($existing -and $existing.State -eq 'Running'){throw '本机控制服务仍在
 $bin=$root+'\bin\OpenSSH-Win64'
 foreach($name in @('sshd.exe','sshd-auth.exe','sshd-session.exe','ssh-keygen.exe')) {
  $signature=Get-AuthenticodeSignature -LiteralPath ($bin+'\'+$name)
- if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft Corporation(,|$)'){throw 'OpenSSH Microsoft signature validation failed.'}
+ if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft Corporation(,|$)'){throw 'OpenSSH 的微软签名验证失败，已停止安装。'}
 }
 function PrivateFile($path) {
  $acl=New-Object Security.AccessControl.FileSecurity
@@ -20,7 +20,7 @@ foreach($name in @('sshd.log','sshd-out.log')){$path=$root+'\'+$name;if(-not(Tes
 $hostKey=$root+'\host_ed25519'
 if(-not(Test-Path -LiteralPath $hostKey)) {
  & "$bin\ssh-keygen.exe" -q -t ed25519 -N '""' -C safe-code-host -f $hostKey
- if($LASTEXITCODE -ne 0){throw 'SSH host key generation failed.'}
+ if($LASTEXITCODE -ne 0){throw '无法生成 SSH 主机密钥。'}
 }
 PrivateFile $hostKey
 [IO.File]::WriteAllText($root+'\authorized_keys',$r.PublicKey+"`n",[Text.Encoding]::ASCII)
@@ -52,7 +52,7 @@ Subsystem sftp "$p/bin/OpenSSH-Win64/sftp-server.exe"
 "@
 [IO.File]::WriteAllText($root+'\sshd_config',$config,[Text.Encoding]::ASCII)
 & "$bin\sshd.exe" -t -f ($root+'\sshd_config')
-if($LASTEXITCODE -ne 0){throw 'SSH server configuration validation failed.'}
+if($LASTEXITCODE -ne 0){throw 'SSH 服务配置验证失败。'}
 $lease=$root+'\lease'
 [IO.File]::WriteAllText($lease,$r.Nonce,[Text.Encoding]::ASCII)
 $acl=Get-Acl -LiteralPath $lease
@@ -72,8 +72,8 @@ $ready=$false
 for($i=0;$i -lt 15;$i++) {
  Start-Sleep -Milliseconds 500
  $listener=Get-NetTCPConnection -State Listen -LocalPort $r.Port -ErrorAction SilentlyContinue
- if($listener -and @($listener | Where-Object LocalAddress -ne '127.0.0.1').Count -gt 0){throw 'SSH server is not limited to loopback.'}
+ if($listener -and @($listener | Where-Object LocalAddress -ne '127.0.0.1').Count -gt 0){throw 'SSH 服务未限制在本机回环地址，已停止启用。'}
  if($listener){$ready=$true;break}
 }
-if(-not $ready){throw 'SSH server did not start. Please inspect the dedicated OpenSSH log.'}
+if(-not $ready){throw 'SSH 服务启动失败，请检查本机 OpenSSH 服务日志。'}
 [IO.File]::WriteAllText($root+'\result.json',(@{Nonce=$r.Nonce;Port=$r.Port;Username=$r.Username;HostKey=([IO.File]::ReadAllText($hostKey+'.pub').Trim());Ready=$true}|ConvertTo-Json),[Text.Encoding]::UTF8)

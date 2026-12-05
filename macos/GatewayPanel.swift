@@ -354,7 +354,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 }
             case .failure(let error):
                 self.showGatewayVersion([:])
-                self.showNotice(error.localizedDescription)
+                self.showNotice(userErrorText(error.localizedDescription))
             }
             self.updateButtons()
         }
@@ -388,7 +388,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         }
         quotaAvailable = value["state"] as? String == "available"
         quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-        quotaButton.toolTip = value["reason"] as? String ?? quotaButton.title
+        quotaButton.toolTip = (value["reason"] as? String).map(userErrorText) ?? quotaButton.title
         if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
     }
 
@@ -409,8 +409,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 self.displayQuota(value, showError: true)
             case .failure(let error):
                 self.quotaButton.title = "Claude 用量"
-                self.quotaButton.toolTip = error.localizedDescription
-                self.showNotice(error.localizedDescription)
+                self.quotaButton.toolTip = userErrorText(error.localizedDescription)
+                self.showNotice(userErrorText(error.localizedDescription))
             }
             self.updateButtons()
         }
@@ -763,7 +763,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                         self.scrollToTop()
                     }
                 }
-            case .failure(let error): self.showNotice(error.localizedDescription)
+            case .failure(let error): self.showNotice(userErrorText(error.localizedDescription))
             }
         }
     }
@@ -924,7 +924,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             case .success(let value):
                 if let ticket = (value as? [String: Any])?["ticket"] as? String { self.showTicket(ticket) }
                 self.loadSnapshot(background: false)
-            case .failure(let error): self.showNotice(error.localizedDescription)
+            case .failure(let error): self.showNotice(userErrorText(error.localizedDescription))
             }
         }
     }
@@ -1149,7 +1149,7 @@ private final class GatewayKeyModelPicker: NSObject {
                 self.catalog = (value as? [String: [[String: String]]])?["models"] ?? []
                 self.status.stringValue = self.catalog.isEmpty ? "CloudCLI 当前没有返回可用模型。" : ""
             case .failure(let error):
-                self.status.stringValue = "无法读取模型。" + error.localizedDescription
+                self.status.stringValue = "无法读取模型。" + userErrorText(error.localizedDescription)
             }
             self.status.isHidden = !self.catalog.isEmpty
             self.retry.isHidden = !self.catalog.isEmpty
@@ -1306,7 +1306,7 @@ private final class GatewayKeyProjectPicker: NSObject {
                     self.updateLocation(row.choice)
                 }
             case .failure(let error):
-                self.status.stringValue = "无法读取项目。重新打开可重试。" + error.localizedDescription
+                self.status.stringValue = "无法读取项目。重新打开可重试。" + userErrorText(error.localizedDescription)
             }
             self.updateLayout()
         }

@@ -68,7 +68,7 @@ internal sealed class GatewayWindow : Window
         catch (Exception error)
         {
             if (closed) return;
-            MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, ConnectionErrors.DescribeOperation(error), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             Close();
         }
     }
