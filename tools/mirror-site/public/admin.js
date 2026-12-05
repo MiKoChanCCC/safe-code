@@ -9,7 +9,10 @@ let batch, previousValues;
 function loggedIn(value) {
   el('console').hidden=el('logout').hidden=!value;
   el('access').hidden=value;
-  if (!value) { el('codes').value=''; el('delivery').hidden=true; }
+  if (!value) {
+    el('codes').value=''; el('delivery').hidden=true;
+    el('generated').replaceChildren(); el('used').replaceChildren();
+  }
 }
 async function api(action, data={}) {
   const response=await fetch('/site/admin/'+action,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
@@ -58,7 +61,14 @@ el('login').onsubmit=async event=>{
   try {await api(setup?'setup':'login',{...Object.fromEntries(new FormData(form)),setup});form.reset();accessMode(null);notice('');await load();}
   catch(error){errorText(error);}finally{el('login-button').disabled=false;}
 };
-el('logout').onclick=async()=>{try{await api('logout');location.replace('./admin');}catch(error){errorText(error);}};
+el('login-button').disabled=false;
+el('logout').onclick=async()=>{
+  try {
+    await api('logout');loggedIn(false);accessMode(null);
+    el('login').reset();el('generate').elements.amount.value='';batch=null;
+    notice('');el('login').elements.name.focus();
+  } catch(error){errorText(error);}
+};
 const expires=el('generate').elements.expires, initial=new Date(Date.now()+30*86400000);
 expires.value=new Date(initial-initial.getTimezoneOffset()*60000).toISOString().slice(0,16);
 el('generate').onsubmit=async event=>{
