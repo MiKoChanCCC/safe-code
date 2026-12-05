@@ -1807,7 +1807,7 @@ def repair_safe_code_api(entry, command, options, work_python):
             except (OSError,RuntimeError,subprocess.TimeoutExpired):
                 running=0  # Repair also works when the daemon is down.
             if revision is None or running>revision or ((API_DIRECTORY/'server.py').exists() and (previous is None or previous>revision)):
-                raise ValueError('VPS 网关版本比客户端内置版本新，或安装组件版本未知。请先更新 Safe Code 客户端。')
+                raise ValueError('VPS 网关版本较新或无法核对版本，已保留现有服务。请更新客户端后重试。')
             return replace_gateway_programs(entry,command,source,state,work_python,revision,
                                             (cloud,cloud_unit,cloud_script) if with_cloud else None)
 
@@ -1885,11 +1885,12 @@ def read_cloudcli_login(work_python, expected_port=None):
     return {'state': 'unavailable'}
 
 def provision_gateway_devices(entry, state):
-    run(['/usr/bin/python3','-B',str(API_DIRECTORY/'device_service.py'),
-         entry.pw_name,str(API_DIRECTORY),str(state)],timeout=250)
+    programs = gateway_program_directory()
+    run(['/usr/bin/python3','-B',str(programs/'device_service.py'),
+         entry.pw_name,str(programs),str(state)],timeout=250)
 
 def replace_gateway_programs(entry, command, source, state, work_python, revision, cloud_install):
-    log('正在准备当前客户端内置的网关安装组件…')
+    log('正在准备所选版本的网关安装组件…')
     program=Path(tempfile.mkdtemp(prefix='.desktop-api-repair-',dir=API_DIRECTORY.parent))
     replacements=[(gateway_program_directory(),program)]
     units=[API_UNIT]
@@ -2035,7 +2036,7 @@ def install_safe_code_api(entry, command, options, work_python):
                 candidate_revision = installed_gateway_revision(source/'server.py')
                 if candidate_revision is None or upgrading and (previous_revision is None
                     or candidate_revision < max(previous_revision, existing.get('gatewayRevision') or 0)):
-                    raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
+                    raise ValueError('无法确认所选安装包可以更新当前 VPS 网关，已保留现有服务。请更新客户端后重试。')
             # Stage code under a root-owned directory and send credentials only over stdin.
             supplied = options.get('cloudcli') or {}
             if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
