@@ -100,9 +100,10 @@ internal sealed partial class RdpDesktop : F.Form
         client.DesktopHeight = currentResolution.Height;
         dynamic advanced = client.AdvancedSettings7;
         advanced.RDPPort = (int)port;
-        advanced.EnableCredSspSupport = false;
-        // The outer SSH tunnel authenticates the remote server.
-        advanced.AuthenticationLevel = 0;
+        // XRDP can require TLS even inside the authenticated SSH tunnel.
+        // Let MSTSC verify the RDP server and prompt for an untrusted certificate.
+        advanced.EnableCredSspSupport = true;
+        advanced.AuthenticationLevel = 2;
         advanced.ClearTextPassword = password;
         advanced.SmartSizing = true;
         advanced.RedirectClipboard = true;
