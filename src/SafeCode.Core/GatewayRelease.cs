@@ -31,7 +31,7 @@ internal static class GatewayRelease
             return await ResolveAsync(Client, bundled, deadline.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
-        catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError
+        catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.ProxyTunnelError
             || ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout || (int?)ex.StatusCode >= 500)
         { return null; }
         catch (HttpRequestException ex)

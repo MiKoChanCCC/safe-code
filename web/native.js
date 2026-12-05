@@ -1335,6 +1335,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }catch(error){
         if(attempt===connectionAttempt){
           publicGatewayReachable=false;
+          if(cloudcli)clearCloudAuthorization();
           publicGatewayError={action:updating?'update':'enable',message:userErrorText(error)+(publicGatewayNeedsCloudKey?'':updating?' 检查连接后重试更新。':' 检查连接后，点击「启用」重试。')};
         }
       }finally{
