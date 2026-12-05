@@ -1155,7 +1155,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#gateway-repair-heading').textContent=cleanup?'彻底卸载两个服务':'重装公网网关';
       $('#gateway-repair-description').textContent=cleanup
         ?'卸载完成后，可先安装 CloudCLI 并注册网页账号，也可直接启用网关。'
-        :'使用当前 Safe Code 客户端内置版本重新安装，保留 API Key、证书、用量记录和监听设置。';
+        :'从 GitHub 获取最新兼容正式版重新安装，保留 API Key、证书、用量记录和监听设置。';
       repairStart.textContent=cleanup?'继续卸载':'开始重装';
       repairStart.classList.toggle('danger',cleanup);
     }
@@ -1197,6 +1197,18 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }
       return showAppMessage(message,{title:'CloudCLI 登录信息',confirm:'完成',clearOnClose:true,preserveWhitespace:true,showIf});
     }
+    async function installGatewayPackage(operation,args,attempt,dialog){
+      const current=()=>attempt===connectionAttempt&&connectionReady&&dialog.open;
+      const timeout={ms:15*60000,message:'等待网关操作结果超时，请刷新服务器状态。'};
+      const result=await native(operation,args,timeout);
+      if(!result?.requiresBundledConfirmation)return result;
+      if(!current())return null;
+      const revision=result.bundledGatewayRevision;
+      const accepted=await showAppMessage('暂时无法从 GitHub 获取正式版。可以使用此客户端内置的网关 rev'+revision+'，或取消后联网重试。',
+        {title:'网关安装来源',confirm:'使用内置 rev'+revision,cancel:'取消',showIf:current});
+      if(!accepted||!current())return null;
+      return native(operation,{...args,useBundled:true},timeout);
+    }
     $('#gateway-repair-form').onsubmit=async event=>{
       event.preventDefault();
       if(repairing||repairStart.hidden||!connectionReady||publicGatewayOperation)return;
@@ -1216,7 +1228,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       try{
         await publicGatewayTask?.promise;
         if(attempt!==connectionAttempt)return;
-        const status=await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI,...(cleanup?{cleanup}: {})});
+        const status=cleanup?await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI,cleanup}):
+          await installGatewayPackage('safeCodeApi.repair',{accepted:true,reinstallCloudCLI},attempt,repairDialog);
+        if(!status){repairStatus.textContent='已取消重装。';return;}
         if(attempt!==connectionAttempt)return;
         publicGatewayError=undefined;
         if(cleanup){
@@ -1284,17 +1298,15 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const authorizeExisting=!updating&&!publicGatewayMissing&&!publicGatewayLegacy&&!!cloudcli;
         if(updating!==publicGatewayUpgrade&&!authorizeExisting)return;
         if(publicGatewayMissing||publicGatewayUpgrade||cloudcli){
-          clearCloudAuthorization();
           setPublicGatewayOperation(authorizeExisting?'正在验证 CloudCLI 授权。':updating?'正在更新公网网关。':'正在准备 CloudCLI 并部署公网网关，可能需要几分钟。');
           const installArgs={accepted:true};
           if(cloudcli)installArgs.cloudcli=cloudcli;
           if(authorizeExisting)installArgs.authorizeExisting=true;
           const status=updating&&!publicGatewayLegacy&&!cloudcli?
-            await native('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false}):
-            await native('safeCodeApi.install',installArgs,{
-            ms:13*60000,message:'等待网关部署结果超时，服务器可能仍在处理。'
-          });
-          if(attempt!==connectionAttempt)return;
+            await installGatewayPackage('safeCodeApi.repair',{accepted:true,reinstallCloudCLI:false},attempt,publicGatewayDialog):
+            await installGatewayPackage('safeCodeApi.install',installArgs,attempt,publicGatewayDialog);
+          if(!status||attempt!==connectionAttempt)return;
+          clearCloudAuthorization();
           if((status.cloudcliKeyRequired||status.backend==='cloudcli')&&!nativeServer.cloudReady)
             applyServer({...nativeServer,cloudReady:true});
           if(status.cloudcliKeyRequired){

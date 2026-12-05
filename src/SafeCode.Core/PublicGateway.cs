@@ -192,9 +192,10 @@ public sealed partial class SshSession
         });
     }
 
-    public async Task<JsonElement> InstallPublicGatewayAsync(CancellationToken ct, JsonElement? cloudcli = null, bool authorizeExisting = false)
+    public async Task<JsonElement> InstallPublicGatewayAsync(CancellationToken ct, JsonElement? cloudcli = null, bool authorizeExisting = false, bool useBundled = false)
     {
-        var files = await LoadGatewayPackageAsync(ct);
+        var files = authorizeExisting ? null : await SelectGatewayPackageAsync(useBundled, ct);
+        if (!authorizeExisting && files is null) return OfflineGatewayChoice();
         var result = await RequestGatewayAsync(new { action = "install", accepted = true, files, cloudcli, authorizeExisting }, ct,
             timeout: TimeSpan.FromMinutes(12));
         gatewayVersion = null;
@@ -214,9 +215,10 @@ public sealed partial class SshSession
             timeout.Token);
     }
 
-    public async Task<JsonElement> RepairPublicGatewayAsync(bool reinstallCloudCLI, CancellationToken ct)
+    public async Task<JsonElement> RepairPublicGatewayAsync(bool reinstallCloudCLI, CancellationToken ct, bool useBundled = false)
     {
-        var files = await LoadGatewayPackageAsync(ct);
+        var files = await SelectGatewayPackageAsync(useBundled, ct);
+        if (files is null) return OfflineGatewayChoice();
         var result = await RequestAsync<JsonElement>("safe_code_api_repair",
             new { action = "repair", accepted = true, files, reinstallCloudCLI }, ct);
         gatewayVersion = null;
@@ -249,6 +251,17 @@ public sealed partial class SshSession
         RememberPublicGateway(result);
         if (Server is { } server) server.CloudReady = false;
         return result;
+    }
+
+    private static JsonElement OfflineGatewayChoice() => JsonSerializer.SerializeToElement(new
+    {
+        requiresBundledConfirmation = true, bundledGatewayRevision = BundledGatewayRevision.Value
+    });
+
+    private static async Task<Dictionary<string, string>?> SelectGatewayPackageAsync(bool useBundled, CancellationToken ct)
+    {
+        var bundled = await LoadGatewayPackageAsync(ct);
+        return useBundled ? bundled : await GatewayRelease.DownloadAsync(bundled, ct);
     }
 
     private static async Task<Dictionary<string, string>> LoadGatewayPackageAsync(CancellationToken ct)

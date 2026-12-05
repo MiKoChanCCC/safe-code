@@ -1552,6 +1552,46 @@ def managed_service(unit, directory, user, start_arguments):
     if 'argv[]='+start_arguments+' ;' not in exec_start or unit.is_symlink() or not unit.is_file() or unit.stat().st_uid!=0 or unit.stat().st_mode&0o022:
         raise RuntimeError('检测到非标准 '+unit.name+' 启动配置，未更改服务。')
 
+def gateway_program_directory():
+    # Historical installers reject a symlink at the public program path. Only
+    # accept our exact root-owned sibling, never resolve an arbitrary link.
+    storage = API_DIRECTORY.with_name('desktop-api.programs')
+    if not API_DIRECTORY.is_symlink():
+        if (API_DIRECTORY.is_dir() and storage.is_symlink() and storage.lstat().st_uid == 0
+            and os.readlink(storage) == storage.name):
+            # A prior process stopped just before its atomic exchange.
+            storage.unlink()
+        if storage.exists() or storage.is_symlink():
+            raise RuntimeError('网关程序目录有未完成的迁移，请先检查服务器。')
+        return API_DIRECTORY
+    if (API_DIRECTORY.lstat().st_uid != 0 or os.readlink(API_DIRECTORY) != storage.name
+        or storage.is_symlink() or not storage.is_dir()):
+        raise RuntimeError('网关程序目录链接异常，已停止操作。')
+    secure_root_directory(storage, 0o755)
+    return storage
+
+
+def protect_gateway_programs():
+    if gateway_program_directory() != API_DIRECTORY:
+        return
+    secure_root_directory(API_DIRECTORY, 0o755)
+    storage = API_DIRECTORY.with_name('desktop-api.programs')
+    # Exchange the live directory with its future relative link in one Linux
+    # filesystem operation. Open sessions and systemd keep the same public path.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = getattr(libc, 'renameat2', None)
+    if exchange is None:
+        raise RuntimeError('系统不支持原子切换网关程序目录，请升级服务器系统。')
+    storage.symlink_to(storage.name)
+    try:
+        if exchange(-100, os.fsencode(API_DIRECTORY), -100, os.fsencode(storage), 2) != 0:
+            raise OSError(ctypes.get_errno(), '无法启用网关防降级保护。')
+    finally:
+        if storage.is_symlink() and os.readlink(storage) == storage.name:
+            storage.unlink()
+
+
 def installed_gateway_revision(path):
     if path.is_symlink() or not path.is_file():
         return None
@@ -1587,8 +1627,9 @@ def remove_managed_gateway_and_cloudcli(entry, command):
     cloud_state=work_home/'.local/state/safe-code-cloud'
     cloud_default=work_home/'.cloudcli/auth.db'
     cloud_database=cloud_state/'auth.db'
-    cleanup_paths([API_DIRECTORY,cloud,devices,API_UNIT,CLOUD_UNIT])
-    for directory in (API_DIRECTORY,cloud,devices):
+    programs=gateway_program_directory()
+    cleanup_paths([programs,cloud,devices,API_UNIT,CLOUD_UNIT])
+    for directory in (programs,cloud,devices):
         if directory.exists():
             info=directory.stat()
             if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
@@ -1678,7 +1719,9 @@ def remove_managed_gateway_and_cloudcli(entry, command):
             run(['systemctl','reset-failed',unit.name],check=False,timeout=8)
             unit.unlink()
     run(['systemctl','daemon-reload'],timeout=15)
-    for directory in (API_DIRECTORY,cloud,devices):
+    if programs!=API_DIRECTORY:
+        API_DIRECTORY.unlink()
+    for directory in (programs,cloud,devices):
         if directory.exists():
             shutil.rmtree(directory)
     for unit in units:
@@ -1747,8 +1790,9 @@ def repair_safe_code_api(entry, command, options, work_python):
         except BlockingIOError:
             raise OperationError('deployment_busy','VPS 有部署或网关设置正在处理，请稍后再试。') from None
         managed_service(API_UNIT,API_DIRECTORY,entry.pw_name,'/usr/bin/python3 -B '+str(API_DIRECTORY/'server.py')+' --state '+str(state)+' serve')
-        if API_DIRECTORY.exists() or API_DIRECTORY.is_symlink():
-            secure_root_directory(API_DIRECTORY,0o755)
+        programs=gateway_program_directory()
+        if programs.exists():
+            secure_root_directory(programs,0o755)
         if with_cloud:
             secure_root_directory(cloud,0o755)
             managed_service(cloud_unit,Path(entry.pw_dir),entry.pw_name,
@@ -1758,7 +1802,11 @@ def repair_safe_code_api(entry, command, options, work_python):
             gateway_install_files(options,source)
             revision=installed_gateway_revision(source/'server.py')
             previous=installed_gateway_revision(API_DIRECTORY/'server.py')
-            if revision is None or previous is not None and previous>revision:
+            try:
+                running=safe_code_api_admin(command,{'action':'public_status'},timeout=3).get('gatewayRevision') or 0
+            except (OSError,RuntimeError,subprocess.TimeoutExpired):
+                running=0  # Repair also works when the daemon is down.
+            if revision is None or running>revision or ((API_DIRECTORY/'server.py').exists() and (previous is None or previous>revision)):
                 raise ValueError('VPS 网关版本比客户端内置版本新，或安装组件版本未知。请先更新 Safe Code 客户端。')
             return replace_gateway_programs(entry,command,source,state,work_python,revision,
                                             (cloud,cloud_unit,cloud_script) if with_cloud else None)
@@ -1843,7 +1891,7 @@ def provision_gateway_devices(entry, state):
 def replace_gateway_programs(entry, command, source, state, work_python, revision, cloud_install):
     log('正在准备当前客户端内置的网关安装组件…')
     program=Path(tempfile.mkdtemp(prefix='.desktop-api-repair-',dir=API_DIRECTORY.parent))
-    replacements=[(API_DIRECTORY,program)]
+    replacements=[(gateway_program_directory(),program)]
     units=[API_UNIT]
     keep_backups=False
     swapped=[]
@@ -1908,8 +1956,10 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
                     log('网关重装完成，服务检查通过。')
                     probe = run([*work_python,'-B',str(API_DIRECTORY/'configure_cloudcli.py'),
                                  '--validate-gateway-key'],timeout=8)
-                    return {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check,
-                            **json.loads(probe.stdout or '{}')}
+                    result = {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check,
+                              **json.loads(probe.stdout or '{}')}
+                    protect_gateway_programs()
+                    return result
             except (RuntimeError,subprocess.TimeoutExpired):
                 pass
             time.sleep(.5)
@@ -1952,14 +2002,14 @@ def install_safe_code_api(entry, command, options, work_python):
             raise RuntimeError('检测到已有的 Safe Code API 文件或服务。请在 VPS 修复现有安装后重试。')
         secure_root_directory(API_DIRECTORY.parent,0o755)
         work_home=Path(entry.pw_dir)
+        programs=gateway_program_directory()
         if upgrading:
             existing = safe_code_api_admin(command, status)
             if existing.get('enabled'):
                 settings = safe_code_api_admin(command, {'action':'settings'})
                 if settings.get('busy'):
                     raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
-            if (API_DIRECTORY.is_symlink()
-                or run(['systemctl','show','-p','User','--value',API_UNIT.name]).stdout.strip()!=entry.pw_name):
+            if run(['systemctl','show','-p','User','--value',API_UNIT.name]).stdout.strip()!=entry.pw_name:
                 raise RuntimeError('无法确认现有 Safe Code API 服务归属，请检查 VPS 服务配置。')
         previous_revision = installed_gateway_revision(API_DIRECTORY/'server.py') if upgrading else None
         authorization_only = (
@@ -1967,9 +2017,11 @@ def install_safe_code_api(entry, command, options, work_python):
             and previous_revision is not None and existing.get('backend') == 'cloudcli'
             and 'cloudcliWebAccountConfigured' in existing
         )
+        if options.get('authorizeExisting') is True and not authorization_only:
+            raise ValueError('现有网关状态已变化，请刷新后重新授权。')
         config_modules = ('configure_cloudcli.py', 'desktop_gateway.py', 'host_control_mcp.py')
         if authorization_only:
-            secure_root_directory(API_DIRECTORY, 0o755)
+            secure_root_directory(programs, 0o755)
             managed_service(API_UNIT, API_DIRECTORY, entry.pw_name,
                             '/usr/bin/python3 -B '+str(API_DIRECTORY/'server.py')+' --state '+str(work_home/API_STATE)+' serve')
             for name in config_modules:
@@ -1981,7 +2033,8 @@ def install_safe_code_api(entry, command, options, work_python):
             if not authorization_only:
                 gateway_install_files(options, source)
                 candidate_revision = installed_gateway_revision(source/'server.py')
-                if previous_revision is not None and (candidate_revision is None or candidate_revision < previous_revision):
+                if candidate_revision is None or upgrading and (previous_revision is None
+                    or candidate_revision < max(previous_revision, existing.get('gatewayRevision') or 0)):
                     raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
             # Stage code under a root-owned directory and send credentials only over stdin.
             supplied = options.get('cloudcli') or {}
@@ -2089,11 +2142,16 @@ def install_safe_code_api(entry, command, options, work_python):
                     while time.monotonic()<deadline:
                         try:
                             state = safe_code_api_admin(command,status,timeout=2)
-                            if state.get('backend')=='cloudcli':return installed(state)
+                            if state.get('backend')=='cloudcli' and state.get('gatewayRevision')==candidate_revision:
+                                break
                         except (RuntimeError,subprocess.TimeoutExpired):
                             pass
                         time.sleep(.25)
-                    raise RuntimeError('CloudCLI 网关未能启动，请检查 VPS 上的服务日志。')
+                    else:
+                        raise RuntimeError('CloudCLI 网关未能启动或版本不匹配，请检查 VPS 上的服务日志。')
+                    result=installed(state)
+                    protect_gateway_programs()
+                    return result
                 except (RuntimeError,OSError,subprocess.TimeoutExpired):
                     if API_UNIT.is_file():
                         try:run(['systemctl','disable','--now',API_UNIT.name],timeout=12)
@@ -2136,7 +2194,9 @@ def upgrade_safe_code_api(command, source, rollback_config, entry):
             provision_gateway_devices(entry,Path(entry.pw_dir)/API_STATE)
         except (OSError,RuntimeError,subprocess.TimeoutExpired):
             log('设备服务尚未就绪。请在网关设置中运行故障修复后配对设备。')
-        return restart_gateway_and_read_status(command)
+        result=restart_gateway_and_read_status(command,installed_gateway_revision(source/'server.py'))
+        protect_gateway_programs()
+        return result
     except (OSError,RuntimeError,subprocess.TimeoutExpired):
         for name,data in original.items():
             target=API_DIRECTORY/name

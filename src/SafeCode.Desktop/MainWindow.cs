@@ -686,7 +686,8 @@ public sealed class MainWindow : Window
                 deploying=true;activeStep="gateway_install";
                 try{return await installSession.InstallPublicGatewayAsync(lifetime.Token,
                     args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null,
-                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True);}
+                    args.TryGetProperty("authorizeExisting",out var authorizeExisting) && authorizeExisting.ValueKind==JsonValueKind.True,
+                    args.TryGetProperty("useBundled",out var installBundled) && installBundled.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.repair":
                 if (!args.TryGetProperty("accepted",out var repairAccepted) || repairAccepted.ValueKind!=JsonValueKind.True)
@@ -698,7 +699,8 @@ public sealed class MainWindow : Window
                     if(args.TryGetProperty("cleanup",out var cleanup) && cleanup.ValueKind==JsonValueKind.True)
                         return await repairSession.CleanupPublicGatewayAsync(lifetime.Token);
                     return await repairSession.RepairPublicGatewayAsync(
-                    args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token);}
+                    args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token,
+                    args.TryGetProperty("useBundled",out var repairBundled) && repairBundled.ValueKind==JsonValueKind.True);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.enablePublic":
                 if (!args.TryGetProperty("accepted", out var publicAccepted) || publicAccepted.ValueKind != JsonValueKind.True)

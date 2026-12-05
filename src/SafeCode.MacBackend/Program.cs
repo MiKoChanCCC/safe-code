@@ -359,12 +359,12 @@ internal sealed class MacBackend : IDisposable
             case "safeCodeApi.install":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先确认安装 Safe Code API 服务。");
                 return await RequireGatewaySession().InstallPublicGatewayAsync(ct,
-                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null, Flag("authorizeExisting"));
+                    args.TryGetProperty("cloudcli",out var cloudcliInstall)?cloudcliInstall:null, Flag("authorizeExisting"), Flag("useBundled"));
             case "safeCodeApi.repair":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先确认故障修复范围。");
                 step="gateway_repair";
                 if (Flag("cleanup")) return await RequireGatewaySession().CleanupPublicGatewayAsync(ct);
-                return await RequireGatewaySession().RepairPublicGatewayAsync(Flag("reinstallCloudCLI"),ct);
+                return await RequireGatewaySession().RepairPublicGatewayAsync(Flag("reinstallCloudCLI"),ct,Flag("useBundled"));
             case "safeCodeApi.enablePublic":
                 if (!Flag("accepted")) throw new InvalidOperationException("请先点击公网网关的「启用」。");
                 return await RequireGatewaySession().EnablePublicGatewayAsync(ct);
