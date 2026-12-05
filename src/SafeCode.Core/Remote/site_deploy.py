@@ -138,11 +138,11 @@ WantedBy=multi-user.target
             else:
                 raise ValueError('网站未能启动，请检查绑定地址和端口后重新部署。')
             if not enabled_before:
-                run(['systemctl','enable',UNIT.name])
+                run(['systemctl','--no-reload','enable',UNIT.name])
         except BaseException:
             if changed:
                 if not enabled_before:
-                    run(['systemctl','disable',UNIT.name],False)
+                    run(['systemctl','--no-reload','disable',UNIT.name],False)
                 run(['systemctl','stop',UNIT.name],False)
                 for path,data in ((config_path,previous),(UNIT,old_unit)):
                     if data is not None:

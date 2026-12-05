@@ -46,7 +46,7 @@ public sealed partial class SshSession
         var files = WebsiteFiles.Value;
         var hints = new { sshHost=Host, assignedIps=Server?.AssignedIps, egressIp=Server?.ObservedEgressIp };
         var result = await RequestGatewayAsync(new { action="deploy_website", hints,
-            package=files.Data, version=files.Version, homeHash=files.HomeHash }, ct, timeout:TimeSpan.FromSeconds(105));
+            package=files.Data, version=files.Version, homeHash=files.HomeHash }, ct, timeout:TimeSpan.FromMinutes(5));
         var url=result.GetProperty("url").GetString();
         var admin=result.GetProperty("adminUrl").GetString();
         var port=result.GetProperty("port").GetInt32();

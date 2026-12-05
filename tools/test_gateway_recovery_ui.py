@@ -30,6 +30,7 @@ window.chrome={webview:{postMessage(m){
     else result=gateway={...gateway,installed:true,backend:'cloudcli',cloudcliConfigured:true,gatewayRevision:59};
   }
   if(m.op==='safeCodeApi.enablePublic')result=gateway={...gateway,enabled:true};
+  if(m.op==='safeCodeApi.deployWebsite')result={url:'https://vps.example:45144/',port:45144};
   if(m.op==='safeCodeApi.repair'){
     if(m.args.cleanup){
       cloudReady=false;
@@ -77,6 +78,8 @@ with sync_playwright() as playwright:
         page.locator('#connect').click()
         page.locator('#maintenance-mode').click()
         page.locator('#claude-desktop-manage').click()
+        website = page.get_by_role('button', name='部署网站')
+        expect(website).to_be_disabled()
         enable = page.locator('#safe-code-api-enable')
         page.evaluate('window.githubOffline=true')
         enable.click()
@@ -113,6 +116,12 @@ with sync_playwright() as playwright:
         expect(password).to_be_empty()
         assert page.evaluate("calls.filter(m=>m.op==='safeCodeApi.install').at(-1).args.cloudcli")=={
             'login': {'username': 'demo-cloudcli', 'password': 'fixture-password'}}
+
+        expect(website).to_be_enabled()
+        website.click()
+        expect(page.locator('#app-message-body')).to_contain_text('https://vps.example:45144/')
+        page.locator('#app-message-confirm').click()
+        assert page.evaluate("calls.filter(m=>m.op==='safeCodeApi.deployWebsite').length")==1
 
         repair = page.locator('#safe-code-api-repair')
         repair.click()
