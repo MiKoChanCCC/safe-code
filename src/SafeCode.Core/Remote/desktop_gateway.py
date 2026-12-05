@@ -4192,13 +4192,12 @@ class CloudCliBackend:
                 raise CloudCliError('消息内容格式无效。', 400)
             visible.append({'role': message['role'], 'content': content})
         context = portable_history(recovery_transcript(visible), 24000)
-        prompt = ('Answer the side question using only this conversation. The main conversation continues '
-                  'independently. Return just the answer.\n'+json.dumps({'conversation':context, 'question':question}, ensure_ascii=False))
+        def side_prompt(text):
+            return ('Answer the side question using only this conversation. The main conversation continues '
+                    'independently. Return just the answer.\n'+json.dumps({'conversation':context, 'question':text}, ensure_ascii=False))
+        prompt = side_prompt(question)
         namespace = 'side:'+self.identity+':'+scope
         identity = 'side:'+hashlib.sha256(json.dumps([namespace,model,effort,prompt],ensure_ascii=False).encode()).hexdigest()
-        _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False,False)
-        if not raw and manager.review_prompt is not None:
-            prompt = manager.review_prompt(prompt)
         progress = CloudCliSideProgress(None, None, model=model, translate_answer=(
             manager.answer_translator() if manager.answer_translator else None))
         with closing(sqlite3.connect(self.path)) as db:
@@ -4223,6 +4222,8 @@ class CloudCliBackend:
             try:
                 # The native Web side-question fallback permits file reads and does not
                 # report usage. Desktop explicitly requests no tools and a metered reply.
+                if manager.review_prompt is not None:
+                    prompt = side_prompt(manager.review_prompt(question))
                 payload = {'model':model, 'projectPath':self.config['projectPath'], 'message':prompt}
                 if effort:
                     payload['effort'] = effort
@@ -4496,10 +4497,7 @@ class CloudCliBackend:
                 raise CloudCliError('找不到与当前桌面对话匹配的待答问题。', 409)
             if check_model is not None:
                 check_model(turn.progress.model)
-            review = manager.review_prompt
-            if note and self.device and self.desktop_policy is not None and self.desktop_policy()[1]:
-                review = None
-            action = turn.question.decision(answers[0], note=note, review=review)
+            action = turn.question.decision(answers[0], note=note, review=manager.review_prompt)
             with self.active_lock:
                 if self.paused_turns.get(namespace) is not turn:
                     raise CloudCliError('此桌面追问已过期。', 409)
@@ -5292,8 +5290,7 @@ class CloudCliBackend:
                                         route_reason='permission_mode_in_flight')
                 if authorize is not None:
                     authorize(progress.model)
-                _, raw = self.desktop_policy() if self.device and self.desktop_policy is not None else (False, False)
-                if not raw and manager.review_prompt is not None:
+                if manager.review_prompt is not None:
                     text = manager.review_prompt(text)
                 reply = self.local_reply(model, '> **SafeCode** · 引导消息已交给当前任务。\n\n')
                 receipt = DesktopSteerReceipt(visible, reply, turn.steer_cursor(observer))
@@ -5517,7 +5514,7 @@ class CloudCliBackend:
         if chat_mode and not web_account:
             raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
         forwarded_task = (manager.review_prompt(dispatch_task)
-                          if not raw and dispatch_task and manager.review_prompt is not None else dispatch_task)
+                          if dispatch_task and manager.review_prompt is not None else dispatch_task)
         payload = {'provider': 'claude', 'message': forwarded_task if raw else forwarded_task or 'Please review the attached files.',
                    'model': model, 'stream': True}
         family = cloudcli_model_family(model)
@@ -5800,8 +5797,6 @@ class CloudCliBackend:
                         user_task = ('The following JSON lines are conversation history. Do not repeat past tasks or tool calls.'
                                      +(' '+source if source else '')+'\n'
                                      +transcript+'\n\nCurrent user message:\n'+(forwarded_task or 'Please review the attached files.'))
-                    if start is not None and user_task and manager.review_prompt and not raw:
-                        user_task = manager.review_prompt(user_task)
                     suffix = base_message[len(forwarded_task):] if forwarded_task else base_message
                     payload['message'] = (user_task or '')+suffix
                     if label and not raw and 'sessionId' not in payload and not self.config.get('desktopQuestions'):

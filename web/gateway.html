@@ -182,17 +182,17 @@
     <form id="prompt-review-form">
       <header class="dialog-heading"><h2 id="prompt-review-title">前置审查</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
       <div class="dialog-content">
-        <p class="muted">开启后，网关在转发前审查本轮输入。使用「跳过网关附加提示词」的桌面 Key 会按原文转发，跳过输入审查和语言替换。</p>
+        <p class="muted">选择要用于本次网关请求的审查和翻译功能。</p>
         <p>审查模型 · DeepSeek Flash</p>
         <label>DeepSeek API Key
           <input id="prompt-review-key" type="password" maxlength="512" autocomplete="new-password" placeholder="粘贴 DeepSeek API Key" spellcheck="false">
-          <small id="prompt-review-key-note">开启安全审查时，本轮提示词文字会发送给 DeepSeek。</small>
+          <small id="prompt-review-key-note">开启安全审查或语言替换时，本轮输入文字会发送给 DeepSeek。</small>
         </label>
         <label class="prompt-review-switch">
           <span>安全审查</span><input id="prompt-review-enabled" type="checkbox" role="switch">
         </label>
         <label class="prompt-review-switch">
-          <span><span id="prompt-review-language-label">语言替换</span><small id="prompt-review-language-note">由上方模型把通过审查的提示词翻译成英文。</small></span>
+          <span><span id="prompt-review-language-label">语言替换</span><small id="prompt-review-language-note">把本轮用户输入翻译成英文。</small></span>
           <input id="prompt-review-language" type="checkbox" role="switch" aria-labelledby="prompt-review-language-label" aria-describedby="prompt-review-language-note" disabled>
         </label>
         <label class="prompt-review-switch">
@@ -260,7 +260,7 @@
         <label id="expiry-field" hidden>到期日期与时间<input id="key-expiry" type="datetime-local" max="9999-12-31T23:59" disabled required><small>按本机时区显示，到期后停止接受新请求。</small></label>
         <div id="desktop-policy" hidden>
           <label><span><input id="developer-mode" type="checkbox"> 开发者模式（自用建议打开）</span><small>用此 Key 打开桌面 Code 时，同步 CloudCLI 网页历史。</small></label>
-          <label id="raw-messages-field" hidden><span><input id="raw-messages" type="checkbox"> 跳过网关附加提示词（不建议打开）</span><small>启用后，当前 Key 的输入会跳过前置审查和语言替换，按原文发送给 CloudCLI。</small></label>
+          <label id="raw-messages-field" hidden><span><input id="raw-messages" type="checkbox"> 跳过网关附加提示词（不建议打开）</span><small>省略网关附加的工作环境与设备说明。</small></label>
         </div>
         <p id="desktop-policy-hint" class="muted" hidden></p>
         <details id="project-settings" hidden>

@@ -10,6 +10,7 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+from itertools import product
 import json
 from pathlib import Path
 import sqlite3
@@ -820,11 +821,14 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                                   {'type':'text','text':'Notebook stored.'}]}]
         latest = {'role':'user','content':'Which notebook?'}
         payload = conversation('', messages=[*history,latest])
-        status, reply = self.request(payload)
+        with patch.object(self.manager, 'review_prompt', return_value='Which notebook is it?') as process:
+            status, reply = self.request(payload)
+        process.assert_called_once_with('Which notebook?')
         self.assertEqual(status, 200, reply)
         first = self.cloud.requests[-1][2]
         self.assertNotIn('sessionId',first)
         self.assertIn('notebook violet', first['message'])
+        self.assertIn('Which notebook is it?', first['message'])
         self.assertNotIn('private draft', first['message'])
         self.assertEqual(self.request(payload), (200,reply))
         self.assertEqual(len(self.cloud.requests),1)
@@ -1145,7 +1149,6 @@ class CloudCLIGatewayTests(unittest.TestCase):
         backend.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Example Mac',
                           'alias': 'desk-mac', 'command': 'ssh desk-mac'}
         backend.desktop_policy = lambda: (True, True)
-        self.manager.review_prompt = lambda text: 'review'+text
         text = '  原文一行\n\n第二行  '
         request = conversation(text, system=desktop_environment('/Users/example/Desktop'))
         status, reply = self.request(request)
@@ -1157,11 +1160,60 @@ class CloudCLIGatewayTests(unittest.TestCase):
         status, reply = self.request(sent, session=str(uuid.uuid4()))
         self.assertEqual(status, 200, reply)
         self.assertEqual(self.cloud.requests[-1][2]['message'], text)
+        self.manager.review_prompt = lambda text: 'review'+text
+        status, reply = self.request(sent, session=str(uuid.uuid4()))
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], 'review'+text)
         backend.desktop_policy = lambda: (True, False)
         status, reply = self.request(request, session=str(uuid.uuid4()))
         self.assertEqual(status, 200, reply)
         self.assertIn('ssh desk-mac', self.cloud.requests[-1][2]['message'])
         self.assertTrue(self.cloud.requests[-1][2]['message'].startswith('review原文'))
+
+    def test_input_and_answer_switches_with_and_without_gateway_instructions(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        backend.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Test Mac',
+                          'alias': 'desk-mac', 'command': 'ssh desk-mac'}
+        reviewer = review_module.PromptReviewer(self.working_state, None)
+        incoming, english = '请说你好。', 'Please say hello.'
+        outgoing, chinese = 'Hello there.', '你好。'
+        self.cloud.reply = (200, cloud_turn(outgoing))
+
+        def provider(key, text, policy, *, translate, timeout=None):
+            if policy == review_module.ANSWER_TRANSLATION_POLICY:
+                self.assertEqual(text, outgoing)
+                return json.dumps({'chinese': chinese})
+            self.assertEqual(text, incoming)
+            if policy == review_module.INPUT_TRANSLATION_POLICY:
+                return json.dumps({'english': english})
+            self.assertIn(review_module.REVIEW_POLICY, policy)
+            return json.dumps({'verdict': 'allow', **({'english': english} if translate else {})})
+
+        for raw, check, language, answer in product((False, True), repeat=4):
+            with self.subTest(raw=raw, security=check, language=language, answer=answer):
+                settings = {'enabled': check, 'language_replacement': language, 'answer_translation': answer}
+                saved = reviewer.update({**settings, 'provider':'deepseek', 'deepseek_key':'test-provider-key'},
+                                        public_gateway.atomic_write)
+                loaded = review_module.PromptReviewer(self.working_state, None)
+                self.assertEqual(loaded.status(), saved)
+                self.assertEqual({k: saved[k] for k in settings}, settings)
+                self.manager.review_prompt = loaded
+                self.manager.answer_translator = loaded.answer_translator
+                backend.desktop_policy = lambda: (True, raw)
+                with patch.object(loaded, 'deepseek_response', side_effect=provider) as external:
+                    status, result = self.request(conversation(incoming, system=desktop_environment('/Users/example/Desktop')),
+                                                  session=str(uuid.uuid4()))
+                self.assertEqual(status, 200, result)
+                self.assertEqual(external.call_count, int(check or language) + int(answer))
+                sent = self.cloud.requests[-1][2]['message']
+                expected = english if language else incoming
+                if raw:
+                    self.assertEqual(sent, expected)
+                else:
+                    self.assertTrue(sent.startswith(expected))
+                    self.assertIn('ssh desk-mac', sent)
+                self.assertIn(chinese if answer else outgoing, ''.join(item.get('text', '') for item in result['content']))
 
     def test_web_history_index_contains_only_cloud_history_and_export_registers_original(self):
         self.enable_cloudcli_web_fixture()
@@ -2554,12 +2606,14 @@ class CloudCLIGatewayTests(unittest.TestCase):
         settings = {'action': 'set_prompt_review', 'enabled': True, 'provider': 'deepseek', 'model': 'sonnet'}
         with self.assertRaisesRegex(ValueError, '请先填写'):
             public.manage(settings)
+        with self.assertRaisesRegex(ValueError, '语言替换'):
+            public.manage({**settings, 'enabled': False, 'language_replacement': True})
         with self.assertRaisesRegex(ValueError, '回答翻译'):
             public.manage({**settings, 'enabled': False, 'answer_translation': True})
         secret = 'separate-review-fixture-key'
         updated = public.manage({**settings, 'deepseek_key': secret})
         self.assertEqual(updated, {'enabled': True, 'provider': 'deepseek', 'model': 'deepseek-v4-flash',
-                                   'has_deepseek_key': True, 'builtin_available': False, 'language_replacement': False,
+                                   'has_deepseek_key': True, 'builtin_available': False, 'independent_switches': True, 'language_replacement': False,
                                    'answer_translation': False})
         self.assertNotIn(secret, json.dumps(public.manage({'action': 'list'})))
         config_path = state/'prompt-review.json'
@@ -2653,7 +2707,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(request(conversation('查看项目状态'))[0], 503)
             self.assertEqual(len(self.cloud.requests), dispatched + 1)
             connect.reset_mock()
-            saved = public.manage({**settings, 'enabled': False})
+            self.assertTrue(public.manage({'action': 'set_prompt_review', 'enabled': False})['language_replacement'])
+            self.assertEqual(request(conversation('单独翻译时上游返回无效译文'))[0], 503)
+            self.assertEqual(len(self.cloud.requests), dispatched + 1)
+            connect.reset_mock()
+            saved = public.manage({**settings, 'enabled': False, 'language_replacement': False})
             self.assertTrue(saved['has_deepseek_key'])
             self.assertFalse(saved['language_replacement'])
             self.assertEqual(request(conversation(normal))[0], 200)
@@ -3336,7 +3394,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
         events = [{**ev,'sessionId':'side-session-fixture'} for ev in cloud_turn('Answer A') if ev.get('type')!='session-id']
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *args, **kwargs: ChatSocketFixture(actions.append, events), OSError)), patch.object(
-                    self.manager, 'count_usage', wraps=self.manager.count_usage) as meter:
+                    self.manager, 'count_usage', wraps=self.manager.count_usage) as meter, patch.object(
+                    self.manager, 'review_prompt', return_value='Which label?') as process:
             status, reply = self.request(side)
             self.assertEqual((status,reply.get('content')), (200,[{'type':'text','text':'Answer A'}]), reply)
             self.assertEqual(self.request(side), (200,reply))
@@ -3348,11 +3407,12 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(pending, 409)
             self.assertEqual(error['error']['message'], '这条侧问已提交，尚无已确认的回复。')
             self.assertEqual(meter.call_count, 1)
+        process.assert_called_once_with('What was the label?')
         send, = actions
         self.assertEqual(send['sessionId'], 'side-session-fixture')
         self.assertEqual(send['options']['permissionMode'], 'dontAsk')
         self.assertEqual(send['options']['toolsSettings']['disallowedTools'], ['*'])
-        for text in ('What was the label?','Remember sample A','Original reply'):
+        for text in ('Which label?','Remember sample A','Original reply'):
             self.assertIn(text, send['content'])
         for text in ('private reasoning','private image',marker):
             self.assertNotIn(text, send['content'])

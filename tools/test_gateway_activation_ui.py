@@ -16,7 +16,7 @@ window.issues = [];
 window.updates = [];
 window.ticketUpdates = [];
 window.gatewayActions = [];
-window.reviewSettings = {enabled: false, language_replacement: false, answer_translation: false, has_deepseek_key: true};
+window.reviewSettings = {enabled: false, language_replacement: false, answer_translation: false, has_deepseek_key: true, independent_switches: true};
 window.activeKeys = [];
 window.concurrency = 1;
 window.usageLookups = 0;
@@ -34,7 +34,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
   window.gatewayActions.push(args.action);
   if (args.action === 'set_prompt_review') {
     window.reviewSettings = {enabled: args.enabled, language_replacement: args.language_replacement,
-      answer_translation: args.answer_translation, has_deepseek_key: true};
+      answer_translation: args.answer_translation, has_deepseek_key: true, independent_switches: window.reviewSettings.independent_switches};
     result = window.reviewSettings;
   } else if (args.action === 'list') {
     result = {prompt_review: window.reviewSettings, keys: window.activeKeys, can_delete_revoked_keys: true, key_policy_supported: true,
@@ -131,14 +131,35 @@ def test_gateway_activation():
 
             review_button = page.locator('#gateway-prompt-review')
             review_button.click()
-            page.locator('#prompt-review-enabled').check()
-            page.locator('#prompt-review-language').check()
+            security = page.locator('#prompt-review-enabled')
+            language = page.locator('#prompt-review-language')
+            answer = page.locator('#prompt-review-answer')
+            security.check()
+            language.check()
+            answer.check()
+            security.uncheck()
+            expect(language).to_be_checked()
+            expect(answer).to_be_checked()
+            answer.uncheck()
             page.evaluate('gatewayActions.length = 0')
             page.locator('#save-prompt-review').click()
-            expect(review_button).to_contain_text('已开启')
+            expect(review_button).to_contain_text('输入翻译已开启')
             assert page.evaluate('gatewayActions.slice(0, 2)') == ['set_prompt_review']
             review_button.click()
-            expect(page.locator('#prompt-review-language')).to_be_checked()
+            expect(language).to_be_checked()
+            expect(security).not_to_be_checked()
+            expect(answer).not_to_be_checked()
+            page.locator('#prompt-review-dialog').get_by_role('button', name='取消').click()
+
+            page.evaluate('window.reviewSettings.independent_switches = false')
+            page.locator('#refresh').click()
+            expect(page.locator('#refresh')).to_be_enabled()
+            review_button.click()
+            expect(page.locator('#prompt-review-language-note')).to_contain_text('升级网关')
+            page.evaluate('gatewayActions.length = 0')
+            page.locator('#save-prompt-review').click()
+            expect(page.locator('#prompt-review-status')).to_contain_text('先升级')
+            assert 'set_prompt_review' not in page.evaluate('gatewayActions')
             page.locator('#prompt-review-dialog').get_by_role('button', name='取消').click()
 
             slots = page.locator('#gateway-concurrency')
