@@ -1468,6 +1468,8 @@ def safe_code_api(options):
         if not status.get('enabled') or status.get('backend')!='cloudcli':
             raise ValueError('请先启用本站网关并完成 CloudCLI 授权。')
         settings=safe_code_api_admin(command, {'action':'settings'})
+        if run([*work_python,'-I','-c','from cryptography.hazmat.primitives.ciphers.aead import AESGCM'],False).returncode:
+            apt(['python3-cryptography'])
         import site_deploy
         return site_deploy.install(entry,directory,settings,gateway_public_origin(settings,options.get('hints')),
                                    options,run,secure_root_directory,work_python)

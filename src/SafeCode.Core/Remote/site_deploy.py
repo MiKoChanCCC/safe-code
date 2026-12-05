@@ -87,7 +87,7 @@ def install(entry,state,settings,origin,options,run,secure_directory,work_python
             raise ValueError('已部署的网站属于另一个 VPS 工作账户，请核对当前连接。')
         bind=str(ipaddress.ip_address(settings['bind']))
         if ipaddress.ip_address(bind).is_loopback:
-            raise ValueError('当前网关仅监听回环地址，请先配置公网监听地址再部署网站。')
+            bind='::' if ':' in bind else '0.0.0.0'
         port=current.get('port') or free_port(bind)
         config={'bind':bind,'port':port,'origin':origin,'user':entry.pw_name}
         package=ROOT/(version+'.pyz')
