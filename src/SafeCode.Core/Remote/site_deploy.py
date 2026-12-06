@@ -15,6 +15,8 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import mirror_tls
+
 ROOT = Path('/opt/safe-code/mirror-site')
 UNIT = Path('/etc/systemd/system/safe-code-mirror-site.service')
 
@@ -49,8 +51,14 @@ def ready(config, public_hash):
     if ipaddress.ip_address(host).is_unspecified:
         host = '::1' if ':' in host else '127.0.0.1'
     # Loopback or an assigned local address. Match the exact bundled homepage.
-    connection = http.client.HTTPSConnection(host,config['port'],timeout=2,context=ssl._create_unverified_context())
+    public_host, _ = mirror_tls.public_host(config['origin'])
+    context = ssl.create_default_context()
+    context.hostname_checks_common_name = False
+    connection = http.client.HTTPSConnection(public_host,config['port'],timeout=2,context=context)
     try:
+        # Reach the local listener even behind NAT while checking the public SAN, chain and expiry.
+        with socket.create_connection((host,config['port']),timeout=2) as raw:
+            connection.sock = context.wrap_socket(raw,server_hostname=public_host)
         connection.request('GET','/')
         response=connection.getresponse()
         return response.status==200 and hashlib.sha256(response.read(200000)).hexdigest()==public_hash
@@ -89,7 +97,8 @@ def install(entry,state,settings,origin,options,run,secure_directory,work_python
         if ipaddress.ip_address(bind).is_loopback:
             bind='::' if ':' in bind else '0.0.0.0'
         port=current.get('port') or free_port(bind)
-        config={'bind':bind,'port':port,'origin':origin,'user':entry.pw_name}
+        cert = mirror_tls.provision(origin,entry.pw_name)
+        config={'bind':bind,'port':port,'origin':origin,'user':entry.pw_name,'tlsFile':str(cert)}
         package=ROOT/(version+'.pyz')
         if not package.exists() or hashlib.sha256(package.read_bytes()).hexdigest()!=version:
             replace(package,bundle)
@@ -100,7 +109,7 @@ def install(entry,state,settings,origin,options,run,secure_directory,work_python
         try:
             run([*launch,'check',str(state),'--config',str(candidate)],timeout=15)
         except RuntimeError as e:
-            raise ValueError('网站启动检查失败，请检查网关证书及系统 Python 的 cryptography 组件。') from e
+            raise ValueError('网站启动检查失败，请检查网站证书读取权限及系统 Python 的 cryptography 组件。') from e
         finally:
             candidate.unlink(missing_ok=True)
         unit=f"""# SafeCode mirror site
@@ -120,14 +129,51 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """.encode()
+        helper_bytes = Path(mirror_tls.__file__).read_bytes()
+        helper = ROOT / ('renew-'+hashlib.sha256(helper_bytes).hexdigest()+'.py')
+        if not helper.exists() or helper.read_bytes()!=helper_bytes:
+            replace(helper,helper_bytes)
+        renew_service = UNIT.with_name('safe-code-mirror-certificate.service')
+        renew_timer = renew_service.with_suffix('.timer')
+        renew_files = {
+            renew_service: f"""# SafeCode mirror certificate
+[Unit]
+Description=Renew SafeCode mirror website certificate
+After=network-online.target
+ConditionPathExists={config_path}
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {helper}
+PrivateTmp=true
+UMask=0077
+""".encode(),
+            renew_timer: b"""# SafeCode mirror certificate
+[Unit]
+Description=Check SafeCode website certificate every four hours
+[Timer]
+OnCalendar=*-*-* 00/4:15:00
+RandomizedDelaySec=15m
+Persistent=true
+[Install]
+WantedBy=timers.target
+"""
+        }
+        prior_renew = {path:path.read_bytes() if path.exists() else None for path in renew_files}
+        if any(content and not content.startswith(b'# SafeCode mirror certificate\n') for content in prior_renew.values()):
+            raise ValueError('网站证书续期服务名称已被占用，请检查服务器上的同名服务。')
+        timer_enabled = run(['systemctl','is-enabled','--quiet',renew_timer.name],False).returncode==0
+        timer_running = run(['systemctl','is-active','--quiet',renew_timer.name],False).returncode==0
         encoded=json.dumps(config).encode()
         changed=unit!=old_unit or previous!=encoded
         enabled_before=run(['systemctl','is-enabled','--quiet',UNIT.name],False).returncode==0
         running_before=run(['systemctl','is-active','--quiet',UNIT.name],False).returncode==0
         try:
+            for path,content in renew_files.items():
+                if prior_renew[path] != content: replace(path,content)
             if changed:
                 replace(config_path,encoded)
                 replace(UNIT,unit)
+            if changed or any(prior_renew[path]!=content for path,content in renew_files.items()):
                 run(['systemctl','daemon-reload'])
             if changed or not running_before:
                 run(['systemctl','restart',UNIT.name])
@@ -136,10 +182,20 @@ WantedBy=multi-user.target
                     break
                 time.sleep(.25)
             else:
-                raise ValueError('网站未能启动，请检查绑定地址和端口后重新部署。')
+                raise ValueError('网站 HTTPS 验收失败，请检查网站证书、绑定地址和端口后重新部署。')
             if not enabled_before:
                 run(['systemctl','--no-reload','enable',UNIT.name])
+            if not timer_enabled or not timer_running:
+                run(['systemctl','enable','--now',renew_timer.name])
+            if run(['systemctl','is-active','--quiet',renew_timer.name],False).returncode:
+                raise ValueError('网站证书自动续期未启动，请检查 VPS 的 systemd 定时器后重新部署。')
         except BaseException:
+            if not timer_running: run(['systemctl','stop',renew_timer.name],False)
+            if not timer_enabled: run(['systemctl','--no-reload','disable',renew_timer.name],False)
+            for path,content in prior_renew.items():
+                if content is not None: replace(path,content)
+                else: path.unlink(missing_ok=True)
+            run(['systemctl','daemon-reload'],False)
             if changed:
                 if not enabled_before:
                     run(['systemctl','--no-reload','disable',UNIT.name],False)

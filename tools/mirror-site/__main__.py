@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import mimetypes
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -22,6 +23,26 @@ from store import Store, Problem, digest
 
 COOKIE = '__Host-SafeCodeSite'
 ADMIN_PATH = '/site/admin/'
+
+
+class WebsiteTLS:
+    def __init__(self, path):
+        self.path, self.lock = path, Lock()
+        self.identity, self.context = None, None
+        self.current()
+
+    def current(self):
+        with self.lock:
+            # Renewal publishes one key/chain file with an atomic rename. In-flight requests keep their context.
+            with self.path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                identity = (info.st_dev,info.st_ino,info.st_mtime_ns)
+                if identity != self.identity:
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    context.load_cert_chain(self.path)
+                    self.context, self.identity = context, identity
+            return self.context
 
 
 class Site(ThreadingHTTPServer):
@@ -50,7 +71,7 @@ class Site(ThreadingHTTPServer):
     def process_request_thread(self, request, address):
         try:
             request.settimeout(12)
-            with self.tls.wrap_socket(request,server_side=True) as connection:
+            with self.tls.current().wrap_socket(request,server_side=True) as connection:
                 self.finish_request(connection,address)
         except (OSError,ssl.SSLError):
             pass
@@ -176,9 +197,7 @@ def main():
     if args.mode=='owner':
         print(json.dumps({'path':store.owner_link()}))
         return
-    tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version=ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain(state/'cert.pem',state/'key.pem')
+    tls=WebsiteTLS(Path(config['tlsFile']))
     with zipfile.ZipFile(sys.argv[0]) as payload:
         assets={p[7:]:payload.read(p) for p in payload.namelist() if p.startswith('public/')}
     if args.mode=='serve':

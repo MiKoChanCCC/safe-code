@@ -1175,7 +1175,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const attempt=connectionAttempt;
       setPublicGatewayOperation('正在将网站部署到当前 VPS…');
       try {
-        const site=await native('safeCodeApi.deployWebsite',{}, {ms:310000,message:'网站部署未确认，请检查连接后再次点击「部署网站」。'});
+        const site=await native('safeCodeApi.deployWebsite',{}, {ms:560000,message:'网站部署未确认，请检查连接后再次点击「部署网站」。'});
         if(attempt!==connectionAttempt)return;
         await showAppMessage('网站地址：'+site.url+'。已请求打开后台管理。若公网无法访问，请在 VPS 防火墙和云安全组放行 TCP '+site.port+' 端口。',{title:'网站已部署',confirm:'完成'});
       } catch(error) {
@@ -1503,6 +1503,17 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const title = '客户端汉化';
       try {
         const state = await native('claudeDesktop.language', {action:'status'});
+        const assistance = async enable => {
+          const description = enable
+            ? 'SafeCode 运行时，会在 Claude Desktop 窗口中的英文导航和常用按钮旁显示中文标注。' + (isMac ? '请在系统「隐私与安全性 → 辅助功能」中允许 Safe Code。' : '')
+            : state.assistIssue || '关闭后，Claude Desktop 中的中文标注会消失。';
+          if (!await showAppMessage(description, {title, confirm:enable?'启用中文标注':'关闭中文标注',cancel:'取消'})) return;
+          const next = await native('claudeDesktop.language', {action:enable?'assist-on':'assist-off'});
+          if (next.assistEnabled !== enable) throw Error('中文标注设置未保存，请重试。');
+          await showAppMessage(enable ? '中文标注已启用。切回 Claude Desktop 查看，重开客户端后也会继续显示。' : '中文标注已关闭。', {title});
+        };
+        if (state.assistEnabled) { await assistance(false); return; }
+        if (state.assistAvailable && !state.managed) { await assistance(true); return; }
         if (!state.managed && !state.menuAvailable && !state.catalogAvailable) {
           await showAppMessage(state.unavailableReason || '当前 Claude Desktop 版本没有可用的简体中文资源。请确认已安装客户端，更新后再试。', {title});
           return;
@@ -1515,7 +1526,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           ? '将使用 GitHub 项目 javaht/claude-desktop-zh-cn 1.4.28 的词库翻译可匹配的界面文字。'
           : '这个版本支持内置简体中文菜单和原生提示。Code 页面使用独立的签名资源，部分内容仍会显示英文。';
         const message = state.needsRecovery ? '上次汉化中断。请先恢复原语言，再重新安装。' : state.managed
-          ? '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。'
+          ? (state.assistAvailable ? '以前的设置只涉及原生菜单，Code 主界面仍是英文。先恢复旧设置，随后可以启用本机中文标注。' : '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。')
           : scope;
         const confirmed = await showAppMessage(message + '\n\n请先完全退出 Claude Desktop，下次打开时生效。', {
           title, confirm:state.managed ? '恢复原语言' : state.catalogAvailable ? '安装简体中文' : '启用中文菜单', cancel:'取消'
@@ -1524,8 +1535,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const updated = await native('claudeDesktop.language', {action:state.managed ? 'restore' : 'install'});
         const result = state.managed ? '本次汉化已撤销。'
           : updated.translated ? '已安装简体中文词库，匹配到 ' + updated.translated + ' 条界面文字。'
-          : '已启用 Claude Desktop 的简体中文菜单。';
+          : updated.chineseMenus ? '已设置 Claude Desktop 原生菜单语言，Code 主界面另有语言设置。' : '当前版本没有匹配的界面译文。';
         await showAppMessage(result + ' 下次打开 Claude Desktop 时生效。', {title});
+        if (state.assistAvailable && state.managed && !updated.managed) await assistance(true);
       } catch (error) {
         await showAppMessage(userErrorText(error), {title});
       } finally {
@@ -2118,8 +2130,37 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     };
     $('#socks-disable').onclick=()=>runSocksOperation('正在停用代理并恢复原出口…',()=>changeSocks('socks.disable',{}));
     // 验收入口仅在桌面启动参数指定了私密配置文件时由宿主调用。
+    if (window.__safeCodeAcceptance || window.__safeCodeLanguageAcceptance) {
+      window.safeCodeCheckLanguage=async enable=>{
+        await startupReady;
+        showScreen('api');
+        const state=()=>native('claudeDesktop.language',{action:'status'});
+        const initial=await state();
+        if(!initial.assistAvailable)throw Error('未识别到可标注的 Code 界面。');
+        if(initial.assistEnabled===enable)return {enabled:enable,alreadySet:true};
+        const confirm=$('#app-message-confirm'), body=$('#app-message-body');
+        const wait=async predicate=>{
+          for(let i=0;i<450;i++){if(predicate())return;await new Promise(r=>setTimeout(r,50));}
+          throw Error('等待客户端汉化确认窗口超时。');
+        };
+        languageButton.click();
+        await wait(()=>$('#app-message-dialog').open&&confirm.textContent===(enable?'启用中文标注':'关闭中文标注'));
+        const original=body.textContent;
+        confirm.click();
+        await wait(()=>$('#app-message-dialog').open&&body.textContent!==original);
+        const message=body.textContent;
+        confirm.click();
+        if((await state()).assistEnabled!==enable)throw Error(message);
+        return {enabled:enable,message};
+      };
+    }
     window.safeCodeRunAcceptance=async config=>{
       try{
+        if (window.__safeCodeAcceptance && typeof config.languageAssist==='boolean') {
+          const language=await window.safeCodeCheckLanguage(config.languageAssist);
+          if(config.languageAssist)await new Promise(r=>setTimeout(r,30000));
+          await native('acceptance.done',{success:true,language});return;
+        }
         await native('acceptance.capture',{tag:'notice'});if($('#accept').getBoundingClientRect().bottom>innerHeight||$('#exit').getBoundingClientRect().bottom>innerHeight)throw new Error('声明按钮超出窗口。');$('#username').value=config.username;$('#ip').value=config.host;originalShowScreen('login');await native('window.resize',{wide:false});await native('acceptance.capture',{tag:'login'});const connectBounds=$('#connect').getBoundingClientRect();const lowest=Math.max(connectBounds.bottom,advanced.getBoundingClientRect().bottom,$('#back').getBoundingClientRect().bottom);const loginLayout={buttonBottom:connectBounds.bottom,controlsBottom:lowest,viewportHeight:innerHeight,visible:lowest<=innerHeight};if(!loginLayout.visible)throw new Error('登录连接按钮超出窗口。');const restored=await native('login.load');const restoredLogin=restored?.host===config.host&&restored?.username===config.username&&restored?.password===config.password;let result=await connect(config);config.password='';
         if(!deploymentSettingsReady())throw new Error('部署验收需要先为该连接手动保存工作用户和本土化设置。');
         result=await native('deploy',{step:'ssh',username:'workspace'});applyServer(result);await metricsTask;

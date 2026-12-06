@@ -4,7 +4,7 @@ Safe Code 自有源码采用 MIT 许可证。下列依赖保留其原有许可�
 
 | 组件 | 用途 | 来源与许可 |
 | --- | --- | --- |
-| Claude Desktop 简体中文词库 1.4.28 | API 接入页的客户端汉化，原始 JSON 使用 gzip 压缩存放 | [javaht/claude-desktop-zh-cn 的固定版本](https://github.com/javaht/claude-desktop-zh-cn/blob/52168c19abeeca9b7de15cbd60b7bbd51349cb2b/resources/frontend-zh-CN.json)，MIT，Copyright © 2025 javaht |
+| Claude Desktop 简体中文词库 1.4.28 | API 接入页的客户端汉化，原始 JSON 使用 gzip 压缩存放，control-labels.json 摘取其中的常用控件译文 | [javaht/claude-desktop-zh-cn 的固定版本](https://github.com/javaht/claude-desktop-zh-cn/blob/52168c19abeeca9b7de15cbd60b7bbd51349cb2b/resources/frontend-zh-CN.json)，MIT，Copyright © 2025 javaht |
 | SSH.NET 2026.0.0 | SSH、SFTP、端口转发 | https://github.com/sshnet/SSH.NET ，MIT，Copyright © Renci 2010–2026 |
 | BouncyCastle.Cryptography 2.7.0 | SSH 加密实现 | NuGet 包内原始许可证 |
 | Microsoft.Extensions.Logging.Abstractions / DependencyInjection.Abstractions | 运行库依赖 | Microsoft，包内原始许可证 |

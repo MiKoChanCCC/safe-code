@@ -138,6 +138,20 @@ internal static class WindowsClaudeDesktop
         catch (Win32Exception error) when (error.NativeErrorCode is 5 or 299) { return false; }
     }
 
+    internal static async Task<bool> IsLanguageTargetAsync(Process process)
+    {
+        using var handle = OpenProcess(0x1000,false,process.Id);
+        if (handle.IsInvalid) return false;
+        var family = new StringBuilder(256);
+        uint length = (uint)family.Capacity;
+        if (GetPackageFamilyName(handle, ref length, family) == 0)
+            return DesktopKeyAccess.WindowsPackageFamilies.Contains(family.ToString(),StringComparer.OrdinalIgnoreCase);
+        var path = process.MainModule?.FileName;
+        if (path == null || !IsDesktopExecutable(path)) return false;
+        await VerifyPublisherAsync(path,CancellationToken.None);
+        return true;
+    }
+
     private static (string? Exe, Registration? Package) Locate(DesktopKeyAccess access)
     {
         var exe = ExecutableCandidates().FirstOrDefault(IsDesktopExecutable);

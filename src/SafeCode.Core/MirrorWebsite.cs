@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -46,7 +47,7 @@ public sealed partial class SshSession
         var files = WebsiteFiles.Value;
         var hints = new { sshHost=Host, assignedIps=Server?.AssignedIps, egressIp=Server?.ObservedEgressIp };
         var result = await RequestGatewayAsync(new { action="deploy_website", hints,
-            package=files.Data, version=files.Version, homeHash=files.HomeHash }, ct, timeout:TimeSpan.FromMinutes(5));
+            package=files.Data, version=files.Version, homeHash=files.HomeHash }, ct, timeout:TimeSpan.FromMinutes(9));
         var url=result.GetProperty("url").GetString();
         var admin=result.GetProperty("adminUrl").GetString();
         var port=result.GetProperty("port").GetInt32();
@@ -55,6 +56,19 @@ public sealed partial class SshSession
             || !Uri.TryCreate(admin,UriKind.Absolute,out var owner) || owner.GetLeftPart(UriPartial.Authority)!=site.GetLeftPart(UriPartial.Authority)
             || owner.AbsolutePath!="/admin" || owner.Query!="" || owner.UserInfo!="")
             throw new InvalidDataException("网站已部署，但管理地址无效，请重新打开网关设置。");
+        // Check from the client as well. A local VPS probe cannot establish browser reachability through a firewall or proxy.
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 200000 };
+        try
+        {
+            var body = await http.GetByteArrayAsync(site,ct);
+            if (Convert.ToHexStringLower(SHA256.HashData(body)) != files.HomeHash)
+                throw new InvalidDataException("公网返回的页面与本次部署的镜像站不一致，请核对地址和反向代理设置。");
+        }
+        catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            throw new IOException("当前电脑无法通过受信任的 HTTPS 连接镜像站，请检查网站证书、防火墙和端口后重试。",ex);
+        }
         return new(site.AbsoluteUri,owner.AbsoluteUri,port);
     }
 }

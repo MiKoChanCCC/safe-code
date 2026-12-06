@@ -93,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var trayPage: URL { resources.appendingPathComponent("Web/web/tray.html") }
     private var quitting = false, shutdownPending = false, ready = false
     private let notifications = DesktopNotifications()
+    private let languageAssist = ClaudeLanguageAssist()
     private var directory = URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent("Library/Application Support/Safe Code", isDirectory:true)
     private var resources: URL { Bundle.main.resourceURL! }
     private var index: URL { resources.appendingPathComponent("Web/web/index.html") }
@@ -157,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
             makeMenu(); makeWindow(); makeStatus()
+            languageAssist.setEnabled(hasLocalFile("client-language-assist.enabled"))
             if !isolated { notifications.configure { [weak self] in self?.showMain() } }
             if !isolated {
                 encryptionKey=try? keychainSecret(allowPrompt:false,allowCreate:!hasEncryptedData)
@@ -184,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         NSApp.mainMenu=main
     }
     private var shim: String { """
-        window.__safeCodeDesktop=true;window.__safeCodePlatform='macos';
+        window.__safeCodeDesktop=true;window.__safeCodePlatform='macos';window.__safeCodeLanguageAcceptance=\(smokeOutput != nil ? "true":"false");
         window.chrome={webview:{postMessage:m=>window.webkit.messageHandlers.native.postMessage(m)}};
         if(!crypto.randomUUID)crypto.randomUUID=()=>{const b=new Uint8Array(16);crypto.getRandomValues(b);b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20)};
         document.addEventListener('click',e=>{if(!window.safeCodeNativeReady&&!e.target.closest?.('[data-safe-code-startup-close]')){e.preventDefault();e.stopImmediatePropagation();}},true);
@@ -435,10 +437,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 withUnlockedSecrets(replyID:id,diagnostic:op=="desktopKey.disable" ? .desktopKeyDisable : .desktopKeyRestore){self.request(op,args,completion:$0)}
             }else{send(body)}
         case "claudeDesktop.language":
+            let action = args["action"] as? String ?? "status"
+            if action == "assist-on", let error = languageAssist.enableError() { answer(id,error:error); return }
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").contains { !$0.isTerminated }
             let resources = installedClaudeDesktop().flatMap { Bundle(url: $0)?.resourceURL }
-            request(op, ["action": args["action"] as? String ?? "status", "running": running,
-                         "resources": resources?.path ?? ""]) { self.answer(id, with: $0) }
+            request(op, ["action": action, "running": running, "resources": resources?.path ?? ""]) { result in
+                if case let .success(value) = result, var state = value as? [String:Any], let enabled = state["assistEnabled"] as? Bool {
+                    self.languageAssist.setEnabled(enabled)
+                    if enabled && !AXIsProcessTrusted() {
+                        state["assistIssue"]="辅助功能权限已关闭，中文标注已暂停。请在系统设置中重新允许 Safe Code，或在这里关闭标注。"
+                    }
+                    self.answer(id,state)
+                } else { self.answer(id, with: result) }
+            }
         case "claudeDesktop.open","claudeDesktop.reopen":
             openClaudeDesktop(replyID:id,restart:op=="claudeDesktop.reopen")
         case "secrets.initialize":answer(id,error:"仅原生客户端可解锁本机数据。")
@@ -1076,6 +1087,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     private func runSmoke() {
+        let args=CommandLine.arguments
+        if let output=smokeOutput, let i=args.firstIndex(of:"--smoke-language-assist"), i+1 < args.count {
+            let enable=args[i+1]=="on"
+            web.callAsyncJavaScript("return await window.safeCodeCheckLanguage(enable)",arguments:["enable":enable],in:nil,in:.page) { result in
+                switch result {
+                case let .success(value): try? Data(json(value ?? NSNull()).utf8).write(to:output)
+                case let .failure(error): self.fail(String(describing:error))
+                }
+                DispatchQueue.main.asyncAfter(deadline:.now() + (enable ? 35 : 0)) { self.quit() }
+            }
+            return
+        }
         let languageProfile=directory.appendingPathComponent("Claude-3p",isDirectory:true)
         let languageConfig=languageProfile.appendingPathComponent("config.json")
         let seedLanguage = !FileManager.default.fileExists(atPath:languageConfig.path)
@@ -1165,9 +1188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await rpc('window.smoke.closeDialog');await waitPanel('',0);
         if((await rpc('claudeDesktop.language',{action:'status'})).managed!==scope.managed)
           throw Error('Closing the language dialog changed the profile');
-        const testLanguage=seedLanguage&&scope.menuAvailable&&!scope.managed;
+        const testLanguage=seedLanguage&&scope.menuAvailable&&!scope.assistAvailable&&!scope.managed;
         if(testLanguage){
-          for(const [button,success,managed] of [['启用中文菜单','已启用',true],['恢复原语言','已撤销',false]]){
+          for(const [button,success,managed] of [['启用中文菜单','已设置',true],['恢复原语言','已撤销',false]]){
             await waitFor(()=>!language.disabled,'language button');
             await languageDialog();
             const confirm=document.querySelector('#app-message-confirm');

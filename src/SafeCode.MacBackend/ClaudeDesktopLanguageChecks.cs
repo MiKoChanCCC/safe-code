@@ -70,6 +70,24 @@ internal static class ClaudeDesktopLanguageChecks
             try { language.Run("install", () => false); throw new Exception("损坏的语言配置被覆盖。"); }
             catch (Exception e) when (e is IOException or JsonException) { }
             Check(File.ReadAllText(config) == "invalid");
+
+            // A sealed Code UI can have an English-only catalog alongside translated native menus.
+            string archive = Path.Combine(resources, "ion-dist.asar");
+            byte[] header = Encoding.UTF8.GetBytes("""{"files":{"i18n":{"files":{"en-US.json":{"size":2}}}}}""");
+            using (var writer = new BinaryWriter(File.Create(archive)))
+            {
+                writer.Write(4); writer.Write(header.Length + 8); writer.Write(header.Length + 4);
+                writer.Write(header.Length); writer.Write(header); writer.Write("{}"u8);
+            }
+            var untouched = File.ReadAllBytes(archive);
+            foreach (var host in new[] {language, registered})
+            {
+                Check(host.Run("status", () => true) is { AssistAvailable: true, AssistEnabled: false, Managed: false });
+                Check(host.Run("assist-on", () => true).AssistEnabled);
+                Check(host.Run("status", () => true).AssistEnabled && File.ReadAllText(config) == "invalid");
+                Check(!host.Run("assist-off", () => true).AssistEnabled);
+            }
+            Check(File.ReadAllBytes(archive).AsSpan().SequenceEqual(untouched));
         }
         finally { root.Delete(recursive:true); }
     }

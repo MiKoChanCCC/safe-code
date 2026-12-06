@@ -37,6 +37,8 @@
 
 如果升级 Claude Desktop 后旧会话从列表消失，可在「API Key 接入」窗口查看「恢复旧会话」。当前账户的旧默认组织目录中有可恢复记录时才会显示这个按钮。勾选需要的会话并恢复，再重新打开 Claude Desktop。操作保留旧目录中的原文件，也会跳过当前列表中已存在的记录。
 
+在 API 接入页打开「客户端汉化」。当前使用签名 Code 界面的 Claude Desktop 可以启用本机中文标注，切回 Claude 窗口即可看到支持的导航和按钮。SafeCode 需要保持运行。再次打开「客户端汉化」可以关闭标注。
+
 ## 更新和反馈
 
 打开「更新与反馈」可检查版本、提交反馈，以及选择是否启用基础使用统计和匿名功能诊断。这两项默认关闭。[在线更新](https://github.com/Muchuaner/safe-code/blob/main/docs/UPDATES.md) · [匿名功能诊断](https://github.com/Muchuaner/safe-code/blob/main/docs/DIAGNOSTICS.md)

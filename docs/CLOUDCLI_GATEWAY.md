@@ -128,6 +128,12 @@ Claude Desktop Code 新会话默认使用 Auto。支持 Auto 的模型会使用 
 
 配置完成后，重启 SafeCode API 服务，再使用 API Key 接入 Claude Desktop。准备阶段会通过已授权通道检查一次目标目录的读取权限，不发模型消息。CloudCLI 模式启用后，CloudCLI 或 Mac 控制连接出错会直接返回失败。
 
+## 镜像站 HTTPS
+
+点击网关设置里的「部署网站」后，SafeCode 根据网站的公网域名或 IP 向 Let’s Encrypt 申请证书。该地址的 TCP 80 必须可以从公网访问。浏览器仍从网站原来的 HTTPS 端口访问，网站证书与用于客户端配对的 API 网关证书分别保存。VPS 每四小时检查续期，换证后的网站连接会使用新证书。[IP 证书与有效期](https://letsencrypt.org/2026/03/11/shorter-certs-certbot/)
+
+已有 Web 服务占用 80 时，部署程序会检查现有站点能否直接提供验证文件。如果提示验证路径不可用，请将该域名或 IP 的 `/.well-known/acme-challenge/` 映射到 VPS 的 `/opt/safe-code/mirror-site/acme-webroot/.well-known/acme-challenge/`，然后重新部署。容器内的反向代理需要把这段目录以只读方式挂载进去。VPS 使用 Certbot 签发 IP 证书时需要 5.4 或以上版本。
+
 ## Mac 文件权限
 
 CloudCLI 项目中的 `safecode_host` MCP 工具通过原有通道操作选定目录。可以列出目录、读取及新建 UTF-8 文本文件，以及移动文件或文件夹。移动不覆盖已有目标，路径遍历和符号链接跨目录会被拒绝。CloudCLI 原生文件工具运行在 VPS，因此处理 Mac 文件时应选用这一组工具。已有「本机远程控制」可用来管理更广的设备操作。
