@@ -1521,7 +1521,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     for _ in range(2):
                         status, body=post(counter_path+'?beta=true',counter_key)
                         self.assertEqual(status,404)
-                        self.assertEqual(json.loads(body)['error']['type'],'not_found_error')
+                        self.assertEqual(json.loads(body)['error'], {'type':'not_found_error',
+                            'message':'当前 CLI 桥接不支持 Token 计数。', 'code':'token_count_unsupported'})
                     account.assert_not_called()
                 self.assertEqual(manage('usage',id=counter['id']), {'models': [], 'recent': []})
                 self.assertEqual(manage('list',details=True)['stats']['requests'],0)

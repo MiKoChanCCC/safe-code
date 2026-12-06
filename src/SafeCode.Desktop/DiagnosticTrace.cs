@@ -8,7 +8,6 @@ using System.Net.Sockets;
 
 namespace SafeCode.Desktop;
 
-internal sealed class SshSessionUnavailableException(string message) : InvalidOperationException(message);
 internal sealed class DesktopNotReadyException() : InvalidOperationException("请先安装虚拟桌面。");
 
 internal enum KeyEnablePhase
@@ -172,7 +171,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
         // 就把本地目录校验、参数校验或安装前置检查误标为远端失败。
         Exception cause=error;
         while(cause is InvalidOperationException&&cause is not RemoteOperationException&&cause.InnerException!=null)cause=cause.InnerException;
-        if(operation=="desktop_launch" && cause is SshSessionUnavailableException)return "connection";
+        if(cause is SshSessionUnavailableException)return "connection";
         if(cause is RemoteOperationException)return "remote_task";
         if(cause is SshAuthenticationException or SshConnectionException or SshOperationTimeoutException or SocketException)
             return operation=="connection"?"connection":"remote_task";
@@ -194,6 +193,7 @@ internal sealed class DiagnosticTrace(string operation,int generation,bool backg
     }
     internal static string ErrorKind(Exception? error)=>error?.GetType()==typeof(InvalidOperationException)&&error.InnerException!=null?ErrorKind(error.InnerException):error switch{
         SshSetupConnectionException setup=>setup.InnerException is OperationCanceledException?"ssh_timeout":ErrorKind(setup.InnerException),
+        SshSessionUnavailableException=>"ssh_connection_failed",
         null=>"none",RemoteOperationException remote=>remote.Code,JsonException=>"json_invalid",SshAuthenticationException=>"ssh_auth_failed",SshOperationTimeoutException=>"ssh_timeout",SshConnectionException=>"ssh_connection_failed",SocketException=>"network_error",OperationCanceledException=>"cancelled",DirectoryNotFoundException=>"directory_not_found",
         FileNotFoundException=>"file_not_found",UnauthorizedAccessException=>"access_denied",TimeoutException=>"timeout",
         System.Security.Cryptography.CryptographicException=>"crypto_error",System.Net.Http.HttpRequestException http=>HttpErrorKind(http),

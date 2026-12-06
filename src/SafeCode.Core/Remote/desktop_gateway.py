@@ -6666,7 +6666,8 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(data.get(field), list):
                         diagnostic(**{name: min(1000000, len(data[field]))})
             if path == COUNT_TOKENS_PATH:
-                return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。')
+                return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。',
+                                          error_code='token_count_unsupported')
             if isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),

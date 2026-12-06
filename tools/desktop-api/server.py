@@ -42,7 +42,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 93
+GATEWAY_REVISION = 94
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -526,10 +526,10 @@ class PublicHandler(Handler):
         except DeviceError:
             raise GatewayError('设备授权已失效，请在 Safe Code 重新验证设备。', 403) from None
 
-    def message_error(self, stream, code, error_type, message):
-        super().message_error(stream, code, error_type, message,
-                              error_code=('balance_exhausted' if code == 402 else
-                                          self.device_failure if code == 503 else None))
+    def message_error(self, stream, code, error_type, message, *, error_code=None):
+        if error_code is None:
+            error_code = 'balance_exhausted' if code == 402 else self.device_failure if code == 503 else None
+        super().message_error(stream, code, error_type, message, error_code=error_code)
 
     def reject_device_message(self, status, message, code=None):
         if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):
