@@ -835,8 +835,19 @@ DESKTOP_TITLE_INSTRUCTION = re.compile(
 )
 
 
-def cloudcli_title_response(task):
+def cloudcli_title_response(task, data):
     """Answer Desktop's tagged metadata request without starting a CloudCLI chat."""
+    if task.startswith('<session>\n'):
+        description, close, instruction = task[len('<session>\n'):].rpartition('\n</session>\n\n')
+        if close and instruction.startswith('Write the title in '):
+            systems = [data.get('system'), *(m['content'] for m in data['messages'] if m['role'] == 'system')]
+            for system in systems:
+                if isinstance(system, list):
+                    system = '\n'.join(b['text'] for b in system if isinstance(b, dict) and
+                                       b.get('type') == 'text' and isinstance(b.get('text'), str))
+                if (isinstance(system, str) and 'You are naming a coding session so the user can pick it out' in system
+                        and 'Return JSON with a single "title" field.' in system):
+                    return json.dumps({'title': desktop_title([{'role': 'user', 'content': description}])}, ensure_ascii=False)
     prefix = DESKTOP_TITLE_PREFIX.match(task)
     if prefix is None or (start := DESKTOP_TITLE_DESCRIPTION.search(task, prefix.end())) is None:
         return None
@@ -1780,7 +1791,8 @@ class CloudCliProgress:
         self.answer_parts = []
         self.separate_answer_after_bash = False
         self.has_assistant_text = False
-        self.notice_chars = {False: 0, True: 0}
+        self.notice_chars = {'activity': 0, 'action': 0, 'alert': 0}
+        self.last_todo_list = None
         self.thinking_chars = 0
         self.tools = {}
         self.bash_cards = False
@@ -1895,26 +1907,37 @@ class CloudCliProgress:
             if turn:
                 turn.changed.notify_all()
 
-    def notice(self, title, output=None, *, action=None):
-        body = '\n\n> **SafeCode** · '+title
+    def notice(self, title, output=None, *, action=None, alert=False):
+        # Routine activity goes out as thinking, so clients fold it away once the answer starts.
+        # Requests for action and failures (alert) stay in the answer, where they cannot be missed.
+        interactive = action is not None
+        kind = 'text' if interactive or alert else 'thinking'
+        lines = []
         if isinstance(output, str) and output.strip():
             preview = ''.join(c if c.isprintable() or c == '\n' else ' ' for c in output[:6000])
-            # Indented quoted code keeps Markdown and HTML from tool output inert.
-            body += '\n>\n'+'\n'.join('>     '+line for line in preview.split('\n')[:120])
+            lines = preview.split('\n')[:120]
             if len(output) > 6000 or preview.count('\n') >= 120:
-                body += '\n>     …'
-        if action:
-            body += '\n>\n> '+action
-        interactive = action is not None
-        limit = 32000 if interactive else 64000
-        used = self.notice_chars[interactive]
+                lines.append('…')
+        if kind == 'thinking':
+            body = '\n\n[SafeCode] '+title+''.join('\n  '+line for line in lines)
+        else:
+            body = '\n\n> **SafeCode** · '+title
+            if lines:
+                # Indented quoted code keeps Markdown and HTML from tool output inert.
+                body += '\n>\n'+'\n'.join('>     '+line for line in lines)
+            if action:
+                body += '\n>\n> '+action
+        bucket = 'action' if interactive else 'alert' if alert else 'activity'
+        limit = {'action': 32000, 'alert': 16000, 'activity': 64000}[bucket]
+        used = self.notice_chars[bucket]
         if used + len(body) > limit:
             if used <= limit:
-                self.notice_chars[interactive] = limit + 1
-                self.write('\n\n> **SafeCode** · 后续活动超出显示上限，可在 CloudCLI 查看。\n\n')
+                self.notice_chars[bucket] = limit + 1
+                overflow = '后续活动超出显示上限，可在 CloudCLI 查看。'
+                self.write(('\n\n[SafeCode] ' if kind == 'thinking' else '\n\n> **SafeCode** · ')+overflow+'\n\n', kind)
             return
-        self.notice_chars[interactive] += len(body)
-        self.write(body+'\n\n')
+        self.notice_chars[bucket] += len(body)
+        self.write(body+'\n\n', kind)
 
     @staticmethod
     def fields(data, keys):
@@ -1995,7 +2018,7 @@ class CloudCliProgress:
             return
         tool = self.permissions.pop(request, 'CloudCLI')
         title = '已收到处理结果' if kind == 'permission_resolved' else '等待已取消'
-        self.notice(f'`{tool}` {title}', event.get('reason'))
+        self.notice(f'`{tool}` {title}', event.get('reason'), alert=kind == 'permission_cancelled')
 
     def task(self, event):
         status = event.get('status')
@@ -2036,9 +2059,9 @@ class CloudCliProgress:
             for agent in agents[:6]:
                 if isinstance(agent, dict) and isinstance(agent.get('label'), str):
                     state = agent.get('state')
-                    rows.append('- '+self.preview(agent['label'], 100)+' · '+labels.get(state, '处理中')
-                                if isinstance(state, str) else '- '+self.preview(agent['label'], 100))
-        self.activity_detail('后台任务'+labels[status], '\n'.join(row for row in rows if row))
+                    rows.append(self.preview(agent['label'], 100)+' · '+labels.get(state, '处理中')
+                                if isinstance(state, str) else self.preview(agent['label'], 100))
+        self.activity_detail('后台任务'+labels[status], '\n'.join(row for row in rows if row), alert=status == 'failed')
         if status == 'running' and self.web_origin and self.session and not self.task_page_shown:
             self.task_page_shown = True
             self.notice('后台任务管理', action=self.open_session()+'查看任务或停止其中一项。')
@@ -2117,8 +2140,26 @@ class CloudCliProgress:
             self.activity_detail('正在运行命令', detail)
             self.separate_answer_after_bash = True
 
-    def activity_detail(self, title, output):
+    def show_todos(self, todos):
+        lines = []
+        for item in todos[:20]:
+            if isinstance(item, dict) and isinstance(item.get('content'), str):
+                status = item.get('status')
+                mark = '☑' if status == 'completed' else '◉' if status == 'in_progress' else '☐'
+                label = ' '.join(self.preview(item['content'], 160).split())
+                if label:
+                    lines.append(f'{mark} {label}')
+        if len(todos) > 20:
+            lines.append('…')
+        if lines != self.last_todo_list:
+            self.last_todo_list = lines
+            self.activity_detail('任务清单', '\n'.join(lines) or '暂无任务')
+
+    def activity_detail(self, title, output, *, alert=False):
         # Keep room for the assistant reply, decisions and completion notices.
+        if alert:
+            self.notice(title, output, alert=True)
+            return
         budget = self.activity_budget()
         if self.activity_details_closed or self.activity_detail_bytes >= budget:
             return
@@ -2142,7 +2183,7 @@ class CloudCliProgress:
         if failed:
             summary.append(f'其中 {failed} 项操作未成功')
         summary.append(self.open_session()+'查看过程详情')
-        self.notice(' · '.join(summary))
+        self.notice(' · '.join(summary), alert=bool(failed))
 
     def track_device_command(self, identifier, data):
         command = data.get('command') if isinstance(data, dict) else None
@@ -2169,12 +2210,16 @@ class CloudCliProgress:
                 decoded = json.loads(content)
             except (ValueError, RecursionError):
                 decoded = None
-            if isinstance(decoded, list) and decoded and all(
-                    isinstance(block, dict) and (
-                        block.get('type') == 'text' and isinstance(block.get('text'), str)
-                        or block.get('type') in ('image', 'document') and isinstance(block.get('source'), dict))
-                    for block in decoded):
-                content = decoded
+            if isinstance(decoded, list) and decoded:
+                text_blocks = all(isinstance(b, dict) and b.get('type') == 'text'
+                                  and isinstance(b.get('text'), str) for b in decoded)
+                # A mixed result can contain media alongside an unknown block.
+                # Keep its text only, so the raw encoded payload is never displayed.
+                has_media = any(isinstance(b, dict) and isinstance(b.get('source'), dict)
+                                and (b.get('type') in ('image', 'document', 'audio', 'video')
+                                     or b['source'].get('type') == 'base64') for b in decoded)
+                if text_blocks or has_media:
+                    content = decoded
         if isinstance(content, list):
             content = '\n'.join(block['text'] for block in content if isinstance(block, dict)
                                 and block.get('type') == 'text' and isinstance(block.get('text'), str))
@@ -2200,7 +2245,7 @@ class CloudCliProgress:
                 failed = True
                 if not self.device_failure:
                     detail = '连接超时' if 'timed out' in match[0] else '连接中断'
-                    self.notice(f'{self.device_name} SSH {detail}，本次命令未完成')
+                    self.notice(f'{self.device_name} SSH {detail}，本次命令未完成', alert=True)
                 self.device_failure = True
             elif retry and self.device_failure and not failed and output.strip():
                 self.device_failure = self.device_retry_reported = False
@@ -2229,10 +2274,11 @@ class CloudCliProgress:
                 return
             owner = self.agent_labels.get(parent,self.tools[parent])
             detail = self.result_preview(output)
-            self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+self.indent_block(detail) if detail else ''))
+            self.activity_detail(f'子任务 · `{tool}` {state}', owner+('\n'+self.indent_block(detail) if detail else ''),
+                                 alert=failed)
         else:
             detail = self.result_preview(output)
-            self.activity_detail(f'`{tool}` {state}', detail)
+            self.activity_detail(f'`{tool}` {state}', detail, alert=failed)
 
     @staticmethod
     def indent_block(text):
@@ -2369,7 +2415,9 @@ class CloudCliProgress:
                 if tool == 'ExitPlanMode' and isinstance(data, dict) and isinstance(data.get('plan'), str):
                     self.plan_candidate = data
                 self.activity()
-                if not parent and (tool == 'Bash' or tool not in self.announced_tools):
+                if not parent and tool == 'TodoWrite' and isinstance(data, dict) and isinstance(data.get('todos'), list):
+                    self.show_todos(data['todos'])
+                elif not parent and (tool == 'Bash' or tool not in self.announced_tools):
                     self.announced_tools.add(tool)
                     self.activity_detail(f'正在运行 `{tool}`', self.tool_input_markdown(tool, data))
         elif kind == 'tool_result':
@@ -2397,7 +2445,7 @@ class CloudCliProgress:
             self.question(data, 'tool_use', action='可以在当前 Desktop 对话中回复。')
         self.summarize_activity()
         if self.other_models:
-            self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)))
+            self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)), alert=True)
         if isinstance(self.context_budget, dict):
             used, total = self.context_budget.get('used'), self.context_budget.get('total')
             if type(used) is int and type(total) is int and used >= 0 and total > 0:
@@ -2406,7 +2454,7 @@ class CloudCliProgress:
             self.notice('CloudCLI 已结束本轮，仍有请求未报告处理结果',
                         action=self.open_session()+'查看状态。')
         if not self.has_assistant_text and not self.sent:
-            self.notice('CloudCLI 已完成本轮，未返回额外的助手文字')
+            self.notice('CloudCLI 已完成本轮，未返回额外的助手文字', alert=True)
         if self.account_footer is not None and usage is not None:
             for line in self.account_footer(self.reported_model or self.model, usage):
                 self.notice(line)
@@ -2436,7 +2484,7 @@ class CloudCliProgress:
 
 class CloudCliSideProgress(CloudCliProgress):
     # The SDK shows only the answer in its side window. Activity belongs to its own run.
-    def notice(self, title, output=None, *, action=None):
+    def notice(self, title, output=None, *, action=None, alert=False):
         pass
 
     def bash_activity(self, parent, data=None):
@@ -2492,7 +2540,7 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
             if progress.budget_exhausted and progress.stopping.is_set():
                 raise CloudCliBalanceStop()
             if complete and isinstance(response, CloudCliSocketEvents) and response.following:
-                progress.notice('CloudCLI 的后台阶段返回了错误', event.get('message') or event.get('content'))
+                progress.notice('CloudCLI 的后台阶段返回了错误', event.get('message') or event.get('content'), alert=True)
                 continue
             raise cloudcli_failure(event, progress)
         if event_type == 'status' and event.get('message') not in ('Session started', 'Repository cloned and session started'):
@@ -3179,6 +3227,8 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS edit_turns (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'prefix TEXT NOT NULL, position INTEGER NOT NULL, anchor TEXT NOT NULL, '
                        'updated REAL NOT NULL, PRIMARY KEY (scope, session, prefix))')
+            db.execute('CREATE TABLE IF NOT EXISTS session_device_targets (session TEXT PRIMARY KEY, '
+                       'machine TEXT NOT NULL, device TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS workspace_prompts (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'position INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (scope, session))')
             db.execute('CREATE TABLE IF NOT EXISTS stopped_before_anchor (scope TEXT NOT NULL, session TEXT NOT NULL, '
@@ -5019,6 +5069,9 @@ class CloudCliBackend:
                        (namespace, session, prefix, progress.turn_position, anchor, now))
 
     def save_session(self, db, namespace, previous_history, session, project, workspace, histories, *, mounted=None):
+        if self.device and self.device.get('workspace_machine') and workspace != '':
+            db.execute('INSERT OR IGNORE INTO session_device_targets VALUES (?,?,?)',
+                       (session, self.device['workspace_machine'], self.device['id']))
         if namespace.rpartition(':')[2]:
             # A Desktop thread has one live tip. Keep old receipts for duplicate detection.
             db.execute('DELETE FROM sessions WHERE scope=? AND session<>?', (namespace, session))
@@ -5078,6 +5131,41 @@ class CloudCliBackend:
             raise CloudCliHistoryMismatch('网页原会话已更新，请重新打开桌面端同步后继续。', 409)
         following = matches[0]+1
         return users[following][0] if following < len(users) else None
+
+    def same_session_device(self, db, session, instruction):
+        machine, device = self.device['workspace_machine'], self.device['id']
+        query = 'SELECT machine,device FROM session_device_targets WHERE session=?'
+        def matches(row):
+            if row[0] != machine:
+                raise CloudCliError('原会话绑定了其他设备，请在当前设备新建对话。', 409)
+            return row[1] == device
+
+        current = db.execute(query, (session,)).fetchone()
+        if current:
+            return matches(current)
+        # Older releases recorded the last workspace instruction, not the enrollment.
+        # A later matching receipt alone cannot authenticate the original target.
+        expected = hashlib.sha256(instruction.encode()).hexdigest()
+        original = False
+        for _, path in self.portable_databases():
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as source:
+                tables = {row[0] for row in source.execute(
+                    "SELECT name FROM sqlite_master WHERE name IN ('session_device_targets','workspace_prompts')")}
+                if 'session_device_targets' in tables:
+                    row = source.execute(query, (session,)).fetchone()
+                    if row:
+                        if not matches(row):
+                            return False
+                        original = True
+                if 'workspace_prompts' in tables:
+                    for position, fingerprint in source.execute(
+                            'SELECT position,fingerprint FROM workspace_prompts WHERE session=?', (session,)):
+                        if fingerprint != expected:
+                            return False
+                        original |= position == 0
+        return original
 
     def portable_binding(self, scope, messages, bindings, imported_session=None):
         prefixes = history_prefixes(messages)
@@ -5846,7 +5934,7 @@ class CloudCliBackend:
             raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
         if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
-            title = cloudcli_title_response(title_task)
+            title = cloudcli_title_response(title_task, data)
             if title is not None:
                 return self.local_reply(data['model'], title)
         if not attachments and desktop_suggestion(messages):
@@ -6149,6 +6237,16 @@ class CloudCliBackend:
                     host_instruction = f'The CloudCLI working directory for this project is `{project}` on the VPS. Use that directory for project files.'
                 else:
                     host_instruction = self.host_instruction(execution_project, workspace, mounted=bool(mounted))
+                pairing_changed = (scope and saved and not existing_project and self.device
+                                   and self.device.get('workspace_machine')
+                                   and not self.same_session_device(db, saved[0], host_instruction))
+                if pairing_changed:
+                    if (not position or skipped_card or interrupted_prefixes or edit or not visible_task
+                            or not may_restore):
+                        raise CloudCliError('设备配对已更换。请先核对原任务的状态，再在当前设备发送新消息。', 409)
+                    self.require_idle_branch_source(saved[0])
+                    del payload['sessionId']
+                    restore_from = 0
                 if host_instruction and imported is None and not raw:
                     fingerprint = hashlib.sha256(host_instruction.encode()).hexdigest()
                     known = db.execute('SELECT 1 FROM workspace_prompts '
@@ -6164,6 +6262,8 @@ class CloudCliBackend:
                 label = desktop_session_label(data.get('_safeCodeLabels'), messages, scope or identity)
                 base_message = payload['message']
                 recovery_note = '已从当前窗口的历史记录恢复，在新的 CloudCLI 会话中继续'
+                if pairing_changed:
+                    recovery_note = '设备配对已更换，已在当前设备连接上接续桌面历史'
                 if restore_from and saved:
                     recovery_note = '已将另一网关的后续内容带入当前 CloudCLI 原会话'
                 def prepare_message(start):
@@ -7014,7 +7114,8 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(data.get(field), list):
                         diagnostic(**{name: min(1000000, len(data[field]))})
             if path == COUNT_TOKENS_PATH:
-                return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。')
+                return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。',
+                                          error_code='token_count_unsupported')
             if isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),

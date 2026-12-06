@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.46"
+private let safeCodeVersion = "0.4.48"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -1288,16 +1288,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         const desktopDialog=document.querySelector('#claude-desktop-dialog');
         const gatewayForm=document.querySelector('#safe-code-api-form');
         const gatewayButtons=[...gatewayForm.querySelectorAll('.config-footer button')];
-        if(gatewayButtons.map(button=>button.textContent.trim()).join(',')!=='故障修复,更新网关,启用,管理网关')
+        if(gatewayButtons.map(button=>button.textContent.trim()).join(',')!=='部署网站,故障修复,更新网关,启用,管理网关')
           throw Error('Unexpected gateway actions');
+        const [websiteButton,repairButton,updateButton,enableButton,manageButton]=gatewayButtons;
         if(capture){
           gatewayForm.querySelector('#claude-desktop-dialog-state').textContent='公网已启用';
           gatewayForm.querySelector('#safe-code-api-progress').textContent='当前客户端包含新版网关。点击「更新网关」更新 VPS，保留已有 API Key。';
-          gatewayButtons[1].hidden=false;
-          gatewayButtons[1].disabled=false;
-          gatewayButtons[2].textContent='已启用';
-          gatewayButtons[2].disabled=true;
-          gatewayButtons[3].disabled=false;
+          websiteButton.disabled=false;
+          updateButton.hidden=false;
+          updateButton.disabled=false;
+          enableButton.textContent='已启用';
+          enableButton.disabled=true;
+          manageButton.disabled=false;
         }
         desktopDialog.showModal();
         await waitPanel('claude-desktop-dialog',1);
@@ -1305,9 +1307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           const state=await rpc('window.smoke.dialog');
           return Math.abs(state.contentHeight-Math.max(120,Math.ceil(gatewayForm.getBoundingClientRect().height)))<=1;
         },'Public gateway window content height');
-        gatewayButtons[0].disabled=false;
+        repairButton.disabled=false;
         if(capture)await rpc('window.smoke.screenshot',{name:'desktop-access'});
-        gatewayButtons[0].click();
+        repairButton.click();
         await waitPanel('gateway-repair-dialog',2);
         const cloudRepair=document.querySelector('#gateway-repair-cloudcli');
         if(cloudRepair.checked)throw Error('CloudCLI repair must be opt-in');
@@ -1316,7 +1318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if(!cloudRepair.checked)throw Error('CloudCLI repair cannot be selected');
         document.querySelector('#gateway-repair-back').click();
         await waitPanel('claude-desktop-dialog',1);
-        gatewayButtons[0].click();
+        repairButton.click();
         await waitPanel('gateway-repair-dialog',2);
         if(cloudRepair.checked)throw Error('Repair selection was reused');
         document.querySelector('#gateway-repair-back').click();

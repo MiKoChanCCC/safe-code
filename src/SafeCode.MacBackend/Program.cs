@@ -62,7 +62,7 @@ internal sealed class MacBackend : IDisposable
         {
             using var doc=JsonDocument.Parse(line);var root=doc.RootElement;id=root.GetProperty("id").GetString()??"";operation=root.GetProperty("op").GetString()??"";var args=root.GetProperty("args");
             bool modifies=operation is "deploy" or "job.resume" or "mount.apply" or "mount.install" or "cloud.install" or "cloud.expose" or "ip.apply" or "terminal" or "desktop" or "desktop.resolution.save" or "host.enable" or "host.disable" or "app.shutdown" or "connection.reauthenticate"
-                or "desktopKey.enable" or "desktopKey.disable" or "desktopKey.refreshModels" or "desktopKey.authorizeDevice" or "desktopKey.cancelDevice" or "safeCodeApi.enablePublic" or "safeCodeApi.install" or "safeCodeApi.repair"
+                or "desktopKey.enable" or "desktopKey.disable" or "desktopKey.refreshModels" or "desktopKey.authorizeDevice" or "desktopKey.cancelDevice" or "safeCodeApi.enablePublic" or "safeCodeApi.install" or "safeCodeApi.repair" or "safeCodeApi.deployWebsite"
                 or "socks.probe" or "socks.enable" or "socks.disable";
             if(modifies){if(!await mutation.WaitAsync(0))throw new InvalidOperationException("已有任务正在执行，请等待完成。");gate=true;Interlocked.Increment(ref activeMutations);}
             var diagnosticOperation=offline||operation=="mount.reconnect"&&session?.HasMounts!=true?null:DiagnosticTrace.OperationFor(operation,args);
@@ -352,6 +352,12 @@ internal sealed class MacBackend : IDisposable
             case "desktopKey.balance": return await KeyAccess().ReadBalanceAsync(ct);
             case "desktopKey.dashboardBalance": return await KeyAccess().DashboardBalanceAsync(ct);
             case "desktopKey.clearUsageRows": return await KeyAccess().ClearDashboardRowsAsync(Read("snapshotId"),ct);
+            case "safeCodeApi.deployWebsite":
+                var websiteSession=RequireGatewaySession();
+                var website=await websiteSession.DeployWebsiteAsync(ct);
+                if (!ReferenceEquals(websiteSession,RequireGatewaySession())) throw new InvalidOperationException("服务器连接已切换，请重新打开网关设置。");
+                await EmitAsync(new {type="openUrl",url=website.AdminUrl});
+                return new {url=website.Url,port=website.Port};
             case "safeCodeApi.refreshSubscription":
                 return await RequireGatewaySession().RefreshPublicGatewaySubscriptionAsync(ct);
             case "safeCodeApi.publicStatus":

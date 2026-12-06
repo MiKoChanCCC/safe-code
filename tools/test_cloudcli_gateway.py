@@ -45,6 +45,11 @@ CLIENT_ID = 'a' * 20
 CLOUD_SESSION = 'app-cloudcli-fixture-session'
 
 
+def shown(parts):
+    """Everything a reply shows, in order: answer text and folded SafeCode activity alike."""
+    return ''.join(part.get('text') or part.get('thinking') or '' for part in parts)
+
+
 def conversation(prompt, **overrides):
     return {
         'model': MODEL,
@@ -258,12 +263,11 @@ class CloudCLIStreamTests(unittest.TestCase):
         progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'check',
                        'toolInput': {'description': 'Check the fixture', 'command': 'secret command'}})
         self.assertEqual(stream.text.call_args_list[0].args[0], '正在检查。')
-        self.assertIn('正在运行命令', stream.text.call_args_list[1].args[0])
+        self.assertIn('正在运行命令', stream.thinking.call_args_list[0].args[0])
         progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Checking.'})
         progress.feed({'kind': 'tool_result', 'toolId': 'check', 'content': 'private stdout'})
         progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Done.'})
-        content, = progress.finish()
-        text = content['text']
+        text = shown(progress.finish())
         self.assertLess(text.index('正在检查。'), text.index('正在运行命令'))
         self.assertLess(text.index('正在运行命令'), text.index('`Bash` 已完成'))
         self.assertLess(text.index('`Bash` 已完成'), text.index('检查完成。'))
@@ -281,13 +285,14 @@ class CloudCLIStreamTests(unittest.TestCase):
         for identifier in ('check', 'retry'):
             progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': identifier})
             progress.feed({'kind': 'tool_result', 'toolId': identifier})
-        joined = ''.join(call.args[0] for call in stream.text.call_args_list)
+        joined = ''.join(call.args[0] for call in stream.text.call_args_list) + \
+            ''.join(call.args[0] for call in stream.thinking.call_args_list)
         self.assertEqual(joined.count('正在运行命令'), 2)
         self.assertEqual(joined.count('`Bash` 已完成'), 1)
         self.assertNotIn('正在执行工具操作', joined)
-        content, = progress.finish()
-        self.assertEqual(content['text'].count('工具调用 2 次'), 1)
-        self.assertIn('未返回额外的助手文字', content['text'])
+        visible = shown(progress.finish())
+        self.assertEqual(visible.count('工具调用 2 次'), 1)
+        self.assertIn('未返回额外的助手文字', visible)
 
     def test_nested_bash_reports_start_and_done_with_command_and_output(self):
         from unittest.mock import Mock
@@ -299,8 +304,7 @@ class CloudCLIStreamTests(unittest.TestCase):
         progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'child', 'parentToolUseId': 'parent',
                        'toolInput': {'command': 'secret command'}})
         progress.feed({'kind': 'tool_result', 'toolId': 'child', 'parentToolUseId': 'parent', 'content': 'secret stdout'})
-        content, = progress.finish()
-        text = content['text']
+        text = shown(progress.finish())
         self.assertIn('子任务 · 正在运行命令', text)
         self.assertIn('子任务 · `Bash` 已完成', text)
         self.assertIn('Fixture subagent', text)
@@ -494,11 +498,36 @@ class CloudCLIStreamTests(unittest.TestCase):
         transcript = [json.loads(row) for row in gateway.recovery_transcript(history).splitlines()]
         self.assertEqual(transcript, [
             {'role': 'assistant', 'content': ['Legacy introduction.\n\nLegacy conclusion.']},
-            {'role': 'assistant', 'content': ['New introduction.\n\nNew conclusion.\n\n'
+            {'role': 'assistant', 'content': ['New introduction.', 'New conclusion.\n\n'
                                               '> **SafeCode** · user-facing quotation']},
             {'role': 'user', 'content': ['> **SafeCode** · 正在运行命令']}])
-        self.assertEqual(gateway.history_signature(history, 'cloudcli'), expected_signature)
-        self.assertEqual(gateway.history_prefixes(history)[expected_signature], len(history))
+        # Stripping happens only when building model context, never in local history matching.
+        self.assertIn('private old output', json.dumps(list(gateway.visible_history(history))))
+        self.assertNotEqual(gateway.history_signature(history, 'cloudcli'), expected_signature)
+        self.assertEqual(gateway.history_prefixes(history)[gateway.history_signature(history, 'cloudcli')],
+                         len(history))
+
+    def test_routine_notices_fold_as_thinking_while_alerts_and_actions_stay_in_the_answer(self):
+        from unittest.mock import Mock
+
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None)
+        progress.notice('已接收任务')
+        progress.notice('正在运行 `Bash`', 'line one\nline two')
+        progress.notice('CloudCLI 的后台阶段返回了错误', 'boom', alert=True)
+        progress.show_tool_approval(Mock(tool_name='Bash', original={'command': 'printf hello'}))
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Done.'})
+        parts = progress.finish()
+        thinking = ''.join(part['thinking'] for part in parts if part['type'] == 'thinking')
+        text = ''.join(part['text'] for part in parts if part['type'] == 'text')
+        self.assertIn('[SafeCode] 已接收任务', thinking)
+        self.assertIn('[SafeCode] 正在运行 `Bash`\n  line one\n  line two', thinking)
+        self.assertNotIn('boom', thinking)
+        self.assertIn('> **SafeCode** · CloudCLI 的后台阶段返回了错误\n>\n>     boom', text)
+        self.assertIn('CloudCLI 等待授权 `Bash`', text)
+        self.assertIn('Done.', text)
+        self.assertNotIn('已接收任务', text)
+        stream.thinking.assert_any_call('\n\n[SafeCode] 已接收任务\n\n')
 
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
@@ -669,7 +698,7 @@ class CloudCLIStreamTests(unittest.TestCase):
         with patch.object(socket,'BACKGROUND_QUIET_SECONDS',0), self.assertRaises(StopIteration) as result:
             next(gateway.cloudcli_events(socket,progress))
         self.assertEqual(result.exception.value[0], scope)
-        text = ''.join(part.get('text','') for part in result.exception.value[1])
+        text = shown(result.exception.value[1])
         self.assertLess(text.index('I will report back.'),text.index('后台任务仍在运行'))
         self.assertLess(text.index('The background work finished.'),text.index('后台任务已结束'))
         self.assertEqual(text.count('The background work finished.'),1)
@@ -709,7 +738,7 @@ class CloudCLIStreamTests(unittest.TestCase):
                                                        background_state=lambda: next(states), progress=progress)
                 with patch.object(source, 'BACKGROUND_QUIET_SECONDS', 0), self.assertRaises(StopIteration) as result:
                     next(gateway.cloudcli_events(source, progress))
-                text = ''.join(part.get('text', '') for part in result.exception.value[1])
+                text = shown(result.exception.value[1])
                 self.assertLess(text.index('I will report back.'), text.index('Wait for sampling'))
                 self.assertLess(text.index('Wait for sampling'), text.index('Sampling is underway.'))
                 self.assertLess(text.rindex('后台任务已完成'), text.index('Sampling finished.'))
@@ -938,8 +967,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(frames[0]['type'], 'message_start')
         self.assertEqual(frames[-1]['type'], 'message_stop')
-        visible = ''.join(frame['delta']['text'] for frame in frames if frame['type'] == 'content_block_delta')
-        self.assertIn('**SafeCode** · 已接收任务', visible)
+        deltas = [frame['delta'] for frame in frames if frame['type'] == 'content_block_delta']
+        visible = ''.join(delta.get('text', '') for delta in deltas)
+        folded = ''.join(delta.get('thinking', '') for delta in deltas)
+        self.assertIn('[SafeCode] 已接收任务', folded)
+        self.assertNotIn('SafeCode', visible)
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertNotIn('User event', visible)
         self.assertEqual(len(self.cloud.requests), 1)
@@ -992,11 +1024,12 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertTrue(line)
                     if line.startswith(b'data: '):
                         decoded.append(json.loads(line[6:]))
-                        if 'Background check finished.' in decoded[-1].get('delta', {}).get('text', ''):
+                        if 'Background check finished.' in shown([decoded[-1].get('delta', {})]):
                             break
                 self.assertFalse(self.cloud.release_stream.is_set())
                 self.assertNotIn('message_stop', [event['type'] for event in decoded])
-                prefix = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
+                answer = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
+                prefix = shown(event['delta'] for event in decoded if event['type'] == 'content_block_delta')
                 self.assertEqual(prefix.count('Checking the fixture.'), 1)
                 self.assertEqual(prefix.count('正在运行命令'), 3)
                 self.assertEqual(prefix.count('`Bash` 已完成'), 1)
@@ -1010,17 +1043,24 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertNotIn(notice, prefix)
                 self.assertIn('fixture command', prefix)
                 self.assertIn('private stderr', prefix)
+                routine = ''.join(event['delta'].get('thinking', '') for event in decoded
+                                  if event['type'] == 'content_block_delta')
+                self.assertIn('[SafeCode] 正在运行命令', routine)
+                self.assertIn('fixture command', routine)
                 self.assertNotIn('bash_code_execution', json.dumps(decoded))
-                self.assertNotIn('Reasoning excerpt from the fixture', prefix)
-                self.assertEqual([(event['index'], event['content_block']['type']) for event in decoded
-                                  if event['type'] == 'content_block_start'], [(0, 'text'), (1, 'thinking'), (2, 'text')])
-                thoughts = [event['delta']['thinking'] for event in decoded
-                            if event.get('delta', {}).get('type') == 'thinking_delta']
-                self.assertEqual(thoughts, ['Reasoning excerpt from the fixture'])
+                self.assertNotIn('Reasoning excerpt from the fixture', answer)
+                started = [(event['index'], event['content_block']['type']) for event in decoded
+                           if event['type'] == 'content_block_start']
+                self.assertEqual([index for index, _ in started], list(range(len(started))))
+                self.assertLessEqual({kind for _, kind in started}, {'text', 'thinking'})
+                self.assertEqual(started[0], (0, 'thinking'))
+                thoughts = ''.join(event['delta']['thinking'] for event in decoded
+                                   if event.get('delta', {}).get('type') == 'thinking_delta')
+                self.assertIn('Reasoning excerpt from the fixture', thoughts)
             finally:
                 self.cloud.release_stream.set()
             tail = [json.loads(line[6:]) for line in response.read().splitlines() if line.startswith(b'data: ')]
-        visible = prefix + ''.join(event['delta'].get('text', '') for event in tail if event['type'] == 'content_block_delta')
+        visible = prefix + shown(event['delta'] for event in tail if event['type'] == 'content_block_delta')
         self.assertEqual(tail[-1]['type'], 'message_stop')
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertEqual(visible.count('工具调用 3 次'), 1)
@@ -1028,9 +1068,21 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('其中 1 项操作未成功', visible)
         self.assertEqual(len(self.cloud.requests), 1)
         self.assertIn(CLOUD_SESSION, visible)
-        self.assertEqual([event['index'] for event in decoded+tail if event['type'] == 'content_block_stop'], [0, 1, 2])
+        # Activity before the answer and the usage footer after it both fold away as thinking.
+        replied = [{**event['content_block']} for event in decoded+tail if event['type'] == 'content_block_start']
+        kinds = [block['type'] for block in replied]
+        self.assertEqual(kinds[0], 'thinking')
+        self.assertLessEqual(set(kinds), {'text', 'thinking'})
+        self.assertEqual(kinds[-1], 'text')
+        for event in decoded+tail:
+            if event['type'] == 'content_block_delta':
+                kind = event['delta']['type'].removesuffix('_delta')
+                replied[event['index']][kind] += event['delta'][kind]
+        answers = [block['text'] for block in replied if block['type'] == 'text']
+        self.assertTrue(any('Fixture reply' in text for text in answers))
+        self.assertTrue(any('Checking the fixture.' in text for text in answers))
         self.assertEqual(self.request(conversation('unused', messages=[
-            {'role': 'user', 'content': first_prompt}, {'role': 'assistant', 'content': visible},
+            {'role': 'user', 'content': first_prompt}, {'role': 'assistant', 'content': replied},
             {'role': 'user', 'content': 'Follow up.'},
         ]))[0], 200)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
@@ -1278,7 +1330,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
                           'alias': 'desk-mac', 'command': 'ssh desk-mac', 'workspace_machine': 'a' * 64}
         backend.desktop_key = 'b' * 64
         backend.desktop_key_note = lambda: '214/Test'
-        identifiers = [str(uuid.uuid4()) for _ in range(4)]
+        self.manager.restore_desktop_history = True
+        identifiers = [str(uuid.uuid4()) for _ in range(5)]
         self.cloud.project_session_ids = iter(identifiers)
         commands = []
 
@@ -1317,10 +1370,33 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(Path(primary_path).name, 'Example Mac · 214_Test · Desktop')
         self.assertEqual(len({primary_path, other_key_path, other_directory_path}), 3)
         self.assertEqual([row['projectPath'] for row in self.cloud.created_sessions],
-                         [primary_path, primary_path, other_key_path, other_directory_path])
+                         [primary_path, primary_path, other_key_path, primary_path, other_directory_path])
         self.assertEqual([command['sessionId'] for command in commands],
-                         [*identifiers[:3], identifiers[0], identifiers[3]])
+                         identifiers)
         self.assertIn('ssh desk-mac-new', commands[3]['content'])
+        self.assertNotIn('ssh desk-mac`', commands[3]['content'])
+        self.assertIn('First chat', commands[3]['content'])
+        self.assertIn('Reply.', commands[3]['content'])
+
+    def test_legacy_rebound_session_requires_original_device_receipt(self):
+        backend = self.manager.cloudcli
+        backend.device = {'id': 'new', 'workspace_machine': 'machine'}
+        sid = str(uuid.uuid4())
+        instruction = 'Use the current device connection.'
+        fingerprint = hashlib.sha256(instruction.encode()).hexdigest()
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO workspace_prompts VALUES (?,?,?,?)', ('new', sid, 44, fingerprint))
+            db.commit()
+            self.assertFalse(backend.same_session_device(db, sid, instruction))
+            db.execute('INSERT INTO workspace_prompts VALUES (?,?,?,?)', ('old', sid, 0, 'old-fingerprint'))
+            db.commit()
+            self.assertFalse(backend.same_session_device(db, sid, instruction))
+            db.execute('UPDATE workspace_prompts SET fingerprint=? WHERE scope=?', (fingerprint, 'old'))
+            db.commit()
+            self.assertTrue(backend.same_session_device(db, sid, instruction))
+            db.execute('INSERT INTO session_device_targets VALUES (?,?,?)', (sid, 'another-machine', 'new'))
+            with self.assertRaises(gateway.CloudCliError):
+                backend.same_session_device(db, sid, instruction)
 
     def test_portable_history_reuses_project_and_session_across_gateway_and_key_switches(self):
         self.enable_cloudcli_web_fixture()
@@ -2687,7 +2763,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             return public.manage({'action': action, **args})
 
         with patch.object(public_gateway, 'make_key', return_value=('sc2.fixture', digest)), \
-                patch.object(public_gateway, 'valid_activation_code', return_value=True), \
+                patch('management.premium_request'), \
                 patch.object(public_gateway, 'device_service_problem', return_value=None):
             with self.assertRaisesRegex(ValueError, '至少选择'):
                 manage('issue', allowed_models=[])
@@ -2758,7 +2834,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             manage('update', id=digest, expires_at=int(time.time())-1)
             self.assertEqual(pending.result(timeout=2)[0], 401)
         self.assertTrue(listed()['expired'])
-        self.assertTrue(manage('list')['activation_required'])
+        self.assertTrue(manage('list')['extra_key_notice'])
         for path in ('/v1/models', '/v1/cloudcli/models', '/v1/key/balance'):
             self.assertEqual(request(path)[0], 401)
         self.assertEqual(request('/v1/messages', 'fable[1m]')[0], 401)
@@ -2838,8 +2914,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
             events = reply.read()
         self.assertEqual(events.count(b'event: message_start'), 1)
         self.assertIn(b'event: message_stop', events)
-        text = ''.join(json.loads(line[6:]).get('delta', {}).get('text', '')
-                       for line in events.splitlines() if line.startswith(b'data: '))
+        text = shown(json.loads(line[6:]).get('delta', {})
+                     for line in events.splitlines() if line.startswith(b'data: '))
         self.assertEqual(text.count('Key 余额 不限额'), 1)
         self.assertEqual(text.count('账户额度（上次查询） · 暂无记录'), 1)
         self.assertEqual(len(self.cloud.requests), 1)
@@ -3135,6 +3211,62 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(self.cloud.requests[-1][2]['message'], '.')
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
 
+    def test_sdk_json_title_does_not_change_the_scoped_conversation(self):
+        opening = '修复项目索引'
+        status, reply = self.request(conversation(opening))
+        self.assertEqual(status, 200)
+        requests = len(self.cloud.requests)
+        system = [{'type': 'text', 'text': 'You are naming a coding session so the user can pick it out of a long list of sessions.\n'
+                                           'Return JSON with a single "title" field. Capitalize the first letter of the title.'}]
+        schema = {'type': 'object', 'properties': {'title': {'type': 'string'}},
+                  'required': ['title'], 'additionalProperties': False}
+        task = (f'<session>\n{opening}\n</session>\n\nWrite the title in the predominant language of the session — '
+                "a stray word or code token in another language doesn't change it, and neither does the English of these instructions.")
+        payload = conversation(task, system=system, output_config={'format': {'type': 'json_schema', 'schema': schema}})
+        status, title = self.request(payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(title['content'][0]['text']), {'title': opening})
+        self.assertEqual(sum(title['usage'].values()), 0)
+        localized = f'<session>\n{opening}\n</session>\n\nWrite the title in Chinese. Keep technical terms and code identifiers in their original form.'
+        status, frames = self.request(conversation(localized, stream=True, messages=[
+            {'role': 'system', 'content': system}, {'role': 'user', 'content': localized}]))
+        self.assertEqual(status, 200)
+        text = ''.join(frame['delta']['text'] for frame in frames if frame['type'] == 'content_block_delta')
+        self.assertEqual(json.loads(text), {'title': opening})
+        self.assertEqual(len(self.cloud.requests), requests)
+        followup = [{'role': 'user', 'content': opening}, {'role': 'assistant', 'content': reply['content']},
+                    {'role': 'user', 'content': 'Continue.'}]
+        self.assertEqual(self.request(conversation('unused', messages=followup))[0], 200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], 'Continue.')
+        # Quoting the same envelope in an ordinary user prompt must still run the task.
+        self.assertEqual(self.request(conversation(task), session=str(uuid.uuid4()))[0], 200)
+        self.assertTrue(self.cloud.requests[-1][2]['message'].startswith(task))
+        self.assertNoNativeFallback()
+
+    def test_sdk_title_can_run_while_a_real_turn_owns_the_session(self):
+        opening = '检查项目索引'
+        task = '<session>\n'+opening+'\n</session>\n\nWrite the title in Chinese.'
+        system = 'You are naming a coding session so the user can pick it out. Return JSON with a single "title" field.'
+        self.cloud.pause_after_frame = 0
+        self.cloud.release_stream = threading.Event()
+        with ThreadPoolExecutor() as pool:
+            active = pool.submit(self.request, conversation(opening))
+            try:
+                deadline = time.monotonic()+2
+                while not self.cloud.requests and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(len(self.cloud.requests), 1)
+                code, result = self.request(conversation(task, system=system))
+                self.assertEqual(code, 200, result)
+                self.assertEqual(json.loads(result['content'][0]['text']), {'title':opening})
+                self.assertEqual(sum(result['usage'].values()), 0)
+                self.assertEqual(len(self.cloud.requests), 1)
+                self.assertFalse(active.done())
+            finally:
+                self.cloud.release_stream.set()
+            self.assertEqual(active.result()[0], 200)
+
     def test_questions_and_approvals_reference_the_original_session(self):
         self.config['webOrigin'] = 'https://cloud.example.com/'
         self.save_config()
@@ -3181,7 +3313,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             finally:
                 self.cloud.release_stream.set()
             events.extend(json.loads(row[6:]) for row in response if row.startswith(b'data: '))
-        visible = ''.join(event['delta']['text'] for event in events if event['type'] == 'content_block_delta')
+        visible = shown(event['delta'] for event in events if event['type'] == 'content_block_delta')
         self.assertEqual(visible.count('选择适合示例的颜色'), 1)
         for expected in ('颜色（多选）', '选择输出格式', '格式（单选）', '海蓝色', '其他',
                          '>     2. [外部链接]', '等待回答', '已收到处理结果',
@@ -3456,7 +3588,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 status, reply = self.request(second_request)
             self.assertEqual(status, 200, reply)
             self.assertEqual(reply['model'], MODEL)
-            self.assertIn('Fixture selections accepted.', reply['content'][0]['text'])
+            self.assertIn('Fixture selections accepted.', shown(reply['content']))
             if retry:
                 # Rev76 stored only the original “继续” transcript. Retry with a different rendering after upgrade.
                 legacy = gateway.history_signature([*follow_messages, reply], 'cloudcli')
@@ -3522,7 +3654,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(actual_auth.error_type, 'authentication_error')
         tool('recovered', 'WIN-FIXTURE', command)
         self.assertFalse(progress.device_failure)
-        visible = progress.finish()[0]['text']
+        visible = shown(progress.finish())
         self.assertIn('已回到你编辑的位置，正在重新执行', visible)
         self.assertIn('Windows SSH 连接超时', visible)
         self.assertEqual(visible.count('正在再次尝试连接 Windows'), 1)
@@ -3538,22 +3670,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         ])}
         progress.feed(result)
         progress.feed(result)
-        visible = progress.finish()[0]['text']
+        visible = shown(progress.finish())
         self.assertEqual(visible.count('`Read` 失败'), 1)
         self.assertEqual(visible.count('first line'), 1)
         self.assertNotIn('opaque-image-data', visible)
         self.assertNotIn('hidden tail', visible)
 
-    def test_todowrite_renders_checklist_and_edit_renders_diff(self):
+    def test_edit_renders_a_diff_block(self):
         progress = gateway.CloudCliProgress(None, None)
-        progress.feed({'kind': 'tool_use', 'toolName': 'TodoWrite', 'toolId': 't',
-                       'toolInput': {'todos': [{'content': 'step one', 'status': 'completed'},
-                                               {'content': 'step two', 'status': 'pending'}]}})
         progress.feed({'kind': 'tool_use', 'toolName': 'Edit', 'toolId': 'e',
                        'toolInput': {'old_string': 'a=1', 'new_string': 'a=2'}})
-        visible = progress.finish()[0]['text']
-        self.assertIn('- [x] step one', visible)
-        self.assertIn('- [ ] step two', visible)
+        visible = shown(progress.finish())
         self.assertIn('```diff', visible)
         self.assertIn('-a=1', visible)
         self.assertIn('+a=2', visible)
@@ -3564,7 +3691,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                        'toolInput': {'description': 'Owner agent'}})
         progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'c', 'parentToolUseId': 'p'})
         progress.feed({'kind': 'tool_result', 'toolId': 'c', 'parentToolUseId': 'p', 'content': 'nested line'})
-        visible = progress.finish()[0]['text']
+        visible = shown(progress.finish())
         self.assertIn('Owner agent', visible)
         self.assertIn('    nested line', visible)
 
@@ -3961,6 +4088,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
             backend.prepare_project(project, workspace)
         self.assertEqual(failure.exception.status, 409)
 
+    def test_json_tool_results_and_todo_updates_remain_readable(self):
+        preview = gateway.CloudCliProgress.result_preview
+        for raw in ('[]', '[{"type":"task","label":"pending"}]', '[{"type":"text","value":1}]'):
+            self.assertEqual(preview(raw), raw)
+        mixed = [{'type':'text','text':'summary'}, {'type':'document','source':{'data':'private-payload'}},
+                 {'type':'unrecognized'}]
+        self.assertEqual(preview(json.dumps(mixed)), 'summary')
+        progress = gateway.CloudCliProgress(None, None)
+        for i, status in enumerate(('pending', 'pending', 'in_progress', 'completed')):
+            progress.feed({'kind':'tool_use','toolName':'TodoWrite','toolId':str(i),
+                           'toolInput':{'todos':[{'content':'检查文件','status':status}]}})
+        progress.feed({'kind':'text','role':'assistant','content':'已检查。'})
+        parts = progress.finish()
+        folded = ''.join(p['thinking'] for p in parts if p['type'] == 'thinking')
+        self.assertEqual(folded.count('☐ 检查文件'), 1)
+        self.assertIn('◉ 检查文件', folded)
+        self.assertIn('☑ 检查文件', folded)
+        self.assertEqual(''.join(p['text'] for p in parts if p['type'] == 'text'), '已检查。')
+
     def test_repeated_tool_progress_keeps_one_preview_and_all_actionable_notices(self):
         progress = gateway.CloudCliProgress(None, 'https://cloud.example')
         progress.session = CLOUD_SESSION
@@ -3975,7 +4121,12 @@ class CloudCLIGatewayTests(unittest.TestCase):
         progress.feed({'kind': 'task_status', 'taskId': 'background', 'status': 'running', 'description': 'Read sample inputs'})
         progress.feed({'kind': 'task_notification', 'taskId': 'background', 'status': 'completed', 'summary': 'Read sample inputs'})
         progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Fixture answer'})
-        visible = progress.finish()[0]['text']
+        parts = progress.finish()
+        visible = shown(parts)
+        answer = ''.join(part['text'] for part in parts if part['type'] == 'text')
+        for needed in ('`Read` 失败', 'Missing file', '`Write` 等待授权', '后台任务管理', 'Fixture answer'):
+            self.assertIn(needed, answer)
+        self.assertNotIn('output 0', answer)
         self.assertEqual(visible.count('正在运行 `Read`'), 1)
         self.assertEqual(visible.count('`Read` 已返回'), 1)
         self.assertEqual(visible.count('Read sample inputs'), 1)
@@ -4017,7 +4168,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         status, reply = self.request(conversation(first))
         self.assertEqual(status, 200)
         self.assertEqual(reply['usage']['input_tokens'], 100)
-        visible = reply['content'][0]['text']
+        visible = shown(reply['content'])
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertEqual(visible.count('正在执行工具操作'), 1)
         for expected in ('Earlier context was trimmed.', 'Provider setup complete', '/compact', 'Compaction started',
@@ -4055,7 +4206,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             progress.feed(dict(kind='task_started', taskId=ident, description='Same label', parentToolUseId='alpha'))
             progress.feed(dict(kind='task_notification', taskId=ident, status='completed'))
             progress.feed(dict(kind='task_status', taskId=ident, event='progress', status='running'))
-        visible = progress.finish()[0]['text']
+        visible = shown(progress.finish())
         for text in ('Read sample A','Read sample B','output A','output B','t1','t2','secret cmd','secret stdout'):
             self.assertIn(text, visible)
         for text in ('wrong sibling','duplicate'):
@@ -4544,7 +4695,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(review['comments'], [plan])
             self.assertTrue(review['review_before_tool'])
             self.assertFalse(accepted.is_set())
-            self.assertIn('Last step visible.', reply['content'][0]['text'])
+            self.assertIn('Last step visible.', shown(reply['content']))
             card = reply['content'][-1]
             self.assertEqual((card['name'], card['input']), ('ExitPlanMode', {'allowedPrompts': []}))
             self.assertEqual(actions[0]['options']['permissionMode'], 'plan')
@@ -4562,7 +4713,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                  '<system-reminder>Exited Plan Mode</system-reminder>')
             status, answer = self.request(conversation('unused', messages=follow))
             self.assertEqual(status, 200)
-            self.assertIn('Plan confirmed.', answer['content'][0]['text'])
+            self.assertIn('Plan confirmed.', shown(answer['content']))
             self.assertEqual(actions[-1], {'type': 'chat.permission-response', 'requestId': pending['requestId'],
                                            'allow': True, 'updatedInput': fields})
             self.assertFalse(self.cloud.requests)
@@ -4768,7 +4919,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
                         data = json.loads(line[6:])
                         if data['type'] == 'content_block_delta':
                             break
-                partial = {'role': 'assistant', 'content': data['delta']['text']}
+                kind = data['delta']['type'].removesuffix('_delta')
+                block = {'type': kind, kind: data['delta'][kind]}
+                if kind == 'thinking':
+                    block['signature'] = ''
+                partial = {'role': 'assistant', 'content': [block]}
                 placeholder = {'role': 'assistant', 'content': 'No response requested.'}
                 stopped = {'role': 'user', 'content': '[Request interrupted by user]'}
                 followup = {'role': 'user', 'content': 'Send only this new task.'}
@@ -4781,7 +4936,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertFalse(aborts)
                 status, reply = self.request(conversation('unused', messages=history))
                 self.assertEqual(status, 200)
-                self.assertIn('Continuation after stopping.', reply['content'][0]['text'])
+                self.assertIn('Continuation after stopping.', shown(reply['content']))
         self.assertEqual(aborts, [{'type': 'chat.abort', 'sessionId': CLOUD_SESSION}])
         self.assertEqual(len(self.cloud.requests), 2)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
@@ -5090,7 +5245,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(events[-1]['type'], 'message_stop', events[-1])
         visible = ''.join(event.get('delta', {}).get('text', '') for event in events)
-        self.assertIn('工具调用 1 次', visible)
+        self.assertIn('工具调用 1 次', shown(event.get('delta', {}) for event in events))
         previous = [*first['messages'], {'role': 'assistant', 'content': visible}]
 
         def switch_context(model):

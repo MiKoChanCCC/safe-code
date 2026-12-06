@@ -57,9 +57,9 @@ def decode_new_ticket(ticket):
 
 class SafeCodeApiTest(unittest.TestCase):
     def setUp(self):
-        activation = patch.object(server, "ACTIVATION_CODE_SHA256", hashlib.sha256(b"Fixture-activation").digest())
-        activation.start()
-        self.addCleanup(activation.stop)
+        premium = patch('management.premium_request')
+        self.premium = premium.start()
+        self.addCleanup(premium.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -1123,7 +1123,7 @@ if sys.stdin.buffer.read(1) == b'\r':
 
     @patch.object(server, 'device_service_problem', return_value=None)
     @patch.object(server, 'load_cloudcli_config', return_value={'fixture': True})
-    def test_activation_is_required_after_the_first_active_key(self, _config, _device_service):
+    def test_online_grant_after_the_first_active_key(self, _config, _device_service):
         openssl = ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=fixture']
         subprocess.run([*openssl, '-keyout', self.root/'key.pem', '-out', self.root/'cert.pem'], check=True, capture_output=True)
         for digest in self.digests[:2]:
@@ -1132,30 +1132,36 @@ if sys.stdin.buffer.read(1) == b'\r':
             public.manage({'action':'enable_public','accepted':True})
             self.assertFalse(public.manage({'action':'list'})['activation_required'])
 
+            self.premium.side_effect = directory.DirectoryError(503, '在线验证暂不可用。')
             def free_issue():
                 try:
                     return public.manage({'action':'issue'})['id']
-                except ValueError as error:
-                    self.assertIn('激活码', str(error))
+                except directory.DirectoryError:
                     return None
 
             with ThreadPoolExecutor(2) as pool:
                 issued = [key for key in pool.map(lambda _: free_issue(), range(2)) if key]
             self.assertEqual(len(issued), 1)
-            self.assertTrue(public.manage({'action':'list'})['activation_required'])
-            for invalid in ('', 'wrong', 'fixture-activation', 123):
-                with self.assertRaisesRegex(ValueError, '激活码'):
-                    public.manage({'action':'issue','activation_code':invalid})
+            self.assertEqual(self.premium.call_count, 1)
+            self.assertIn('高级功能', public.manage({'action':'list'})['extra_key_notice'])
+            self.assertFalse(public.manage({'action':'list'})['activation_required'])
+            with self.assertRaisesRegex(ValueError, '在线验证'):
+                public.manage({'action':'issue','activation_code':'Fixture-activation'})
             destination = self.root/'unissued.key'
-            with self.assertRaisesRegex(ValueError, '激活码'):
+            with self.assertRaisesRegex(ValueError, '在线验证'):
                 server.issue(self.root, 'https://fixture.example', destination)
             self.assertFalse(destination.exists())
-            second = public.manage({'action':'issue','activation_code':'Fixture-activation'})['id']
+            self.premium.side_effect = None
+            second = public.manage({'action':'issue'})['id']
+            with self.registry.connect() as db:
+                self.assertEqual([r[0] for r in db.execute('SELECT feature FROM premium_receipts')], ['extra_api_key'])
             self.assertEqual({row['id'] for row in self.registry.list() if row['enabled']}, {issued[0], second})
             public.manage({'action':'revoke','id':second})
             public.manage({'action':'revoke','id':issued[0]})
-            self.assertFalse(public.manage({'action':'list'})['activation_required'])
+            self.assertIsNone(public.manage({'action':'list'})['extra_key_notice'])
+            self.premium.reset_mock()
             self.assertIsNotNone(free_issue())
+            self.premium.assert_not_called()
 
     def test_session_conflict_log_uses_only_a_fixed_reason_and_the_returned_request_id(self):
         handler = object.__new__(server.PublicHandler)
@@ -1515,7 +1521,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     for _ in range(2):
                         status, body=post(counter_path+'?beta=true',counter_key)
                         self.assertEqual(status,404)
-                        self.assertEqual(json.loads(body)['error']['type'],'not_found_error')
+                        self.assertEqual(json.loads(body)['error'], {'type':'not_found_error',
+                            'message':'当前 CLI 桥接不支持 Token 计数。', 'code':'token_count_unsupported'})
                     account.assert_not_called()
                 self.assertEqual(manage('usage',id=counter['id']), {'models': [], 'recent': []})
                 self.assertEqual(manage('list',details=True)['stats']['requests'],0)

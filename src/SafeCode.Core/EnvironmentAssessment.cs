@@ -16,7 +16,7 @@ public sealed partial class SshSession
         await environmentSampling.WaitAsync(ct);
         try
         {
-            if (client?.IsConnected != true) throw new InvalidOperationException("SSH 已断开，请重新连接。");
+            if (client?.IsConnected != true) throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
             if (environmentAssessment != null && DateTimeOffset.UtcNow - environmentChecked < TimeSpan.FromSeconds(environmentAssessment.RiskScore.HasValue ? 60 : 10)) return environmentAssessment;
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SafeCode.Core.Remote.environment_probe.py")
                 ?? throw new FileNotFoundException("缺少VPS环境检测模块。");

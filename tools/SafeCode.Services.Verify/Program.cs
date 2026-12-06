@@ -65,15 +65,24 @@ try{
  Assert(login.Load()==newer,"recovered login could not be replaced");
  Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(savedPath)).Contains(newer.Password),"saved password was written in clear text");
 
- var unsupportedCount = """{"type":"error","error":{"type":"not_found_error","message":"Token counting is unavailable on this CLI bridge"}}""";
- using(var response=new HttpResponseMessage(HttpStatusCode.NotFound)){
+ foreach (var unsupportedCount in new[] {
+  """{"type":"error","error":{"type":"not_found_error","code":"token_count_unsupported","message":"translated"}}""",
+  """{"type": "error", "error": {"type": "not_found_error", "message": "当前 CLI 桥接不支持 Token 计数。"}}""",
+  """{"type":"error","error":{"type":"not_found_error","message":"Token counting is unavailable on this CLI bridge"}}""" }) {
+  using var response=new HttpResponseMessage(HttpStatusCode.NotFound);
   response.Content=new StringContent(unsupportedCount,Encoding.UTF8,"application/json");
   var count=new GatewayDiagnostic("count_tokens");
   Assert(!await count.IsFailureAsync(response,default),"expected probe was reported as a failure");
   Assert(await response.Content.ReadAsStringAsync()==unsupportedCount,"probe body was consumed");
   Assert(await new GatewayDiagnostic("messages").IsFailureAsync(response,default),"suppressed chat 404");
-  response.Content=new StringContent("""{"error":{"type":"not_found_error","message":"Unknown route"}}""",Encoding.UTF8,"application/json");
-  Assert(await count.IsFailureAsync(response,default),"suppressed unrelated count 404");
+ }
+ foreach (var rejection in new[] {
+  """{"error":{"type":"not_found_error","message":"Unknown route"}}""",
+  """{"error":{"type":"not_found_error","code":"unknown","message":"当前 CLI 桥接不支持 Token 计数。"}}""",
+  """{"error":{"type":"api_error","code":"token_count_unsupported"}}""" }) {
+  using var response=new HttpResponseMessage(HttpStatusCode.NotFound)
+   {Content=new StringContent(rejection,Encoding.UTF8,"application/json")};
+  Assert(await new GatewayDiagnostic("count_tokens").IsFailureAsync(response,default),"suppressed unrelated count 404");
  }
  foreach (string endpoint in new[] { "messages", "count_tokens" })
  {
@@ -380,6 +389,22 @@ try{
  Assert(DiagnosticTrace.FailureSite("ip_policy",new InvalidOperationException("local guard"))=="unknown","local IP guard marked remote");
  Assert(DiagnosticTrace.FailureSite("ip_policy",new TimeoutException("verification"))=="remote_task","IP verification timeout marked local");
  Assert(DiagnosticTrace.FailureSite("connection",new Renci.SshNet.Common.SshConnectionException("private"))=="connection","SSH connection site lost");
+ using (var session=new SafeCode.Core.SshSession(directory)){
+  foreach (var operation in new[]{"resource_stats","environment_assessment"}){
+   try {
+    if (operation=="resource_stats") await session.ReadResourceStatsAsync();
+    else await session.AssessEnvironmentAsync();
+    throw new Exception("disconnected monitor unexpectedly succeeded");
+   } catch (SafeCode.Core.SshSessionUnavailableException disconnected){
+    var failed=new DiagnosticTrace(operation,0).Finish(disconnected);
+    Assert(failed.FailureSite=="connection" && failed.ErrorKind=="ssh_connection_failed","misclassified "+operation);
+    Assert(new DiagnosticTrace("desktop_launch",0).Finish(disconnected).ErrorKind=="desktop_ssh_unavailable",
+           "desktop launch lost its specific error");
+   }
+  }
+ }
+ Assert(new DiagnosticTrace("resource_stats",0).Finish(new InvalidOperationException("服务器资源监控暂不可用。")).ErrorKind=="operation_failed",
+        "remote monitor failure incorrectly attributed to SSH");
  var localMountTrace=new DiagnosticTrace("mount_apply",0);var localMountReport=localMountTrace.Finish(new DirectoryNotFoundException("local only"));
  Assert(localMountReport.FailureSite=="directory_mount"&&localMountReport.ErrorKind=="directory_not_found","local mount report misclassified");
  var errorStageTrace=new DiagnosticTrace("localization",0);errorStageTrace.Observe("任务请求已上传，正在启动远端操作…");

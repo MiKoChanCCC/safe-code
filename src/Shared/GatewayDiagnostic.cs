@@ -86,9 +86,14 @@ internal sealed class GatewayDiagnostic
             if (deviceCheck && error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String &&
                 code.GetString() is string reason && reason is "device_offline" or "device_service_unavailable" or "device_state_unavailable")
                 fields["deviceReason"] = reason;
-            return !(countProbe && error.TryGetProperty("type", out var type) &&
-                type.ValueKind == JsonValueKind.String && type.ValueEquals("not_found_error") && error.TryGetProperty("message", out var message) &&
-                message.ValueKind == JsonValueKind.String && message.ValueEquals("Token counting is unavailable on this CLI bridge"));
+            if (!countProbe || !error.TryGetProperty("type", out var type) ||
+                type.ValueKind != JsonValueKind.String || !type.ValueEquals("not_found_error")) return true;
+            if (error.TryGetProperty("code", out var probeCode))
+                return probeCode.ValueKind != JsonValueKind.String || !probeCode.ValueEquals("token_count_unsupported");
+            // Older gateways identify this capability probe only by its localized message.
+            return !error.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.String ||
+                !(message.ValueEquals("当前 CLI 桥接不支持 Token 计数。") ||
+                  message.ValueEquals("Token counting is unavailable on this CLI bridge"));
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException) { return true; }
     }

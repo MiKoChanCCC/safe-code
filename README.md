@@ -38,8 +38,14 @@
 
 ## 贡献者
 
-- [yziyan123](https://github.com/yziyan123) 提供 Windows 远程桌面动态分辨率、全屏和固定分辨率下的等比缩放方案，见 [#4](https://github.com/Muchuaner/safe-code/pull/4) 和 [#8](https://github.com/Muchuaner/safe-code/pull/8)。
+- [yziyan123](https://github.com/yziyan123) 提供 Windows 远程桌面动态分辨率、全屏和固定分辨率下的等比缩放方案，见 [#4](https://github.com/Muchuaner/safe-code/pull/4) 和 [#8](https://github.com/Muchuaner/safe-code/pull/8)，也提交了[向远程桌面粘贴截图的改进](https://github.com/Muchuaner/safe-code/pull/17)。
 - [SuperGh2233](https://github.com/SuperGh2233) 提供 macOS 远程桌面的 SSH 隧道复用、稳定入口、RDP 探活和客户端检测方案，见 [#5](https://github.com/Muchuaner/safe-code/pull/5)。
+- [gordonlai0824-dev](https://github.com/gordonlai0824-dev) 提交了香港繁体中文版本及 macOS 构建流程，见 [#18](https://github.com/Muchuaner/safe-code/pull/18)。
+- [fredqin2006-X](https://github.com/fredqin2006-X) 提供了 SDK 自动标题请求与原会话续聊的兼容方案，见 [#20](https://github.com/Muchuaner/safe-code/pull/20)。
+- [yunjuyihao](https://github.com/yunjuyihao) 报告并提交了 Desktop 停止行为和 WebSocket 安装依赖的改进方案，见 [#22](https://github.com/Muchuaner/safe-code/pull/22)。
+- [BELOFR](https://github.com/BELOFR) 提供了已启用网关补录 CloudCLI 网页授权的方案，见 [#24](https://github.com/Muchuaner/safe-code/pull/24)。
+- [cupfox-coud](https://github.com/cupfox-coud) 提出将普通工具进度放入原生思考块，回答结束后可折叠查看，见 [#27](https://github.com/Muchuaner/safe-code/pull/27)。
+- [MiKoChanCCC](https://github.com/MiKoChanCCC) 提供了工具活动、任务清单与结果预览的改进方案，见 [#28](https://github.com/Muchuaner/safe-code/pull/28)。
 
 ---
 

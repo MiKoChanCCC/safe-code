@@ -231,7 +231,7 @@ if operation=='host_bridge':
     pin=host_alias+' '+' '.join(host_key.split()[:2])+'\n'
     if action=='configure':
         atomic(known,pin);atomic(config,body)
-        completed=subprocess.run(['/usr/bin/ssh','-F',str(config),alias,'whoami'],capture_output=True,text=True,timeout=20)
+        completed=subprocess.run(['/usr/bin/ssh','-F',str(config),alias,'whoami'],capture_output=True,encoding='utf-8',errors='replace',timeout=20)
         if completed.returncode:raise ValueError('本机 SSH 登录验证失败，请检查本机账户、OpenSSH 日志与授权。')
         identity=completed.stdout.strip().lower().replace('/','\\');expected=username.lower()
         if identity!=expected and not identity.endswith('\\'+expected):raise ValueError('本机登录账户不匹配，已拒绝生成可用状态。')
@@ -1424,7 +1424,7 @@ def safe_code_api(options):
     multi = action in ('multi.list', 'multi.inspect', 'multi.create', 'multi.claim', 'multi.remove')
     remote = 'gateway_target' in options
     if action not in ('list','usage','issue','update','unbind','revoke','delete','settings','set_port','set_origin','set_concurrency','public_status','enable_public','refresh_subscription','install',
-                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login') and not multi:
+                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login','deploy_website') and not multi:
         raise RuntimeError('未知 Safe Code API 管理操作。')
     entry=pwd.getpwnam(account()['username'])
     if entry.pw_uid==0:raise RuntimeError('工作账户不能是 root。')
@@ -1464,6 +1464,18 @@ def safe_code_api(options):
         status = safe_code_api_admin(command, {'action':'public_status'})
         if status.get('backend') != 'cloudcli':
             raise RuntimeError('当前 VPS 需要先配置 CloudCLI 并升级 API 服务。请打开 Safe Code 的公网网关完成配置。')
+    if action == 'deploy_website':
+        status=safe_code_api_admin(command, {'action':'public_status'})
+        if not status.get('enabled') or status.get('backend')!='cloudcli':
+            raise ValueError('请先启用本站网关并完成 CloudCLI 授权。')
+        if status.get('gatewayRevision', 0) < 93:
+            raise ValueError('部署网站需要新版在线验证。请先在网关设置中更新 API 网关，再点击「部署网站」。')
+        settings=safe_code_api_admin(command, {'action':'settings'})
+        if run([*work_python,'-I','-c','from cryptography.hazmat.primitives.ciphers.aead import AESGCM'],False).returncode:
+            apt(['python3-cryptography'])
+        import site_deploy
+        return site_deploy.install(entry,directory,settings,gateway_public_origin(settings,options.get('hints')),
+                                   options,run,secure_root_directory,work_python)
     if action == 'set_port':
         return change_safe_code_api_port(command, options)
     if action == 'refresh_subscription':

@@ -394,8 +394,10 @@ class Devices:
   ConnectTimeout 5
 ''')
         try:
+            # Windows can encode the machine/domain prefix in its OEM code page. The
+            # authorized username is ASCII, so undecodable bytes cannot match it.
             result = subprocess.run(['/usr/bin/ssh', '-F', str(config), row['alias'], 'whoami'],
-                                    capture_output=True, check=True, timeout=8, text=True)
+                                    capture_output=True, check=True, timeout=8, encoding='utf-8', errors='replace')
             if result.stdout.strip().split('\\')[-1].casefold() != username.casefold():
                 raise ValueError()
         except (OSError, ValueError, subprocess.SubprocessError):

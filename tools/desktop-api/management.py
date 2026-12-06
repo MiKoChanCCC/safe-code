@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import select
+import secrets
 import socket
 import sqlite3
 import ssl
@@ -12,6 +13,7 @@ import threading
 import time
 
 from desktop_gateway import GatewayError
+from gateway_directory import DirectoryError, premium_request
 from pricing import TOKEN_FIELDS, estimate, usage_price
 
 
@@ -22,6 +24,13 @@ ANALYTICS_RANGES = {'1h': (300, 12), '24h': (3600, 24), '7d': (86400, 7)}
 LATENCY_LIMITS = (250, 500, 1000, 2500, 5000, 10000)
 
 
+def premium_notice():
+    # 2027-01-01 00:00 in Beijing, independent of the VPS time zone.
+    if time.time() < 1798732800:
+        return '高级功能，限时免费至 2026 年 12 月 31 日（含，北京时间）。后续如收费会提前公告。'
+    return '高级功能，当前免费开放。后续如收费会提前公告。'
+
+
 class KeyRegistry:
     def __init__(self, root):
         self.root = root
@@ -29,6 +38,7 @@ class KeyRegistry:
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS premium_receipts (event TEXT PRIMARY KEY, feature TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS keys (
                     id TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', rpm INTEGER NOT NULL DEFAULT 0,
                     created INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
@@ -87,6 +97,40 @@ class KeyRegistry:
         finally:
             db.close()
 
+    @contextmanager
+    def premium_write(self, feature, requires_grant):
+        """Check under the write lock, release it during HTTPS, then recheck before committing."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            needed = requires_grant(db)
+            if needed:
+                db.rollback()
+                event = secrets.token_hex(16)
+                premium_request(self.root, 'check', feature, event)
+                db.execute('BEGIN IMMEDIATE')
+                needed = requires_grant(db)
+                if needed:
+                    db.execute('INSERT INTO premium_receipts VALUES(?,?)', (event, feature))
+            yield db, needed
+
+    def flush_premium_receipts(self, stop):
+        # Confirm committed writes only. A lost reply or a restart can safely retry the same event.
+        while not stop.is_set():
+            try:
+                with self.connect() as db:
+                    events = db.execute('SELECT event,feature FROM premium_receipts ORDER BY rowid LIMIT 64').fetchall()
+                for event, feature in events:
+                    if stop.is_set():
+                        return
+                    premium_request(self.root, 'confirm', feature, event)
+                    with self.connect() as db:
+                        db.execute('DELETE FROM premium_receipts WHERE event=?', (event,))
+                if len(events) == 64:
+                    continue
+            except (DirectoryError, sqlite3.Error):
+                pass
+            stop.wait(30)
+
     def has_marker(self, key_id):
         return (self.root/'keys'/key_id).is_file()
 
@@ -111,18 +155,18 @@ class KeyRegistry:
             db.execute('INSERT OR IGNORE INTO keys(id,note,rpm,created,budget_nanos) VALUES(?,?,?,?,?)',
                        (key_id, note, rpm, int(time.time()), budget_nanos))
 
-    def issue(self, key_id, note='', rpm=0, budget_nanos=None, *, activated=False,
+    def issue(self, key_id, note='', rpm=0, budget_nanos=None, *,
               expires_at=None, allowed_models=None, project_bindings=None, developer_mode=False, raw_messages=False):
         marker = self.root/'keys'/key_id
+        def requires_grant(db):
+            ids = db.execute('SELECT id FROM keys').fetchall()
+            if len(ids) >= 500:
+                raise ValueError('Key 记录已达到 500 条上限。')
+            return any(self.has_marker(row['id']) for row in ids)
+
         created = False
         try:
-            with self.connect() as db:
-                db.execute('BEGIN IMMEDIATE')
-                ids = db.execute('SELECT id FROM keys').fetchall()
-                if not activated and any(self.has_marker(row['id']) for row in ids):
-                    raise ValueError('添加更多 API Key 需要正确的激活码。')
-                if len(ids) >= 500:
-                    raise ValueError('Key 记录已达到 500 条上限。')
+            with self.premium_write('extra_api_key', requires_grant) as (db, _):
                 db.execute('INSERT INTO keys(id,note,rpm,created,budget_nanos,expires_at,allowed_models,project_bindings,'
                            'developer_mode,raw_messages) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (key_id, note, rpm, int(time.time()), budget_nanos, expires_at, allowed_models,

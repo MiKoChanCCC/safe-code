@@ -447,7 +447,7 @@ public sealed class MainWindow : Window
             var args = root.TryGetProperty("args", out var value) ? value : default;
             if(exitInProgress)throw new InvalidOperationException("正在安全退出，请稍候。");
             if(installingUpdate)throw new InvalidOperationException("正在准备安装更新，请稍候。");
-            bool maintenance=operation is "cloud.install" or "cloud.expose" or "mount.install" or "mount.apply" or "ip.apply" or "terminal" or "host.enable" or "host.disable" or "bridge.start" or "bridge.stop" or "safeCodeApi.enablePublic" or "safeCodeApi.repair" or "desktopKey.enable" or "desktopKey.authorizeDevice" or "desktopKey.refreshModels" or "desktopKey.disable" or "connection.reauthenticate";
+            bool maintenance=operation is "cloud.install" or "cloud.expose" or "mount.install" or "mount.apply" or "ip.apply" or "terminal" or "host.enable" or "host.disable" or "bridge.start" or "bridge.stop" or "safeCodeApi.enablePublic" or "safeCodeApi.deployWebsite" or "safeCodeApi.repair" or "desktopKey.enable" or "desktopKey.authorizeDevice" or "desktopKey.refreshModels" or "desktopKey.disable" or "connection.reauthenticate";
             bool keyChange=operation is "desktopKey.enable" or "desktopKey.authorizeDevice" or "desktopKey.disable" or "desktopKey.cancelDevice";
             if(keyChange&&maintenanceOperations>0)throw new InvalidOperationException("请等待当前操作完成。");
             if(maintenance)maintenanceOperations++;
@@ -674,6 +674,18 @@ public sealed class MainWindow : Window
                 pendingKeyDevice=null;
                 try{return await KeyAccess.DisableAsync(lifetime.Token);}
                 finally{await StopKeyDeviceAsync();}
+            case "safeCodeApi.deployWebsite":
+                if (deploying) throw new InvalidOperationException("请等待当前部署操作完成。");
+                var websiteSession=RequireGatewaySession();
+                deploying=true;
+                try
+                {
+                    var website=await websiteSession.DeployWebsiteAsync(lifetime.Token);
+                    if (!ReferenceEquals(websiteSession,RequireGatewaySession())) throw new InvalidOperationException("服务器连接已切换，请重新打开网关设置。");
+                    WindowsClients.OpenUrl(website.AdminUrl);
+                    return new { url=website.Url, port=website.Port };
+                }
+                finally { deploying=false; }
             case "safeCodeApi.refreshSubscription":
                 return await RequireGatewaySession().RefreshPublicGatewaySubscriptionAsync(lifetime.Token);
             case "safeCodeApi.publicStatus":

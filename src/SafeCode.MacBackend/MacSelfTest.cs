@@ -55,6 +55,24 @@ internal static class MacSelfTest
             SetMode(preferred,"acceptEdits");
             if (modes.Read(session) != "acceptEdits")
                 throw new Exception("读取到了旧的会话权限模式。");
+            File.Delete(preferred);
+            File.Delete(Path.Combine(native,"config.json"));
+            if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != native)
+                throw new Exception("会话目录没有重复保存账户配置时，已选择的计划模式丢失。");
+            if (modes.Read(Guid.NewGuid()) != null ||
+                new DesktopWebHistory.SessionModes(profile,Guid.NewGuid().ToString(),native).Read(session) != null)
+                throw new Exception("备用目录必须同时匹配当前组织和本轮会话。");
+            var extra = Path.Combine(root,"second-session-store");
+            SetMode(Record(extra,first,organization),"auto");
+            if (new DesktopWebHistory.SessionModes(profile,organization,native,extra).Read(session) != null)
+                throw new Exception("两个未标明当前账户的备用目录有冲突时选择了权限模式。");
+            SetAccount(native,second);
+            if (modes.Read(session) != null)
+                throw new Exception("从已切换账户的备用目录读取了权限模式。");
+            File.Delete(Path.Combine(native,"config.json"));
+            File.Delete(Path.Combine(profile,"config.json"));
+            if (modes.Read(session) != null)
+                throw new Exception("未确认当前账户时读取了权限模式。");
             Console.WriteLine("DESKTOP_SESSION_MODE_SPLIT_DIRECTORIES_AND_ACCOUNT_SCOPE_OK");
         }
         finally { Directory.Delete(root,true); }

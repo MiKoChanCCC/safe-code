@@ -32,7 +32,7 @@ from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
-from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
+from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, premium_notice, read_admin_line, send_admin
 from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, DirectoryError, GatewayDirectory,
                                installed_directory, is_remote_issue)
 from pricing import usage_price
@@ -42,14 +42,13 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 91
+GATEWAY_REVISION = 94
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
 PUBLIC_DISABLED_MESSAGE = '请先在 Safe Code 中启用公网网关。'
 DEVICE_OFFLINE_MESSAGE = '本机连接暂不可用。请在 Safe Code 恢复设备连接后继续。'
 # A shared promotional code, checked only at the gateway.
-ACTIVATION_CODE_SHA256 = bytes.fromhex('89debb851e3fc69c8e163a3b6462a3493e93d38ae8cf0132e419bd9e0b32d2b9')
 # Shared with DesktopKeyAccess. These bundled keys deter casual inspection only.
 TICKET_ENCRYPTION_KEY = 'f04223626f9a64f32aa618705067a6a04a5d852f8e5b551c944d0b9cd2d7f54d'
 TICKET_AUTH_KEY = bytes.fromhex('bf8145e375d11db0fdd2fb0d9734fdda504c5a480fc2eae4a567c1948aa86155')
@@ -527,10 +526,10 @@ class PublicHandler(Handler):
         except DeviceError:
             raise GatewayError('设备授权已失效，请在 Safe Code 重新验证设备。', 403) from None
 
-    def message_error(self, stream, code, error_type, message):
-        super().message_error(stream, code, error_type, message,
-                              error_code=('balance_exhausted' if code == 402 else
-                                          self.device_failure if code == 503 else None))
+    def message_error(self, stream, code, error_type, message, *, error_code=None):
+        if error_code is None:
+            error_code = 'balance_exhausted' if code == 402 else self.device_failure if code == 503 else None
+        super().message_error(stream, code, error_type, message, error_code=error_code)
 
     def reject_device_message(self, status, message, code=None):
         if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):
@@ -1123,7 +1122,8 @@ class PublicServer(ThreadingHTTPServer):
                 key['waiting'] = waiters.get(key['id'],0)
                 key['bound_device'] = bindings.get(key['id'])
             result = {'keys':keys,'origin':self.public_origin,
-                      'activation_required':any(key['enabled'] for key in keys),
+                      'activation_required':False,
+                      'extra_key_notice':premium_notice() if any(key['enabled'] for key in keys) else None,
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
@@ -1203,7 +1203,7 @@ class PublicServer(ThreadingHTTPServer):
                 if not origin:
                     raise ValueError('无法识别 VPS 的公网 IP，请从 Safe Code 的 SSH 会话创建密钥。')
                 ticket, key_id = make_key(self.root,origin)
-                self.registry.issue(key_id, note.strip(), rpm, activated=valid_activation_code(request.get('activation_code')), **settings)
+                self.registry.issue(key_id, note.strip(), rpm, **settings)
                 return {'id':key_id,'ticket':ticket}
         key_id = request.get('id','')
         if not isinstance(key_id,str) or not KEY_ID.fullmatch(key_id):
@@ -1341,12 +1341,7 @@ def make_key(root, origin):
     return 'sc2.' + base64.urlsafe_b64encode(body + tag).decode().rstrip('='), digest
 
 
-def valid_activation_code(code):
-    return (isinstance(code, str) and len(code) <= 128 and code.isascii() and
-            hmac.compare_digest(hashlib.sha256(code.strip().encode()).digest(), ACTIVATION_CODE_SHA256))
-
-
-def issue(root, origin, output, activation_code=None):
+def issue(root, origin, output):
     if not (root/PUBLIC_ENABLED).is_file():
         raise ValueError(PUBLIC_DISABLED_MESSAGE)
     ticket,digest=make_key(root,origin)
@@ -1355,7 +1350,7 @@ def issue(root, origin, output, activation_code=None):
             os.fchmod(file.fileno(),0o600)
             file.write(ticket+'\n')
             file.flush()
-            KeyRegistry(root).issue(digest, activated=valid_activation_code(activation_code))
+            KeyRegistry(root).issue(digest)
         except BaseException:
             output.unlink(missing_ok=True)
             raise
@@ -1377,14 +1372,12 @@ if __name__=='__main__':
     create=cmds.add_parser('issue')
     create.add_argument('origin')
     create.add_argument('output',type=Path)
-    create.add_argument('--prompt-activation', action='store_true')
+    create.add_argument('--prompt-activation', action='store_true', help=argparse.SUPPRESS)  # Older launchers.
     cmds.add_parser('revoke').add_argument('key_id')
     args=parser.parse_args()
     if args.command=='issue':
         try:
-            from getpass import getpass
-            code = getpass('激活码：') if args.prompt_activation else None
-            issue(args.state,args.origin,args.output,code)
+            issue(args.state,args.origin,args.output)
         except ValueError as error:
             parser.exit(1, gateway_error_text(str(error))+'\n')
     elif args.command=='revoke':
@@ -1425,10 +1418,14 @@ if __name__=='__main__':
                     admin_socket.chmod(0o600)
                     worker=threading.Thread(target=admin.serve_forever,daemon=True)
                     worker.start()
+                    receipt_stop = threading.Event()
+                    receipts = threading.Thread(target=server.registry.flush_premium_receipts, args=(receipt_stop,), daemon=True)
+                    receipts.start()
                     signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
                     try:
                         server.serve_forever()
                     finally:
+                        receipt_stop.set()
                         admin.shutdown()
                         admin_socket.unlink(missing_ok=True)
                         for manager in server.accounts.values():manager.close()

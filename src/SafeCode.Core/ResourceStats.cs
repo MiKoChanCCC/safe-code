@@ -16,7 +16,7 @@ public sealed partial class SshSession
 
     public async Task<ServerResourceStats> ReadResourceStatsAsync(CancellationToken ct = default)
     {
-        if (client?.IsConnected != true) throw new InvalidOperationException("SSH 已断开，请重新连接。");
+        if (client?.IsConnected != true) throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
         // Run a short read-only command on its own SSH channel. Never enqueue behind
         // deployment tasks or upload a request/configuration file for each sample.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

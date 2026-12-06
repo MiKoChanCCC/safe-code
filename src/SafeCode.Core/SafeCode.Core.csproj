@@ -4,6 +4,10 @@
   <ItemGroup><EmbeddedResource Include="../../third_party/claude-desktop-zh-cn/frontend-zh-CN.json.gz" LogicalName="SafeCode.ClientLanguage.zh-Hans.gz" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="Remote/*.py" /><EmbeddedResource Include="Remote/*.zip" /></ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../tools/mirror-site/*.py" LogicalName="SafeCode.Mirror.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../tools/mirror-site/public/*" LogicalName="SafeCode.Mirror.public/%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
     <EmbeddedResource Include="../../tools/desktop-api/*.py;../../tools/desktop-api/install.sh"
       LogicalName="SafeCode.Core.PublicApi.%(Filename)%(Extension)" />
   </ItemGroup>
