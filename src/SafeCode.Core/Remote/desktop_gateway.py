@@ -813,8 +813,19 @@ DESKTOP_TITLE_INSTRUCTION = re.compile(
 )
 
 
-def cloudcli_title_response(task):
+def cloudcli_title_response(task, data):
     """Answer Desktop's tagged metadata request without starting a CloudCLI chat."""
+    if task.startswith('<session>\n'):
+        description, close, instruction = task[len('<session>\n'):].rpartition('\n</session>\n\n')
+        if close and instruction.startswith('Write the title in '):
+            systems = [data.get('system'), *(m['content'] for m in data['messages'] if m['role'] == 'system')]
+            for system in systems:
+                if isinstance(system, list):
+                    system = '\n'.join(b['text'] for b in system if isinstance(b, dict) and
+                                       b.get('type') == 'text' and isinstance(b.get('text'), str))
+                if (isinstance(system, str) and 'You are naming a coding session so the user can pick it out' in system
+                        and 'Return JSON with a single "title" field.' in system):
+                    return json.dumps({'title': desktop_title([{'role': 'user', 'content': description}])}, ensure_ascii=False)
     prefix = DESKTOP_TITLE_PREFIX.match(task)
     if prefix is None or (start := DESKTOP_TITLE_DESCRIPTION.search(task, prefix.end())) is None:
         return None
@@ -5518,7 +5529,7 @@ class CloudCliBackend:
             raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
         if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
-            title = cloudcli_title_response(title_task)
+            title = cloudcli_title_response(title_task, data)
             if title is not None:
                 return self.local_reply(data['model'], title)
         if not attachments and desktop_suggestion(messages):
