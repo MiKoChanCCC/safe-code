@@ -31,7 +31,7 @@ class HostBridge(unittest.TestCase):
             def get_allowed_auths(self,user):return 'publickey'
             def check_channel_request(self,kind,channel):return paramiko.OPEN_SUCCEEDED if kind=='session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
             def check_channel_exec_request(self,ch,command):
-                def send():ch.send(b'fixture\\tester\n' if command==b'whoami' else b'S-1-5-21-10-20-30-1001\n');ch.send_exit_status(0);ch.shutdown_write();time.sleep(.1);ch.close()
+                def send():ch.send('计算机\\tester\r\n'.encode('gbk') if command==b'whoami' else b'S-1-5-21-10-20-30-1001\n');ch.send_exit_status(0);ch.shutdown_write();time.sleep(.1);ch.close()
                 self.command=command;threading.Thread(target=send,daemon=True).start();return command==b'whoami' or command.startswith(b'powershell.exe ')
         listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen();listener.settimeout(.2);port=listener.getsockname()[1]
         def serve():

@@ -231,7 +231,7 @@ if operation=='host_bridge':
     pin=host_alias+' '+' '.join(host_key.split()[:2])+'\n'
     if action=='configure':
         atomic(known,pin);atomic(config,body)
-        completed=subprocess.run(['/usr/bin/ssh','-F',str(config),alias,'whoami'],capture_output=True,text=True,timeout=20)
+        completed=subprocess.run(['/usr/bin/ssh','-F',str(config),alias,'whoami'],capture_output=True,encoding='utf-8',errors='replace',timeout=20)
         if completed.returncode:raise ValueError('本机 SSH 登录验证失败，请检查本机账户、OpenSSH 日志与授权。')
         identity=completed.stdout.strip().lower().replace('/','\\');expected=username.lower()
         if identity!=expected and not identity.endswith('\\'+expected):raise ValueError('本机登录账户不匹配，已拒绝生成可用状态。')

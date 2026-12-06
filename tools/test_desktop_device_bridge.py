@@ -3,6 +3,8 @@ from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -14,6 +16,30 @@ spec.loader.exec_module(bridge)
 
 
 class DevicePairingTests(unittest.TestCase):
+    def test_windows_whoami_with_legacy_console_encoding_keeps_account_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = bridge.Devices(root, home=root)
+            owner = 'a' * 64
+            for directory in ('keys', 'device-required'):
+                (root/directory).mkdir()
+                (root/directory/owner).touch()
+            pairing = store.prepare(owner, 'windows', 'fixture')
+            row = store.enrolled(owner, 'windows', pairing['deviceId'], pairing['deviceProof'])
+            run = subprocess.run
+            def ssh_response(command, **options):
+                self.assertEqual(command[-1], 'whoami')
+                program = 'import sys; sys.stdout.buffer.write('+repr(output)+')'
+                return run([sys.executable, '-c', program], **options)
+            with patch.object(bridge.subprocess, 'run', side_effect=ssh_response):
+                output = '计算机\\different\r\n'.encode('gbk')
+                with self.assertRaises(bridge.DeviceError):
+                    store.configure(row, 'tester', pairing['publicKey'])
+                self.assertFalse(store.enrolled(owner, 'windows', pairing['deviceId'], pairing['deviceProof'])['ready'])
+                output = '计算机\\tester\r\n'.encode('gbk')
+                store.configure(row, 'tester', pairing['publicKey'])
+                self.assertTrue(store.enrolled(owner, 'windows', pairing['deviceId'], pairing['deviceProof'])['ready'])
+
     def test_admin_list_and_live_pairing_agree_on_ready_pending_and_legacy_devices(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
