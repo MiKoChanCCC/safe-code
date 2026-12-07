@@ -265,7 +265,10 @@ class PublicHandler(Handler):
         try:
             allowed = self.server.registry.model_policy(self.digest)
             manager = self.manager
-            if manager.faithful is not None:
+            faithful = getattr(self.server, 'faithful_default', None) is True
+            if not faithful and isinstance(getattr(self, 'digest', None), str):
+                faithful = self.server.registry.backend_policy(self.digest) == 'faithful'
+            if faithful and getattr(manager, 'faithful', None) is not None:
                 catalog = manager.faithful.catalog(allowed)
                 if self.path.partition('?')[2] == 'catalog=web':
                     return self.reply(200, {**catalog, 'cloudcliWebAccountConfigured': False})
@@ -661,7 +664,7 @@ class PublicHandler(Handler):
             if self.server.registry.balance_exhausted(self.digest):
                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
-            if manager is not None and manager.faithful is None and manager.cloudcli is not None and desktop_side_question(data) is None:
+            if manager is not None and getattr(manager, 'faithful', None) is None and manager.cloudcli is not None and desktop_side_question(data) is None:
                 def authorize_resume(resolved_model):
                     self.verify_admitted_device()
                     self.check_model(resolved_model)

@@ -6703,8 +6703,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.message_error(None, 400, 'invalid_request_error', '桌面对话轮次标识无效。')
         backend = None
         if manager is not None:
-            backend = manager.faithful if manager.faithful is not None else manager.cloudcli
+            backend = getattr(manager, 'faithful', None) or manager.cloudcli
         return self.reply(200, {'stopping': bool(backend and backend.stop_desktop_turn(turn_id))})
+
+    def faithful_active(self):
+        server = self.server
+        flag = getattr(server, 'faithful_default', None)
+        if flag is True:
+            return True
+        if flag is None and getattr(getattr(server, 'manager', None), 'faithful', None) is not None:
+            return True
+        digest = getattr(self, 'digest', None)
+        registry = getattr(server, 'registry', None)
+        if isinstance(digest, str) and registry is not None:
+            return registry.backend_policy(digest) == 'faithful'
+        return False
 
     def handle_messages(self):
         self.close_connection = True
@@ -6734,11 +6747,12 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(data.get(field), list):
                         diagnostic(**{name: min(1000000, len(data[field]))})
             if path == COUNT_TOKENS_PATH:
-                if self.manager.faithful is not None:
-                    return self.reply(200, {'input_tokens': self.manager.faithful.count_tokens(data)})
+                if self.faithful_active():
+                    from faithful_desktop import estimate_tokens
+                    return self.reply(200, {'input_tokens': estimate_tokens(data)})
                 return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。',
                                           error_code='token_count_unsupported')
-            if isinstance(data, dict) and self.manager.faithful is not None:
+            if isinstance(data, dict) and self.faithful_active():
                 stream = self.manager.faithful.make_stream(self, data)
             elif isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
