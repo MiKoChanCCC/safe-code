@@ -26,7 +26,7 @@ import uuid
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from claude_usage import read_subscription
+from claude_usage import PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription, read_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
@@ -42,7 +42,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 94
+GATEWAY_REVISION = 95
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -903,14 +903,62 @@ class PublicServer(ThreadingHTTPServer):
                 windows[key]['resets_at'] = window['resets_at']
         if not windows:
             raise ValueError('额度快照缺少有效窗口。')
-        return {'state': 'available', 'windows': windows, 'sampled_at': sample['sampled_at']}
+        value = {'state': 'available', 'windows': windows, 'sampled_at': sample['sampled_at']}
+        if sample.get('source') == PLUGIN_SOURCE:
+            value['source'] = PLUGIN_SOURCE
+        return value
 
     def remember_subscription(self, sample):
         value = self.subscription_snapshot(sample)
-        if value['sampled_at'] >= self.subscription.get('sampled_at', 0):
+        previous = self.subscription
+        old_source = previous.get('source')
+        new_source = value.get('source')
+        if old_source == PLUGIN_SOURCE and new_source != PLUGIN_SOURCE:
+            return previous
+        if old_source == new_source and value['sampled_at'] < previous.get('sampled_at', 0):
+            return previous
+        if any(previous.get(key) != value.get(key) for key in ('source', 'windows', 'sampled_at')) or not self.subscription_path.is_file():
             atomic_write(self.subscription_path, json.dumps(value))
-            self.subscription = value
-        return self.subscription
+        self.subscription = value
+        return value
+
+    def cloudcli_management_backend(self):
+        with self.lock:
+            if self.catalog_backend is None:
+                folder = self.root/'model-catalog'
+                folder.mkdir(mode=0o700, exist_ok=True)
+                self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
+            return self.catalog_backend
+
+    def refresh_subscription(self):
+        if not self.usage_lock.acquire(blocking=False):
+            return {**self.subscription, 'state': 'loading'}
+        try:
+            try:
+                if not (self.config['cloudcli'] or {}).get('desktopQuestions'):
+                    raise PluginUsageUnavailable('claude_usage_web_authorization',
+                                                 '请在网关设置中授权 CloudCLI 网页账户，再查询 Claude 用量。')
+                sample = plugin_subscription(self.cloudcli_management_backend().web_request)
+            except PluginUsageUnavailable as error:
+                if error.code == 'claude_usage_login_unsupported':
+                    # The plugin did not query upstream for this login method.
+                    try:
+                        windows = read_subscription(timeout=6)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        windows = {}
+                    if windows:
+                        self.subscription = {'state': 'unavailable', 'windows': {}}
+                        return self.remember_subscription({'windows': windows, 'sampled_at': int(time.time())})
+                previous = self.subscription if self.subscription.get('source') == PLUGIN_SOURCE and error.keep_previous else {}
+                self.subscription = {**previous, 'state': 'stale' if previous.get('windows') else 'unavailable',
+                                     'windows': previous.get('windows', {}), 'reason': str(error), 'code': error.code}
+            else:
+                saved = self.remember_subscription(sample)
+                if sample['state'] == 'stale':
+                    self.subscription = {**saved, 'state': 'stale', 'reason': sample['reason']}
+            return self.subscription
+        finally:
+            self.usage_lock.release()
 
     def account_footer(self, digest, model, usage):
         # The response is saved for replay before the handler posts the charge.
@@ -1052,40 +1100,23 @@ class PublicServer(ThreadingHTTPServer):
         if operation in ('model_catalog', 'project_catalog'):
             if self.config['cloudcli'] is None:
                 raise ValueError(CLOUDCLI_REQUIRED)
-            with self.lock:
-                if self.catalog_backend is None:
-                    folder = self.root/'model-catalog'
-                    folder.mkdir(mode=0o700, exist_ok=True)
-                    self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
+            backend = self.cloudcli_management_backend()
             if operation == 'project_catalog':
                 if not self.config['cloudcli'].get('desktopQuestions'):
                     raise ValueError('请先在网关中接入 CloudCLI 网页账户。')
                 try:
-                    return {'projects': self.catalog_backend.managed_projects()}
+                    return {'projects': backend.managed_projects()}
                 except CloudCliError as error:
                     raise ValueError(str(error)) from None
             try:
-                return {'models': self.catalog_backend.managed_models()}
+                return {'models': backend.managed_models()}
             except CloudCliError as error:
                 raise ValueError(str(error)) from None
         if operation == 'remember_subscription':
             with self.usage_lock:
                 return self.remember_subscription(request.get('sample'))
         if operation == 'refresh_subscription':
-            if not self.usage_lock.acquire(blocking=False):
-                return {'state': 'loading', 'windows': self.subscription['windows']}
-            try:
-                try:
-                    windows = read_subscription(timeout=6)
-                except (OSError, ValueError, AttributeError, TypeError):
-                    windows = {}
-                if windows:
-                    self.remember_subscription({'windows': windows, 'sampled_at': int(time.time())})
-                else:
-                    self.subscription = {**self.subscription, 'state': 'stale' if self.subscription['windows'] else 'unavailable'}
-                return self.subscription
-            finally:
-                self.usage_lock.release()
+            return self.refresh_subscription()
         if operation == 'set_concurrency':
             concurrency = request.get('concurrency')
             try:

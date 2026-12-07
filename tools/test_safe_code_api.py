@@ -23,12 +23,12 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tools/desktop-api'), str(ROOT/'src/SafeCode.Core/Remote')]
-from claude_usage import UsageUnavailable, query_usage, read_subscription
-from desktop_gateway import GatewayError
+from claude_usage import PluginUsageUnavailable, UsageUnavailable, plugin_subscription, query_usage, read_subscription
+from desktop_gateway import CloudCliError, CloudCliWebAuthorizationError, GatewayError
 import gateway_directory as directory
 from management import KeyRegistry, RequestQueue, send_admin
 from pricing import estimate
@@ -749,6 +749,57 @@ if sys.stdin.buffer.read(1) == b'\r':
                 read_subscription(timeout=1.5)
         self.assertFalse((self.root/'unexpected-enter').exists())
 
+    def test_usage_plugin_maps_the_two_account_windows_and_keeps_measurement_time(self):
+        sampled = int(time.time())
+        registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+        read = Mock(side_effect=[registry, {
+            'fetchedAt': sampled * 1000 + 500, 'stale': True, 'error': 'untrusted upstream message',
+            'limits': [
+                {'kind': 'session', 'percent': 36, 'resetsAt': '2030-01-01T18:40:00+08:00'},
+                {'kind': 'weekly_all', 'percent': 10.5, 'resetsAt': '2030-01-01T10:40:00Z'},
+                {'kind': 'weekly_scoped', 'percent': 71}, {'kind': {}, 'percent': 12},
+            ],
+        }])
+        with patch.dict(os.environ, {}, clear=True):
+            value = plugin_subscription(read)
+        self.assertEqual(value['state'], 'stale')
+        self.assertEqual(value['sampled_at'], sampled)
+        self.assertEqual(value['windows'], {
+            'five_hour': {'used': 36, 'resets_at': 1893494400},
+            'seven_day': {'used': 10.5, 'resets_at': 1893494400},
+        })
+        self.assertNotIn('upstream', value['reason'])
+        self.assertEqual(read.call_args_list, [
+            call('GET', '/api/plugins', timeout=4),
+            call('GET', '/api/plugins/claude-usage/rpc/live', timeout=12, response_limit=65536),
+        ])
+
+    def test_usage_plugin_missing_or_disabled_never_calls_plugin_backend(self):
+        for plugins, code, wording in (
+            ([], 'claude_usage_plugin_missing', '安装'),
+            ([{'name':'claude-usage','enabled':False}], 'claude_usage_plugin_disabled', '启用'),
+        ):
+            with self.subTest(code=code), patch.dict(os.environ, {}, clear=True):
+                read = Mock(return_value={'plugins': plugins})
+                with self.assertRaises(PluginUsageUnavailable) as caught:
+                    plugin_subscription(read)
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(wording + ' Claude Usage 插件', str(caught.exception))
+                read.assert_called_once_with('GET', '/api/plugins', timeout=4)
+
+    def test_usage_plugin_distinguishes_claude_login_from_cloudcli_web_authorization(self):
+        error = CloudCliWebAuthorizationError('untrusted upstream authorization error')
+        registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+        for replies, code, wording in (
+            ([error], 'claude_usage_web_authorization', '授权 CloudCLI 网页账户'),
+            ([registry, error], 'claude_usage_claude_authorization', 'Claude Code 中重新登录'),
+        ):
+            with self.subTest(code=code), patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(PluginUsageUnavailable) as caught:
+                    plugin_subscription(Mock(side_effect=replies))
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(wording, str(caught.exception))
+
     def test_install_checks_cloudcli_and_upgrades_existing_service_without_enabling_public(self):
         app = self.root/'desktop-api'
         unit = self.root/'safe-code-desktop-api.service'
@@ -1355,13 +1406,30 @@ if sys.stdin.buffer.read(1) == b'\r':
                 runtime = manage('public_status', runtime=True)
                 self.assertEqual((runtime['enabled'], runtime['active'], runtime['waiting']), (True, 0, 0))
                 self.assertEqual(runtime['subscription'], {'state': 'unavailable', 'windows': {}})
-                with patch.object(server, 'read_subscription', return_value={'five_hour': {'used': 23.5}}) as lookup:
+                registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+                sample = {'fetchedAt': int(time.time()) * 1000, 'limits': [{'kind': 'session', 'percent': 23.5}]}
+                web_request = Mock(side_effect=[registry, sample, registry, CloudCliError('fixture limit', 429), {'plugins': []}])
+                backend = SimpleNamespace(web_request=web_request)
+                with patch.dict(public.config['cloudcli'], {'desktopQuestions': {'fixture': True}}), \
+                        patch.object(public, 'cloudcli_management_backend', return_value=backend), \
+                        patch.object(server, 'read_subscription') as fallback, patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(manage('list', details=True)['subscription'], runtime['subscription'])
-                    lookup.assert_not_called()
+                    web_request.assert_not_called()
                     value = manage('refresh_subscription')
                     self.assertEqual(value['windows'], {'five_hour': {'used': 23.5}})
+                    self.assertEqual(value['source'], 'cloudcli_plugin')
                     self.assertEqual(manage('public_status', runtime=True)['subscription'], value)
-                    lookup.assert_called_once()
+                    stale = manage('refresh_subscription')
+                    self.assertEqual(stale['state'], 'stale')
+                    self.assertEqual(stale['sampled_at'], value['sampled_at'])
+                    self.assertEqual(stale['windows'], value['windows'])
+                    self.assertEqual(stale['code'], 'claude_usage_rate_limited')
+                    missing = manage('refresh_subscription')
+                    self.assertEqual((missing['code'], missing['windows']), ('claude_usage_plugin_missing', {}))
+                    fallback.assert_not_called()
+                saved = json.loads(public.subscription_path.read_text())
+                self.assertEqual(saved, value)
+                public.subscription = saved
                 self.assertEqual(runtime['concurrency'], 0)
                 self.assertFalse(manage('list')['key_queue']['enabled'])
                 self.assertIn('error', admin_request('set_key_queue', enabled='true'))

@@ -40,6 +40,8 @@ def deployment_error_text(error):
     return '服务器未完成此操作。请检查当前部署步骤，在「更新与反馈」中提交问题。'
 
 LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
+CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git'
+CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
@@ -172,6 +174,57 @@ if operation=='cloud_onboarding':
         connection.commit();print(json.dumps({'configuredUsers':len(previous)}))
     finally:connection.close()
     sys.exit(0)
+if operation=='cloud_usage_plugin':
+    import re,subprocess,tempfile
+    if relative!=pathlib.Path('.claude-code-ui/plugins/claude-usage') or not re.fullmatch('[0-9a-f]{40}',request['commit']):
+        raise ValueError('Claude Usage 插件安装参数无效。')
+    plugins=target.parent
+    plugins.mkdir(mode=0o700,parents=True,exist_ok=True)
+
+    def registered():
+        for directory in plugins.iterdir():
+            try:
+                manifest=json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
+            except (OSError,ValueError):
+                continue
+            if isinstance(manifest,dict) and manifest.get('name')=='claude-usage':
+                return True
+        return False
+
+    if registered():
+        print('existing');sys.exit(0)
+    if target.exists() or target.is_symlink():
+        raise ValueError('CloudCLI 已有同名插件目录，请在插件设置中检查。')
+    tools=pathlib.Path(request['node'])/'bin'
+    environment={**os.environ,'PATH':str(tools)+':/usr/bin:/bin','GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1'}
+    with tempfile.TemporaryDirectory(prefix='safe-code-claude-usage-',dir=plugins.parent) as folder:
+        stage=pathlib.Path(folder)/'plugin'
+        stage.mkdir()
+
+        def command(*args,timeout=15):
+            return subprocess.run(args,cwd=stage,env=environment,check=True,capture_output=True,
+                                  text=True,timeout=timeout).stdout.strip()
+
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','init','-q','-b','main')
+        command('/usr/bin/git','remote','add','origin',request['source'])
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','fetch','-q','--no-tags','--depth=1',
+                'origin',request['commit'],timeout=40)
+        if command('/usr/bin/git','rev-parse','FETCH_HEAD')!=request['commit']:
+            raise ValueError('Claude Usage 插件版本校验失败。')
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','reset','-q','--hard','FETCH_HEAD')
+        command('/usr/bin/git','config','branch.main.remote','origin')
+        command('/usr/bin/git','config','branch.main.merge','refs/heads/main')
+        command(str(tools/'npm'),'ci','--include=dev','--ignore-scripts','--no-audit','--no-fund',timeout=70)
+        command(str(tools/'node'),str(stage/'node_modules/typescript/bin/tsc'),'-p','tsconfig.json',timeout=24)
+        manifest=json.loads((stage/'manifest.json').read_text(encoding='utf-8'))
+        if (manifest.get('name')!='claude-usage' or manifest.get('entry')!='dist/index.js'
+                or manifest.get('server')!='dist/server.js'
+                or not all((stage/manifest[key]).is_file() for key in ('entry','server'))):
+            raise ValueError('Claude Usage 插件缺少有效的 CloudCLI 入口。')
+        if registered():
+            print('existing');sys.exit(0)
+        stage.rename(target)
+    print('installed');sys.exit(0)
 if operation=='cloud_projects':
     import sqlite3,uuid
     if not target.is_file():
@@ -1159,6 +1212,16 @@ def wait_for_cloudcli_start(port=3001):
     raise RuntimeError('CloudCLI 已启动，但本机授权接口未就绪。请检查 CloudCLI 服务日志后重试。')
 
 
+def install_cloud_usage_plugin(node_root):
+    try:
+        result=user_files('cloud_usage_plugin','.claude-code-ui/plugins/claude-usage',
+                          source=CLOUD_USAGE_SOURCE,commit=CLOUD_USAGE_COMMIT,node=str(node_root))
+        if result.stdout.strip()=='installed':
+            log('已安装 Claude Usage 插件，登录 Claude 订阅账户后可查询额度。')
+    except (OSError,RuntimeError,subprocess.SubprocessError):
+        log('Claude Usage 插件自动安装未完成。CloudCLI 启动后可在「设置 → 插件」手动安装。')
+
+
 def setup_cloud(options):
     ensure_outbound_route()
     secure_root_directory('/mnt/safe-code',0o755)
@@ -1185,7 +1248,11 @@ def setup_cloud(options):
     if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
     user_write('.local/state/safe-code-cloud/.keep','')
     unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=384\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nMemoryMax=1G\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
-    path=Path('/etc/systemd/system/safe-code-cloudcli.service');changed=not path.exists() or path.read_text()!=unit
+    path=Path('/etc/systemd/system/safe-code-cloudcli.service')
+    fresh=not path.exists()
+    changed=fresh or path.read_text()!=unit
+    if fresh:
+        install_cloud_usage_plugin(node_root)
     write(path,unit)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
     if changed:run(['systemctl','restart','safe-code-cloudcli'])
@@ -1481,6 +1548,8 @@ def safe_code_api(options):
         status = safe_code_api_admin(command, {'action':'public_status'})
         if not status.get('enabled'):
             raise ValueError('请先启用 Safe Code API 公网服务。')
+        if status.get('gatewayRevision', 0) >= 95:
+            return safe_code_api_admin(command, {'action':'refresh_subscription'}, timeout=27)
         source = Path(__file__).with_name('claude_usage.py').read_text()
         output = run([*work_python, '-I', '-'], stdin=source, timeout=18)
         sample = json.loads(output.stdout)

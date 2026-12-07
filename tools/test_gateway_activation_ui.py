@@ -45,7 +45,7 @@ window.chrome = {webview: {postMessage({id, op, args}) {
       waiting: 0, billing: {cost_nanos: 0, unpriced_tokens: 10}};
   } else if (args.action === 'refresh_subscription') {
     window.usageLookups++;
-    result = {state: 'available', windows: {five_hour: {used: 23.5}, seven_day: {used: 92}}};
+    result = window.subscriptionFixture ?? {state: 'available', windows: {five_hour: {used: 23.5}, seven_day: {used: 92}}};
   } else if (args.action === 'model_catalog') {
     if (window.failModelCatalog) error = window.failModelCatalog;
     else result = {models: [
@@ -129,6 +129,24 @@ def test_gateway_activation():
             assert page.evaluate('window.usageLookups') == 1
             quota.get_by_role('button', name='查询 Claude 用量').click()
             page.wait_for_function('window.usageLookups === 2')
+            page.evaluate("""window.subscriptionFixture = {
+                state: 'unavailable', code: 'claude_usage_plugin_missing',
+                reason: '请在 CloudCLI 中安装 Claude Usage 插件。', windows: {}
+            }""")
+            quota.get_by_role('button', name='查询 Claude 用量').click()
+            expect(quota.get_by_role('status')).to_have_text('请在 CloudCLI 中安装 Claude Usage 插件。')
+            expect(quota.locator('[data-limit="five_hour"]')).to_be_hidden()
+            page.evaluate("""window.subscriptionFixture = {
+                state: 'available', source: 'cloudcli_plugin',
+                windows: {five_hour: {used: 36, resets_at: Math.floor(Date.now()/1000)+3600},
+                          seven_day: {used: 10, resets_at: Math.floor(Date.now()/1000)+86400}}
+            }""")
+            quota.get_by_role('button', name='查询 Claude 用量').click()
+            expect(quota.get_by_role('status', include_hidden=True)).to_be_hidden()
+            expect(quota.locator('[data-limit="five_hour"]')).to_have_text('64%')
+            expect(quota.locator('[data-limit="seven_day"]')).to_have_text('90%')
+            assert quota.get_attribute('title').count('重置于') == 2
+            page.evaluate('delete window.subscriptionFixture')
 
             review_button = page.locator('#gateway-prompt-review')
             review_button.click()

@@ -386,15 +386,31 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
 
     private func displayQuota(_ value: [String: Any], showError: Bool) {
         let windows = value["windows"] as? [String: [String: Any]] ?? [:]
+        let now = Date().timeIntervalSince1970
+        let reason = (value["reason"] as? String).map(userErrorText)
+        let state = value["state"] as? String
+        var details: [String] = []
+        if state == "stale", let sampled = (value["sampled_at"] as? NSNumber)?.doubleValue {
+            details.append("上次查询 " + formatQuotaDate(sampled))
+        }
         let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
             guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
+            let reset = (windows[name]?["resets_at"] as? NSNumber)?.doubleValue
+            if let reset, reset <= now { return nil }
             let remaining = max(0, min(100, 100-used))
-            return label + "剩余 " + Display.percent(remaining)
+            let amount = label + "剩余 " + Display.percent(remaining)
+            details.append(reset.map { amount + "，重置于 " + formatQuotaDate($0) } ?? amount)
+            return amount
         }
-        quotaAvailable = value["state"] as? String == "available"
+        if let reason { details.append(reason) }
+        quotaAvailable = state == "available" && !labels.isEmpty
         quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-        quotaButton.toolTip = (value["reason"] as? String).map(userErrorText) ?? quotaButton.title
-        if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
+        quotaButton.toolTip = details.isEmpty ? quotaButton.title : details.joined(separator: "\n")
+        if showError && !quotaAvailable { showNotice(reason ?? "用量暂不可用，请稍后重试。") }
+    }
+
+    private func formatQuotaDate(_ seconds: Double) -> String {
+        DateFormatter.localizedString(from: Date(timeIntervalSince1970: seconds), dateStyle: .short, timeStyle: .short)
     }
 
     @objc private func queryQuota() {

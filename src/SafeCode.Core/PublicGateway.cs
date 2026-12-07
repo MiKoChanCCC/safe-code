@@ -65,7 +65,9 @@ public sealed partial class SshSession
     {
         var result = await RequestGatewayAsync(new { action = "refresh_subscription" }, ct);
         var value = JsonNode.Parse(result.GetRawText())!.AsObject();
-        if ((string?)value["state"] != "available" && gatewaySubscription?["sampled_at"] != null)
+        // A rev95 gateway already supplies the authoritative plugin state and any stale value.
+        if ((string?)value["state"] != "available" && value["code"] == null && value["source"] == null &&
+            gatewaySubscription?["sampled_at"] != null)
         {
             value["state"] = "stale";
             value["windows"] = gatewaySubscription["windows"]?.DeepClone();

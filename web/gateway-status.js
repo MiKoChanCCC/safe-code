@@ -3,6 +3,13 @@
 function renderClaudeSubscription(container, subscription) {
   const state = subscription?.state;
   container.dataset.state = state ?? 'unavailable';
+  const needsPlugin = ['claude_usage_plugin_missing', 'claude_usage_plugin_disabled'].includes(subscription?.code);
+  const note = container.querySelector('.quota-note');
+  const reason = subscription?.reason ? userErrorText(subscription.reason) : '';
+  if (note) {
+    note.hidden = !needsPlugin;
+    note.textContent = needsPlugin ? reason : '';
+  }
   const details = [];
   for (const [name, label] of [['five_hour', '5 小时'], ['seven_day', '7 天']]) {
     const usage = subscription?.windows?.[name];
@@ -18,9 +25,10 @@ function renderClaudeSubscription(container, subscription) {
     const at = reset ? new Date(reset * 1000).toLocaleString('zh-CN', {hour12: false}) : '';
     details.push(label + '剩余 ' + display + (at ? '，重置于 ' + at : ''));
   }
-  container.title = details.length
-    ? (state === 'stale' ? '上次读取 · ' : '') + details.join(' · ')
-    : '点击刷新查询网关所用 Claude 账户的订阅用量';
+  const lastRead = state === 'stale' && Number.isFinite(subscription?.sampled_at)
+    ? '上次查询 ' + new Date(subscription.sampled_at * 1000).toLocaleString('zh-CN', {hour12: false}) : '';
+  container.title = [lastRead, ...details, reason].filter(Boolean).join(' · ')
+    || '点击刷新查询网关所用 Claude 账户的订阅用量';
 }
 
 function bindClaudeUsageRefresh(container, lookup, accept) {
