@@ -251,6 +251,7 @@
         <div class="key-policy-fields">
           <label><span id="model-policy-label">模型管理</span><select id="model-policy" aria-labelledby="model-policy-label"><option value="all">全部模型（网关提供）</option><option value="selected">仅允许所选模型</option></select></label>
           <label><span id="expiry-policy-label">失效时间</span><select id="expiry-policy" aria-labelledby="expiry-policy-label"><option value="never">永不过期</option><option value="scheduled">指定时间</option></select></label>
+          <label id="backend-field" hidden><span id="backend-policy-label">对话后端</span><select id="backend-policy" aria-labelledby="backend-policy-label"><option value="">跟随网关默认</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select><small>忠实代理把工具交回 Desktop 本机执行；切换后新对话生效。</small></label>
         </div>
         <div id="model-picker" hidden>
           <div class="model-picker-status"><p id="model-status" class="muted" role="status"></p><button id="reload-models" type="button" hidden>重试</button></div>

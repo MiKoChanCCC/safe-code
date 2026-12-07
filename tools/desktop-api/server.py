@@ -852,8 +852,11 @@ class PublicServer(ThreadingHTTPServer):
                 if device:
                     folder = self.account_folder(digest, platform, device['id'], device.get('workspace_machine'))
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
-                                           'pairedDevice':device}, review_prompt=self.review_prompt)
+                config = {**self.config, 'instance':digest[:32], 'clientPlatform':platform, 'pairedDevice':device}
+                key_backend = self.registry.backend_policy(digest)
+                if key_backend in ('cloudcli', 'faithful'):
+                    config['desktop_backend'] = key_backend
+                m = PublicManager(folder, config, review_prompt=self.review_prompt)
                 m.answer_translator = self.review_prompt.answer_translator
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
@@ -1131,6 +1134,7 @@ class PublicServer(ThreadingHTTPServer):
                       'activation_required':False,
                       'extra_key_notice':premium_notice() if any(key['enabled'] for key in keys) else None,
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
+                      'backend_selection_supported': True,
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'device_service_problem': device_service_problem(self.config),
@@ -1177,6 +1181,11 @@ class PublicServer(ThreadingHTTPServer):
                         raise ValueError('请至少选择一个允许使用的模型。')
                     models = json.dumps(list(dict.fromkeys(models)), separators=(',', ':'))
                 settings['allowed_models'] = models
+            if 'backend' in request:
+                backend = request['backend']
+                if backend is not None and backend not in ('cloudcli', 'faithful'):
+                    raise ValueError('请选择有效的对话后端。')
+                settings['backend'] = backend
             if 'project_bindings' in request:
                 submitted = request['project_bindings']
                 if not isinstance(submitted, list) or len(submitted) > 16:
@@ -1220,6 +1229,11 @@ class PublicServer(ThreadingHTTPServer):
             return {'models':self.registry.usage(key_id), 'recent':self.registry.recent_requests(key_id)}
         if operation=='update':
             self.registry.update(key_id,note.strip(),rpm,**settings)
+            if 'backend' in settings:
+                # The cached per-key Manager baked in the old backend; rebuild it.
+                with self.lock:
+                    for identity in [i for i in self.accounts if i.startswith(key_id+'-')]:
+                        self.accounts.pop(identity).close()
         elif operation == 'unbind':
             expected = request.get('deviceId')
             if not isinstance(expected, str) or not expected:

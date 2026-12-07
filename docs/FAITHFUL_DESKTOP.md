@@ -27,6 +27,10 @@
 - 公网网关（`server.py`）：仍按现有流程安装和签发 Key；`desktop_backend` 随配置传入 per-key Manager。CloudCLI 相关管理接口（历史同步等）在 CloudCLI 已配置时保持可用。
 - 未设置该键时行为完全不变（CloudCLI 模式或旧直启分支）。
 
+### 两种后端共存与每 Key 选择
+
+公网网关上两种后端可同时服务不同 Key：密钥管理（创建/编辑密钥）新增「对话后端」选项——跟随网关默认 / CloudCLI 任务转发 / 忠实代理。选择随 Key 保存（`keys.backend`），构造该 Key 的会话管理器时覆盖网关默认；编辑后端后已缓存的会话管理器会重建，新对话生效。未选择（null）的 Key 跟随网关 `desktop_backend` 默认。回环桥接（单用户）仍用网关级配置键。旧网关未报告 `backend_selection_supported` 时客户端隐藏该选项。
+
 ## 请求链路
 
 ```

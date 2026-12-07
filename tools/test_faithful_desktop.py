@@ -30,6 +30,8 @@ sys.modules['gateway'] = g
 spec.loader.exec_module(g)
 sys.path.insert(0, str(REMOTE))
 import faithful_desktop as fd  # noqa: E402
+sys.path.insert(0, str(Path(__file__).parents[1] / 'tools/desktop-api'))
+import management as mgmt  # noqa: E402
 
 SID = '4e5d3881-a9b9-49cf-9d74-dbc5d44ac788'
 
@@ -339,6 +341,39 @@ class FaithfulTests(unittest.TestCase):
             text = ''.join(event['delta']['text'] for event in events
                            if event['type'] == 'content_block_delta' and event['delta'].get('type') == 'text_delta')
             self.assertEqual(text, 'ECHO:hello')
+
+
+class BackendSelectionTests(unittest.TestCase):
+    """两种后端共存：网关默认＋每 Key 覆盖。"""
+
+    def test_manager_backend_flag_dispatch(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            with patch.object(g.Path, 'home', return_value=Path(temp)):
+                base = {'token': 'local', 'instance': 'instance', 'cloudcli': None}
+                faithful = g.Manager(temp, {**base, 'desktop_backend': 'faithful'})
+                self.addCleanup(faithful.close)
+                self.assertIsNotNone(faithful.faithful)
+                cloudcli = g.Manager(temp, {**base, 'desktop_backend': 'cloudcli'})
+                self.addCleanup(cloudcli.close)
+                self.assertIsNone(cloudcli.faithful)
+                default = g.Manager(temp, dict(base))
+                self.addCleanup(default.close)
+                self.assertIsNone(default.faithful)
+
+    def test_registry_backend_roundtrip(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            (root / 'keys').mkdir()
+            registry = mgmt.KeyRegistry(root)
+            key_id = 'a' * 64
+            registry.issue(key_id, 'laptop', 0, backend='faithful')
+            self.assertEqual(registry.backend_policy(key_id), 'faithful')
+            registry.update(key_id, 'laptop', 0, backend='cloudcli')
+            self.assertEqual(registry.backend_policy(key_id), 'cloudcli')
+            self.assertEqual(registry.list()[0]['backend'], 'cloudcli')
+            registry.update(key_id, 'laptop', 0, backend=None)
+            self.assertIsNone(registry.backend_policy(key_id))
+            self.assertIsNone(registry.list()[0]['backend'])
 
 
 if __name__ == '__main__':
