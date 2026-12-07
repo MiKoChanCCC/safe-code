@@ -3108,6 +3108,9 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS request_operations (identity TEXT PRIMARY KEY, '
                        'operation TEXT NOT NULL, pending INTEGER NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS request_operations_pending ON request_operations(operation) WHERE pending=1')
+            db.execute('CREATE TABLE IF NOT EXISTS interrupted_continuations (scope TEXT PRIMARY KEY, '
+                       'request TEXT NOT NULL, session TEXT NOT NULL, '
+                       'history TEXT NOT NULL, fingerprint TEXT NOT NULL, dispatched INTEGER NOT NULL, ended INTEGER NOT NULL)')
             # A receipt identifies an issued card. It never authorizes a tool decision.
             db.execute('CREATE TABLE IF NOT EXISTS question_receipts (scope TEXT PRIMARY KEY, history TEXT NOT NULL, '
                        'card TEXT NOT NULL, session TEXT NOT NULL, model TEXT NOT NULL, project TEXT NOT NULL, '
@@ -4816,6 +4819,7 @@ class CloudCliBackend:
         if namespace.rpartition(':')[2]:
             # A Desktop thread has one live tip. Keep old receipts for duplicate detection.
             db.execute('DELETE FROM sessions WHERE scope=? AND session<>?', (namespace, session))
+            db.execute('DELETE FROM interrupted_continuations WHERE scope=?', (namespace,))
         now = time.time()
         db.execute('DELETE FROM sessions WHERE scope=? AND (history=? OR session=?)', (namespace, previous_history, session))
         db.executemany('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?)',
@@ -4823,6 +4827,35 @@ class CloudCliBackend:
         if (project != self.config['projectPath'] or
                 workspace is not None and (self.device or 'projectWorkspaces' in (self.config['hostControl'] or {}))):
             db.execute('INSERT OR REPLACE INTO session_projects VALUES (?, ?, ?, ?)', (session, project, workspace, now))
+
+    def defer_interrupted_continuation(self, namespace, request, session, history, fingerprint, dispatched, ended):
+        # A provider outage can prevent verification while the response is failing.
+        # Keep the confirmed checkpoint and the original request's replay guard.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT OR REPLACE INTO interrupted_continuations SELECT ?,?,?,?,?,?,? '
+                       'WHERE EXISTS (SELECT 1 FROM sessions WHERE scope=? AND session=?) '
+                       'AND EXISTS (SELECT 1 FROM requests JOIN request_operations USING (identity) '
+                       'WHERE identity=? AND scope=? AND reply IS NULL AND pending=1)',
+                       (namespace, request, session, history, fingerprint, dispatched, ended,
+                        namespace, session, request, namespace))
+
+    def verify_interrupted_continuation(self, db, namespace, session, history):
+        receipt = db.execute('SELECT c.history,c.fingerprint,c.dispatched,c.ended '
+                             'FROM interrupted_continuations c '
+                             'JOIN requests r ON r.identity=c.request AND r.scope=c.scope '
+                             'JOIN request_operations o ON o.identity=r.identity '
+                             'WHERE c.scope=? AND c.session=? AND o.pending=1 AND r.reply IS NULL',
+                             (namespace, session)).fetchone()
+        if receipt is None:
+            return False
+        checkpoint, fingerprint, dispatched, ended = receipt
+        if checkpoint not in history_prefixes(history):
+            return False
+        self.require_idle_branch_source(session)
+        if self.resolve_turn_anchor(session, fingerprint, dispatched, ended) is None:
+            raise CloudCliHistoryMismatch('暂时无法核实原 CloudCLI 会话的中断位置，请先在网页查看上一轮，再回到原会话重试。',
+                                          409, route_reason='previous_unconfirmed')
+        return True
 
     @staticmethod
     def confirmed_partial_history(db, namespace, partial_history):
@@ -4981,6 +5014,8 @@ class CloudCliBackend:
             if bindings:
                 if len(bindings) == 1:
                     binding = bindings[0]
+                    if partial_history and self.verify_interrupted_continuation(db, namespace, binding[0], partial_history):
+                        return binding, None
                     target = db.execute('SELECT anchor FROM edit_turns WHERE scope=? AND session=? AND prefix=? '
                                         'AND position=?', (namespace, binding[0], prefix, position)).fetchone()
                     anchor = target[0] if target else None
@@ -6084,6 +6119,14 @@ class CloudCliBackend:
                         db.execute('DELETE FROM request_operations WHERE identity=?', (identity,))
                 elif not (isinstance(error, (CloudCliError, ConnectionAbortedError))
                           and self.save_interrupted_turn(messages, namespace, progress, before, project, workspace)):
+                    session = payload.get('sessionId')
+                    if (scope and session and progress.session in (None, session) and progress.edit_anchor is None
+                            and progress.forwarded_text and progress.dispatch_ms is not None
+                            and isinstance(error, (CloudCliError, ConnectionAbortedError))):
+                        self.defer_interrupted_continuation(
+                            namespace, identity, session, history_signature(messages, 'cloudcli'),
+                            hashlib.sha256(progress.forwarded_text.encode()).hexdigest(),
+                            progress.dispatch_ms, int(time.time()*1000))
                     self.invalidate_edit(namespace, payload.get('sessionId'), progress)
                 raise
 

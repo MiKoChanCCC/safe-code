@@ -2122,6 +2122,40 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('Continued after interruption.', response['content'][0]['text'])
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
 
+    def test_original_session_resumes_after_cloudcli_history_was_unavailable(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.track_history = True
+        first = conversation('First confirmed task.')
+        status, reply = self.request(first)
+        self.assertEqual(status, 200)
+        history = [*first['messages'], {'role': 'assistant', 'content': reply['content']}]
+        broken = conversation('unused', stream=True,
+                              messages=[*history, {'role': 'user', 'content': 'Interrupted task.'}])
+        self.cloud.reply = (200, [{'type': 'session-id', 'sessionId': CLOUD_SESSION},
+                                  {'kind': 'stream_delta', 'content': 'Partial reply.'}])
+        backend = self.manager.cloudcli
+        with patch.object(backend, 'history_users', side_effect=gateway.CloudCliError('CloudCLI 正在重启。')):
+            status, events = self.request(broken)
+        self.assertEqual(status, 200)
+        self.assertEqual(events[-1]['type'], 'error')
+        self.assertEqual(self.request(broken)[0], 409)
+        continuation = conversation('unused', messages=[
+            *broken['messages'], {'role': 'assistant', 'content': 'Partial reply.'},
+            {'role': 'user', 'content': 'Continue from the saved progress.'}])
+        with patch.object(backend, 'running_sessions', return_value=[{'sessionId': CLOUD_SESSION}]):
+            self.assertEqual(self.request(continuation)[0], 409)
+        with patch.object(backend, 'resolve_turn_anchor', return_value=None):
+            self.assertEqual(self.request(continuation)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 2)
+
+        self.cloud.reply = (200, cloud_turn('Continued in the original session.'))
+        status, response = self.request(continuation)
+        self.assertEqual(status, 200, response)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], 'Continue from the saved progress.')
+        self.assertEqual(self.request(broken)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 3)
+
     def test_upstream_error_is_not_treated_as_assistant_text(self):
         events = cloud_turn('API Error: 400 private provider detail')
         next(event for event in events if event.get('role') == 'assistant')['isApiErrorMessage'] = True
