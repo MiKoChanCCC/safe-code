@@ -1122,14 +1122,22 @@ class PublicServer(ThreadingHTTPServer):
             value = request.get('backend')
             if value not in (None, '', 'cloudcli', 'faithful'):
                 raise ValueError('请选择有效的网关默认对话后端。')
+            prompt = request.get('system_prompt')
+            if prompt not in (None, '', 'append', 'replace'):
+                raise ValueError('请选择有效的系统提示注入方式。')
             path = self.root/'config.json'
             config = json.loads(path.read_text()) if path.exists() else {}
             if value:
                 config['desktop_backend'] = value
             else:
                 config.pop('desktop_backend', None)
+            if prompt == 'replace':
+                config['faithfulSystemPrompt'] = 'replace'
+            else:
+                config.pop('faithfulSystemPrompt', None)
             atomic_write(path, json.dumps(config))
-            return {'desktop_backend': value or None, 'restart_required': True}
+            return {'desktop_backend': value or None, 'faithful_system_prompt': prompt or None,
+                    'restart_required': True}
         if operation == 'settings':
             bind, port = self.server_address[:2]
             address = ipaddress.ip_address(bind)
@@ -1154,6 +1162,7 @@ class PublicServer(ThreadingHTTPServer):
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
                       'backend_selection_supported': True,
                       'desktop_backend': self.config.get('desktop_backend'),
+                      'faithful_system_prompt': self.config.get('faithfulSystemPrompt'),
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'device_service_problem': device_service_problem(self.config),

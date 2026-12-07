@@ -991,6 +991,7 @@ function mountGatewayDashboard(root, route) {
   };
   byId('gateway-backend').onclick = () => {
     byId('backend-value').value = snapshot.desktop_backend ?? '';
+    byId('backend-prompt-replace').checked = snapshot.faithful_system_prompt === 'replace';
     notice('backend-status', '');
     byId('backend-dialog').showModal();
   };
@@ -1004,7 +1005,8 @@ function mountGatewayDashboard(root, route) {
     notice('backend-status', '正在保存…');
     try {
       await refreshTask;
-      await manage('set_desktop_backend', {backend: select.value || null});
+      await manage('set_desktop_backend', {backend: select.value || null,
+        system_prompt: byId('backend-prompt-replace').checked ? 'replace' : null});
       notice('backend-status', '已保存，重启网关服务后生效。');
       await refresh(false);
     } catch (error) {

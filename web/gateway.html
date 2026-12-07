@@ -211,6 +211,7 @@
       <header class="dialog-heading"><h2 id="backend-title">默认对话后端</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
       <div class="dialog-content">
         <label>网关默认后端<select id="backend-value"><option value="">未设置（有 CloudCLI 配置时用 CloudCLI）</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select></label>
+        <label class="prompt-review-switch"><span>整体替换系统提示<small>更高还原度，但上游指纹风险更高；默认追加保留 CLI 原生身份。</small></span><input id="backend-prompt-replace" type="checkbox" role="switch"></label>
         <p class="muted">未单独选择后端的 Key 跟随此默认。保存后需重启网关服务生效；干净 VPS 设为忠实代理后可免 CloudCLI 手动配置公网。</p>
         <p id="backend-status" class="notice" role="status"></p>
       </div>
