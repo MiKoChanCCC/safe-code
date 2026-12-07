@@ -392,6 +392,9 @@ class FaithfulBackend:
         self.turns = {}
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(int(config.get('faithfulSlots', 2)))
+        self.open_live_usage = None
+        self.attach_live_usage = None
+        self.requires_budget_abort = None
         self.caps = None
         self.caps_lock = threading.Lock()
         self._catalog = None
@@ -709,7 +712,10 @@ class FaithfulBackend:
         if conversation.session_id:
             args += ['--resume', conversation.session_id]
         if system:
-            args += ['--system-prompt', system] if caps['systemPrompt'] else ['--append-system-prompt', system]
+            # Default append keeps the CLI's native identity prompt (lower upstream
+            # fingerprint risk); full replacement is opt-in for maximum fidelity.
+            replace = self.config.get('faithfulSystemPrompt') == 'replace' and caps['systemPrompt']
+            args += ['--system-prompt', system] if replace else ['--append-system-prompt', system]
         env = {k: v for k, v in os.environ.items() if not k.startswith(('SSH_', 'SSH2_', 'SUDO_'))}
         env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(data['max_tokens'])
         if turn.tools:
@@ -754,6 +760,11 @@ class FaithfulBackend:
     def _drive(self, manager, conversation, turn, data, stream, requested_model):
         turn.stream = dg.StreamMessage()
         deadline = time.monotonic() + TURN_TIMEOUT
+        dispatch_ms = int(time.time() * 1000)
+        meter = self.open_live_usage() if self.open_live_usage is not None else None
+        if meter is not None and self.attach_live_usage is not None:
+            self.attach_live_usage(meter)
+        last_poll = 0.0
         batch_deadline = None
         truncated = False
         native_error = None
@@ -763,7 +774,17 @@ class FaithfulBackend:
         while True:
             if stream is not None and stream.send_events and stream.disconnected():
                 raise ConnectionAbortedError('桌面客户端已断开，本轮忠实代理已停止。')
-            remaining = min(deadline, batch_deadline or deadline) - time.monotonic()
+            now = time.monotonic()
+            if now - last_poll >= 2:
+                last_poll = now
+                if meter is not None:
+                    if conversation.session_id:
+                        meter.bind_native(conversation.session_id)
+                    if meter.poll(conversation.session_id, dispatch_ms):
+                        raise dg.GatewayError('余额不足。', 402)
+                elif self.requires_budget_abort is not None and self.requires_budget_abort():
+                    raise dg.GatewayError('余额不足。', 402)
+            remaining = min(deadline, batch_deadline or deadline) - now
             if remaining <= 0:
                 if batch_deadline is not None:
                     raise dg.GatewayError('VPS 上的 Claude Code 未完整返回本批工具调用。', 502)

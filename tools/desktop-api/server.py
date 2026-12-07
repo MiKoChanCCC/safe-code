@@ -861,21 +861,24 @@ class PublicServer(ThreadingHTTPServer):
                                   require_cloudcli=config.get('desktop_backend') != 'faithful')
                 m.answer_translator = self.review_prompt.answer_translator
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
+                def attach_usage(meter):
+                    meters = getattr(m.accounting, 'live_usage', None)
+                    if meters is not None and meter not in meters:
+                        meters.append(meter)
+
+                def open_usage():
+                    if not hasattr(m.accounting, 'live_usage'):
+                        return None
+                    meter = RealtimeUsage(self.registry, digest, Path.home())
+                    attach_usage(meter)
+                    return meter
+
+                if m.faithful:
+                    m.faithful.open_live_usage = open_usage
+                    m.faithful.attach_live_usage = attach_usage
+                    m.faithful.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
                 if m.cloudcli:
                     m.cloudcli.parallel = True
-
-                    def attach_usage(meter):
-                        meters = getattr(m.accounting, 'live_usage', None)
-                        if meters is not None and meter not in meters:
-                            meters.append(meter)
-
-                    def open_usage():
-                        if not hasattr(m.accounting, 'live_usage'):
-                            return None
-                        meter = RealtimeUsage(self.registry, digest, Path.home())
-                        attach_usage(meter)
-                        return meter
-
                     m.cloudcli.open_live_usage = open_usage
                     m.cloudcli.attach_live_usage = attach_usage
                     m.cloudcli.requires_budget_abort = lambda: self.registry.admission_balance(digest)[0]
@@ -1026,7 +1029,8 @@ class PublicServer(ThreadingHTTPServer):
     def manage(self, request):
         operation = request.get('action')
         if operation == 'public_status':
-            status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
+            status = {'enabled': self.public_enabled,
+                      'backend': 'faithful' if self.faithful_default else ('cloudcli' if self.config['cloudcli'] else 'unconfigured'),
                       'gatewayRevision': GATEWAY_REVISION,
                       'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
             if status['enabled'] and request.get('runtime') is True:
@@ -1038,7 +1042,7 @@ class PublicServer(ThreadingHTTPServer):
         if operation == 'enable_public':
             if request.get('accepted') is not True:
                 raise ValueError(PUBLIC_DISABLED_MESSAGE)
-            if self.config['cloudcli'] is None:
+            if self.config['cloudcli'] is None and not self.faithful_default:
                 raise ValueError(CLOUDCLI_REQUIRED)
             (self.root/PUBLIC_ENABLED).touch(mode=0o600, exist_ok=True)
             return self.manage({'action': 'public_status'})
@@ -1114,6 +1118,18 @@ class PublicServer(ThreadingHTTPServer):
             origin = validate_origin(request.get('origin'))
             atomic_write(self.root/PUBLIC_ORIGIN, origin)
             return self.manage({'action': 'settings'})
+        if operation == 'set_desktop_backend':
+            value = request.get('backend')
+            if value not in (None, '', 'cloudcli', 'faithful'):
+                raise ValueError('请选择有效的网关默认对话后端。')
+            path = self.root/'config.json'
+            config = json.loads(path.read_text()) if path.exists() else {}
+            if value:
+                config['desktop_backend'] = value
+            else:
+                config.pop('desktop_backend', None)
+            atomic_write(path, json.dumps(config))
+            return {'desktop_backend': value or None, 'restart_required': True}
         if operation == 'settings':
             bind, port = self.server_address[:2]
             address = ipaddress.ip_address(bind)
@@ -1137,6 +1153,7 @@ class PublicServer(ThreadingHTTPServer):
                       'extra_key_notice':premium_notice() if any(key['enabled'] for key in keys) else None,
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
                       'backend_selection_supported': True,
+                      'desktop_backend': self.config.get('desktop_backend'),
                       'project_bindings_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'desktop_policy_supported': bool((self.config['cloudcli'] or {}).get('desktopQuestions')),
                       'device_service_problem': device_service_problem(self.config),

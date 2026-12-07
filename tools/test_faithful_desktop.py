@@ -206,7 +206,7 @@ class FaithfulTests(unittest.TestCase):
         self.assertNotIn('--resume', logs[0])
         self.assertIn('--resume', logs[1])
         self.assertEqual(logs[1][logs[1].index('--resume') + 1], 'sess_fake_0001')
-        self.assertIn('--system-prompt', logs[0])
+        self.assertIn('--append-system-prompt', logs[0])
         self.assertIn('--tools', logs[0])
         self.assertEqual(logs[0][logs[0].index('--tools') + 1], '')
 
@@ -304,6 +304,20 @@ class FaithfulTests(unittest.TestCase):
         self.manager.review_prompt = None
         again = self.run_request(request([{'role': 'user', 'content': 'third'}]))
         self.assertEqual(again['content'], [{'type': 'text', 'text': 'ECHO:third'}])
+
+    def test_system_prompt_append_default_and_replace_optin(self):
+        self.run_request(request(system='You are a helpful desktop assistant.'))
+        self.assertIn('--append-system-prompt', self.argv_log()[0])
+        self.assertNotIn('--system-prompt', self.argv_log()[0])
+        self.backend.config['faithfulSystemPrompt'] = 'replace'
+        self.run_request(request([{'role': 'user', 'content': 'second'}], system='You are a helpful desktop assistant.'))
+        self.assertIn('--system-prompt', self.argv_log()[1])
+
+    def test_midturn_budget_abort(self):
+        self.backend.requires_budget_abort = lambda: True
+        with self.assertRaises(g.GatewayError) as caught:
+            self.run_request(request())
+        self.assertEqual(caught.exception.status, 402)
 
     def test_http_count_tokens_models_and_stream(self):
         catalog = {'data': [{'id': 'claude-opus-5-5', 'type': 'model', 'display_name': 'Opus'}],

@@ -158,6 +158,14 @@ function mountGatewayDashboard(root, route) {
     concurrencyButton.disabled = !snapshot.concurrency_text;
     concurrencyButton.textContent = '处理槽位 ' + slotLabel(snapshot);
     concurrencyButton.title = concurrencyButton.disabled ? '更新 VPS 网关后可调整处理槽位' : '';
+    const backendButton = byId('gateway-backend');
+    const backendSupported = snapshot.backend_selection_supported === true;
+    backendButton.disabled = !backendSupported;
+    backendButton.title = backendSupported ? '' : '更新 VPS 网关后可配置默认后端';
+    const backendState = byId('gateway-backend-state');
+    backendState.hidden = !backendSupported;
+    backendState.textContent = snapshot.desktop_backend === 'faithful' ? '忠实'
+      : snapshot.desktop_backend === 'cloudcli' ? 'CloudCLI' : '未设置';
     byId('metric-keys').textContent = fmt(keys.filter(key => keyState(key) === 'enabled').length);
     byId('metric-keys-detail').textContent = '共 ' + fmt(keys.length) + ' 把密钥';
     byId('metric-requests-label').textContent = stats ? '近 24 小时请求' : '累计请求';
@@ -979,6 +987,31 @@ function mountGatewayDashboard(root, route) {
     } finally {
       operationPending = false;
       button.disabled = input.disabled = false;
+    }
+  };
+  byId('gateway-backend').onclick = () => {
+    byId('backend-value').value = snapshot.desktop_backend ?? '';
+    notice('backend-status', '');
+    byId('backend-dialog').showModal();
+  };
+  byId('backend-form').onsubmit = async event => {
+    event.preventDefault();
+    const select = byId('backend-value');
+    const button = byId('save-backend');
+    if (operationPending) return;
+    operationPending = true;
+    button.disabled = select.disabled = true;
+    notice('backend-status', '正在保存…');
+    try {
+      await refreshTask;
+      await manage('set_desktop_backend', {backend: select.value || null});
+      notice('backend-status', '已保存，重启网关服务后生效。');
+      await refresh(false);
+    } catch (error) {
+      notice('backend-status', error.message, true);
+    } finally {
+      operationPending = false;
+      button.disabled = select.disabled = false;
     }
   };
   function resetKeyPage() {
