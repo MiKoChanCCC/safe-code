@@ -41,7 +41,7 @@ Claude Desktop ──Messages──▶ SafeCode 本机转发 ──HTTPS──�
       │    -p --input-format stream-json --output-format stream-json
       │    --verbose --include-partial-messages --permission-mode dontAsk
       │    --tools '' --strict-mcp-config --permission-prompts none
-      │    --system-prompt <Desktop 系统提示>（旧版 CLI 回退 --append-system-prompt）
+      │    --append-system-prompt <Desktop 系统提示>（默认；faithfulSystemPrompt=replace 且 CLI 支持时改用 --system-prompt）
       │    --allowedTools mcp__desktop --mcp-config <desktop_tool_bridge.py>
       │    [--resume <会话>] [--effort <档位>] [--model <ID>]
       ├─ 工具调用：CLI 经 MCP 桥接调用 Desktop 工具
@@ -61,15 +61,17 @@ Claude Desktop ──Messages──▶ SafeCode 本机转发 ──HTTPS──�
 - 桥接进程只连接网关本机 socket（生产为 Unix socket），按一次性 turn token 绑定；不持有凭据。
 - 进程环境剥离 `SSH_*`/`SUDO_*`；停放超过 30 分钟或空闲超时的会话被清理。
 - 并发槽位默认 2（`faithfulSlots` 可配），公网层的 Key 限额、余额、排队与用量统计照常生效。
+- 中途余额熔断：忠实轮次每 2 秒检查余额（live meter 或 `requires_budget_abort`），耗尽即 402 中止本轮，与旧链路语义对齐。
+- 实时用量：忠实轮次挂 RealtimeUsage meter，按 CLI 会话 UUID 直接绑定 transcript（`bind_native`，不依赖 CloudCLI auth.db），订阅窗口实时读数与旧链路一致。
+- 系统提示默认 `--append-system-prompt`（保留 CLI 原生身份提示，降低上游指纹风险）；`faithfulSystemPrompt: "replace"` 可显式切换为整体替换以追求最大还原度。
 
 ## 已知限制（v1）
 
-- 启用开关目前只通过网关 `config.json`；客户端「网关设置」UI 开关为后续工作。
-- 服务端闸1（会话构造）与闸2（设备配对）已拆除：干净 VPS 只要网关默认 `desktop_backend: "faithful"`，即可不装 CloudCLI 手动配置公网、签发 Key 与设备配对。每 Key 选 faithful 同样不需要 CloudCLI；但选 cloudcli 的 Key 仍要求 CloudCLI 配置在场（否则 503）。干净 VPS 上若网关默认不是 faithful，公网仍不可用（devices/issue 守卫）。
-- 客户端「启用」流程（闸3）仍检查/安装 CloudCLI，为独立后续任务；干净 VPS 目前需手动配置公网而非走客户端一键启用。
+- 网关默认后端已有客户端 UI 开关（「默认后端」对话框，`set_desktop_backend`），保存后重启网关生效；每 Key 选择见密钥管理「对话后端」。
+- 服务端闸1（会话构造）/闸2（设备配对）/闸3 的 `enable_public` 均已拆除 CloudCLI 前置：干净 VPS 只要网关默认 `desktop_backend: "faithful"`，即可不装 CloudCLI 手动配置公网、签发 Key、设备配对与启用。每 Key 选 faithful 同样不需要 CloudCLI；选 cloudcli 的 Key 仍要求 CloudCLI 配置在场（否则 503）。干净 VPS 上若网关默认不是 faithful，公网仍不可用。客户端 `cloud.open`/`cloud.expose`/`cloud.login` 仍正确要求 CloudCLI（它们是 CloudCLI 专属功能）。
 - `tool_choice` 强制指定工具、自定义采样参数与停止序列仍按原桥接约束拒绝。
 - CLI 不支持完全关闭思考模式的单次请求语义（沿用原约束）。
-- 需要 Linux 实机验证真实 Claude Code 的 `--system-prompt`、`_meta` toolUseId 与流式行为；当前自动化测试使用仿真 CLI 覆盖协议链路。
+- 需要 Linux 实机验证真实 Claude Code 的 `--append-system-prompt`/`--system-prompt`、`_meta` toolUseId 与流式行为；当前自动化测试使用仿真 CLI 覆盖协议链路。旧 CloudCLI 回归套件依赖 Linux（geteuid/pwd/websocket），本机 Windows 与未启动的 Docker 无法运行，待 Linux/CI 补跑。
 
 ## 测试
 
