@@ -927,6 +927,7 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent, 'account', return_value={'username': 'fixture'}),
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
+              patch.object(agent, 'managed_service') as managed,
               patch.object(agent, 'protect_gateway_programs'),
               patch.object(agent.os, 'access', return_value=True),
               patch.object(agent.os, 'chown'),
@@ -951,11 +952,50 @@ if sys.stdin.buffer.read(1) == b'\r':
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
             (self.root/'legacy-key-data').write_text('fixture')
-            cloud_unit.touch()
+            stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+            self.assertNotIn('MemoryMax=', stock)
+            cloud_unit.write_text(stock.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n'))
+            runner.reset_mock()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
+            self.assertEqual(cloud_unit.read_text(), stock)
+            managed.assert_called_once()
+            runner.assert_any_call(['systemctl','daemon-reload'], timeout=15)
+            self.assertFalse(any(c.args[0] == ['systemctl','restart',cloud_unit.name] for c in runner.call_args_list))
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
             self.assertEqual((app/'server.py').read_bytes(), versioned)
             self.assertTrue(unit.is_file())
+
+    def test_cloudcli_memory_migration_preserves_custom_limits_and_rolls_back_on_reload_failure(self):
+        with (patch.object(agent, 'CLOUD_UNIT', self.root/'safe-code-cloudcli.service'),
+              patch.object(agent, 'managed_service'), patch.object(agent, 'run') as runner):
+            unit = agent.CLOUD_UNIT
+            entry = SimpleNamespace(pw_name='fixture', pw_dir='/home/fixture')
+            stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+            public = stock.replace('Environment=HOST=127.0.0.1\n', 'Environment=HOST=0.0.0.0\n')
+            legacy = public.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n')
+            custom = legacy.replace('MemoryMax=1G', 'MemoryMax=2G')
+            override = unit.with_name(unit.name+'.d')/'50-admin-memory.conf'
+            override.parent.mkdir()
+            override.write_text('[Service]\nMemoryMax=2G\n')
+            unit.write_text(custom)
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), custom)
+            runner.assert_not_called()
+
+            unit.write_text(legacy)
+            runner.side_effect = [RuntimeError('reload failed'), SimpleNamespace(returncode=0)]
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), legacy)
+            self.assertEqual(runner.call_args_list, [call(['systemctl','daemon-reload'], timeout=15),
+                                                    call(['systemctl','daemon-reload'], check=False, timeout=15)])
+
+            runner.side_effect = None
+            runner.reset_mock()
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), public)
+            self.assertEqual(override.read_text(), '[Service]\nMemoryMax=2G\n')
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            runner.assert_called_once_with(['systemctl','daemon-reload'], timeout=15)
 
     def test_repair_uses_ssh_agent_instead_of_gateway_admin_socket(self):
         app = self.root/'desktop-api'

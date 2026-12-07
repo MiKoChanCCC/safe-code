@@ -42,6 +42,8 @@ def deployment_error_text(error):
 LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
 CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git'
 CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
+CLOUDCLI_ENTRYPOINT=Path('node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+CLOUDCLI_LEGACY_MEMORY_LIMIT='\nMemoryMax=1G\n'
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
@@ -1222,13 +1224,73 @@ def install_cloud_usage_plugin(node_root):
         log('Claude Usage 插件自动安装未完成。CloudCLI 启动后可在「设置 → 插件」手动安装。')
 
 
+def cloudcli_service_definition(user, workspace):
+    cli = API_DIRECTORY.parent/'cloudcli'/CLOUDCLI_ENTRYPOINT
+    return f'''[Unit]
+Description=Safe Code CloudCLI
+After=network-online.target
+[Service]
+Type=simple
+User={user}
+WorkingDirectory={workspace}
+Environment=HOME={workspace}
+Environment=HOST=127.0.0.1
+Environment=SERVER_PORT=3001
+Environment=DATABASE_PATH={workspace}/.local/state/safe-code-cloud/auth.db
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=384
+Environment=CLAUDE_CLI_PATH={workspace}/.local/bin/claude
+Environment=PATH={NODE_ROOT}/bin:{workspace}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={NODE_ROOT}/bin/node {cli}
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={workspace} /mnt/safe-code
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+def migrate_default_cloudcli_memory_limit(entry):
+    unit = CLOUD_UNIT
+    if unit.is_symlink() or not unit.is_file():
+        return
+    try:
+        original = unit.read_text()
+        updated = original.replace(CLOUDCLI_LEGACY_MEMORY_LIMIT, '\n', 1)
+        if updated == original:
+            return
+        stock = cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+        stock_public = stock.replace('Environment=HOST=127.0.0.1\n', 'Environment=HOST=0.0.0.0\n', 1)
+        # Only remove the value shipped in an unmodified base unit. Drop-ins
+        # remain authoritative, including any administrator-defined limits.
+        if updated not in (stock, stock_public):
+            return
+        cli = API_DIRECTORY.parent/'cloudcli'/CLOUDCLI_ENTRYPOINT
+        managed_service(unit, Path(entry.pw_dir), entry.pw_name, f'{NODE_ROOT}/bin/node {cli}')
+        mode = unit.stat().st_mode & 0o777
+        write(unit, updated, mode)
+        try:
+            run(['systemctl','daemon-reload'],timeout=15)
+        except (OSError,RuntimeError,subprocess.TimeoutExpired):
+            write(unit, original, mode)
+            run(['systemctl','daemon-reload'],check=False,timeout=15)
+            raise
+    except (OSError,RuntimeError,UnicodeError,subprocess.TimeoutExpired):
+        log('CloudCLI 的旧版默认内存上限未能更新，请检查服务设置。')
+        return
+    log('已移除 Safe Code 旧版设置的 CloudCLI 默认内存上限。')
+
+
 def setup_cloud(options):
     ensure_outbound_route()
     secure_root_directory('/mnt/safe-code',0o755)
     a=account();apt(['curl','xz-utils','ca-certificates','git'])
     setup_git_identity()
     # Node 独立放置，避免覆盖用户已有运行时。
-    node_root=Path('/opt/safe-code/node')
+    node_root=NODE_ROOT
     if not (node_root/'bin/node').exists():
         index=json.loads(run(['curl','-fsSL','https://nodejs.org/dist/index.json']).stdout)
         release=next(x for x in index if x['version'].startswith('v22.') and x.get('lts'))
@@ -1239,18 +1301,18 @@ def setup_cloud(options):
         stream(['curl','-fL','--retry','3',url+name,'-o',str(archive)])
         if hashlib.sha256(archive.read_bytes()).hexdigest()!=expected:raise RuntimeError('Node 下载校验失败。')
         run(['tar','-xJf',str(archive),'-C','/opt/safe-code']);os.rename('/opt/safe-code/'+name[:-7],node_root)
-    app=Path('/opt/safe-code/cloudcli');app.mkdir(exist_ok=True)
+    app=API_DIRECTORY.parent/'cloudcli';app.mkdir(exist_ok=True)
     env={**os.environ,'PATH':str(node_root/'bin')+':'+os.environ['PATH'],'SHARP_IGNORE_GLOBAL_LIBVIPS':'1'}
     stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--omit=optional','--no-audit','--no-fund','@cloudcli-ai/cloudcli@1.37.7'],env)
     # 补全终端搜索所需的平台程序，仍使用官方 npm registry。
     stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--no-audit','--no-fund','@vscode/ripgrep-linux-x64'],env)
-    cli=app/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    cli=app/CLOUDCLI_ENTRYPOINT
     if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
     user_write('.local/state/safe-code-cloud/.keep','')
-    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=384\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nMemoryMax=1G\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
-    path=Path('/etc/systemd/system/safe-code-cloudcli.service')
+    unit=cloudcli_service_definition(a['username'],home())
+    path=CLOUD_UNIT
     fresh=not path.exists()
-    changed=fresh or path.read_text()!=unit
+    changed=fresh or path.read_text().replace(CLOUDCLI_LEGACY_MEMORY_LIMIT,'\n',1)!=unit
     if fresh:
         install_cloud_usage_plugin(node_root)
     write(path,unit)
@@ -1865,7 +1927,7 @@ def repair_safe_code_api(entry, command, options, work_python):
     with_cloud=options.get('reinstallCloudCLI',False)
     cloud=API_DIRECTORY.parent/'cloudcli'
     cloud_unit=CLOUD_UNIT
-    cloud_script='node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    cloud_script=CLOUDCLI_ENTRYPOINT
     state=Path(entry.pw_dir)/API_STATE
     if path_within(state.resolve(), API_DIRECTORY.resolve()):
         raise RuntimeError('网关数据位于程序目录，无法安全重装。')
@@ -1895,8 +1957,10 @@ def repair_safe_code_api(entry, command, options, work_python):
             except (OSError,RuntimeError,subprocess.TimeoutExpired):
                 running=0  # Repair also works when the daemon is down.
             check_gateway_revision(revision, previous, running, (API_DIRECTORY/'server.py').exists())
-            return replace_gateway_programs(entry,command,source,state,work_python,revision,
-                                            (cloud,cloud_unit,cloud_script) if with_cloud else None)
+            result = replace_gateway_programs(entry,command,source,state,work_python,revision,
+                                              (cloud,cloud_unit,cloud_script) if with_cloud else None)
+            migrate_default_cloudcli_memory_limit(entry)
+            return result
 
 # Use the installed Safe Code module under the work account so the same private-file and
 # credential checks apply. Print only the outcome and the verified web login over SSH.
@@ -2206,6 +2270,8 @@ def install_safe_code_api(entry, command, options, work_python):
                             run([*configure,'--finish-public-gateway'],check=False,timeout=8)
                         except (OSError,subprocess.TimeoutExpired):
                             pass
+                    if not authorization_only:
+                        migrate_default_cloudcli_memory_limit(entry)
                     return state
                 if upgrading:
                     try:
