@@ -70,6 +70,7 @@ Claude Desktop ──Messages──▶ SafeCode 本机转发 ──HTTPS──�
 - 网关默认后端已有客户端 UI 开关（「默认后端」对话框，`set_desktop_backend`），保存后重启网关生效；每 Key 选择见密钥管理「对话后端」。
 - 服务端闸1（会话构造）/闸2（设备配对）/闸3 的 `enable_public` 均已拆除 CloudCLI 前置：干净 VPS 只要网关默认 `desktop_backend: "faithful"`，即可不装 CloudCLI 手动配置公网、签发 Key、设备配对与启用。每 Key 选 faithful 同样不需要 CloudCLI；选 cloudcli 的 Key 仍要求 CloudCLI 配置在场（否则 503）。干净 VPS 上若网关默认不是 faithful，公网仍不可用。客户端 `cloud.open`/`cloud.expose`/`cloud.login` 仍正确要求 CloudCLI（它们是 CloudCLI 专属功能）。
 - `tool_choice` 强制指定工具、自定义采样参数与停止序列仍按原桥接约束拒绝。
+- 模型白名单（`allowed_models`）面向 CloudCLI 模型 ID/自动选项（default/best 等），与忠实代理的原生 claude 目录 ID 可能不匹配：受限 Key＋忠实代理时请用原生 claude ID 或不设白名单；自动选项到原生目录的映射为后续工作。
 - CLI 不支持完全关闭思考模式的单次请求语义（沿用原约束）。
 - 需要 Linux 实机验证真实 Claude Code 的 `--append-system-prompt`/`--system-prompt`、`_meta` toolUseId 与流式行为；当前自动化测试使用仿真 CLI 覆盖协议链路。旧 CloudCLI 回归套件依赖 Linux（geteuid/pwd/websocket），本机 Windows 与未启动的 Docker 无法运行，待 Linux/CI 补跑。
 
