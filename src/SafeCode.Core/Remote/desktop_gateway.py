@@ -4915,7 +4915,7 @@ class CloudCliBackend:
         if checkpoint not in history_prefixes(history):
             return False
         self.require_idle_branch_source(session)
-        if self.resolve_turn_anchor(session, fingerprint, dispatched, ended) is None:
+        if self.resolve_turn_anchor(session, fingerprint, dispatched, ended, timeout=5, wait_for_index=True) is None:
             # Only an explicit missing-session response can authorize recovery
             # into a new chat. A temporarily unreadable anchor is inconclusive.
             try:

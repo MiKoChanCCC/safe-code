@@ -2187,8 +2187,21 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(len(self.cloud.requests), 2)
 
         self.cloud.reply = (200, cloud_turn('Reply in the original session.'))
-        status, reply = self.request(retry, session=replacement)
+        backend = self.manager.cloudcli
+        history_users = backend.history_users
+        interrupted_views = []
+
+        def delayed_history(session, **kwargs):
+            rows = history_users(session, **kwargs)
+            if kwargs.get('since') is not None and not interrupted_views:
+                interrupted_views.append(session)
+                return rows[:-1]
+            return rows
+
+        with patch.object(backend, 'history_users', side_effect=delayed_history):
+            status, reply = self.request(retry, session=replacement)
         self.assertEqual(status, 200, reply)
+        self.assertEqual(interrupted_views, [CLOUD_SESSION])
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
         self.assertEqual(self.cloud.requests[-1][2]['message'], 'Continue after the interruption.')
         self.assertEqual(self.cloud.history[-1]['sessionId'], CLOUD_SESSION)
