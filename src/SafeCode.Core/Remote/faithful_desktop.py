@@ -132,6 +132,9 @@ class FaithfulMessagesStream:
         self.native_started = False
         self.last_output = time.monotonic()
         self.wire_lock = threading.Lock()
+        self.translator = None
+        self._text_buf = {}
+        self._kind = {}
         turn_id = getattr(handler, 'headers', {}).get(dg.DESKTOP_TURN_HEADER, '')
         self.desktop_turn_id = turn_id if isinstance(turn_id, str) and re.fullmatch(r'[0-9a-f]{32}', turn_id) else None
 
@@ -151,6 +154,29 @@ class FaithfulMessagesStream:
             block = payload.get('content_block')
             if isinstance(block, dict) and block.get('type') in ('tool_use', 'server_tool_use'):
                 block['name'] = bare_tool_name(block.get('name'))
+            self._kind[payload.get('index')] = (block or {}).get('type')
+        translator = self.translator
+        if translator is not None:
+            index = payload.get('index')
+            if kind == 'content_block_delta':
+                delta = payload.get('delta', {})
+                if delta.get('type') == 'text_delta' and self._kind.get(index) == 'text':
+                    self._text_buf[index] = self._text_buf.get(index, '') + delta.get('text', '')
+                    return
+            elif kind == 'content_block_stop' and index in self._text_buf:
+                translated = translator(self._text_buf.pop(index))
+                with self.wire_lock:
+                    try:
+                        self.handler.start_sse()
+                        self.handler.send_sse('content_block_delta', {'type': 'content_block_delta', 'index': index,
+                                                                   'delta': {'type': 'text_delta', 'text': translated}})
+                        self.handler.send_sse(kind, payload)
+                        self.started = True
+                        self.native_started = True
+                        self.last_output = time.monotonic()
+                    except OSError:
+                        raise ConnectionAbortedError('桌面客户端已断开流式连接。') from None
+                return
         with self.wire_lock:
             try:
                 self.handler.start_sse()
@@ -877,6 +903,11 @@ class FaithfulBackend:
         response = {'id': turn.message_id or 'msg_' + uuid.uuid4().hex, 'type': 'message', 'role': 'assistant',
                     'model': requested_model, 'content': content, 'stop_reason': stop, 'stop_sequence': None,
                     'usage': usage}
+        translator = manager.answer_translator() if manager.answer_translator else None
+        if translator is not None:
+            for block in response['content']:
+                if isinstance(block, dict) and block.get('type') == 'text':
+                    block['text'] = translator(block.get('text', ''))
         conversation.expected = dg.history_signature(data['messages'] + [{'role': 'assistant', 'content': content}],
                                                        conversation.scope)
         conversation.last_used = time.monotonic()

@@ -319,6 +319,11 @@ class FaithfulTests(unittest.TestCase):
             self.run_request(request())
         self.assertEqual(caught.exception.status, 402)
 
+    def test_answer_translation_applied(self):
+        self.manager.answer_translator = lambda: (lambda text: 'ZH:' + text)
+        reply = self.run_request(request())
+        self.assertEqual(reply['content'], [{'type': 'text', 'text': 'ZH:ECHO:hello'}])
+
     def test_http_count_tokens_models_and_stream(self):
         catalog = {'data': [{'id': 'claude-opus-5-5', 'type': 'model', 'display_name': 'Opus'}],
                    'has_more': False, 'first_id': 'claude-opus-5-5', 'last_id': 'claude-opus-5-5'}

@@ -6754,6 +6754,8 @@ class Handler(BaseHTTPRequestHandler):
                                           error_code='token_count_unsupported')
             if isinstance(data, dict) and self.faithful_active():
                 stream = self.manager.faithful.make_stream(self, data)
+                if self.manager.answer_translator is not None:
+                    stream.translator = self.manager.answer_translator()
             elif isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),
