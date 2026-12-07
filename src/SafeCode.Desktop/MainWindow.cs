@@ -725,9 +725,11 @@ public sealed class MainWindow : Window
                 if(deploying)throw new InvalidOperationException("请等待当前操作完成。");
                 return await RequireGatewaySession().EnablePublicGatewayAsync(lifetime.Token);
             case "window.gateway.open":
-                var gatewaySession=RequireGatewaySession();
-                await gatewaySession.RequirePublicGatewayAsync(lifetime.Token);
-                    if(exitInProgress||installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession()))
+                bool fromApiAccess = args.TryGetProperty("fromApiAccess", out var apiGateway) && apiGateway.ValueKind == JsonValueKind.True;
+                var gatewaySession = RequireGatewaySession(fromApiAccess);
+                if (fromApiAccess) await KeyAccess.RequireManagementGatewayAsync(gatewaySession, lifetime.Token);
+                else await gatewaySession.RequirePublicGatewayAsync(lifetime.Token);
+                if(exitInProgress||installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession(fromApiAccess)))
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
                 if(gatewayWindow!=null){gatewayWindow.Activate();return true;}
                 var gateway=new GatewayWindow(browser.CoreWebView2.Environment, options=>
@@ -858,7 +860,7 @@ public sealed class MainWindow : Window
             case "connection.cancel": connecting?.Cancel();pendingHostTrust=null;return true;
             case "connection.disconnect":
                 if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
-                    (session?.HasMounts == true || hostControl?.Enabled == true || claudeBridge?.Running == true))
+                    (session?.HasMounts == true || WorkspaceHostControlEnabled || claudeBridge?.Running == true))
                     throw new InvalidOperationException("请先停用本机控制和正在运行的本机通道，并安全卸载目录，再切换服务器。");
                 if(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
@@ -868,7 +870,7 @@ public sealed class MainWindow : Window
                     if(session is {HasMounts:true} mounted)await mounted.UnmountAsync(lifetime.Token);
                     if(claudeBridge?.Running==true)await claudeBridge.StopAsync(lifetime.Token,suspend:true);
                     if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
-                    if(hostControl?.Enabled==true)await hostControl.DisableAsync(lifetime.Token);
+                    if(WorkspaceHostControlEnabled)await hostControl!.DisableAsync(lifetime.Token);
                     gatewayWindow?.Close();
                     clients.CloseServerClients();
                     if(session is {} disconnected)await Task.Run(disconnected.Dispose);
@@ -883,7 +885,7 @@ public sealed class MainWindow : Window
                 string noticePath=Path.Combine(dataDirectory,"notice-accepted-v2");bool noticeAccepted=File.Exists(noticePath)||services.NoticeWasConfirmed;if(noticeAccepted&&!File.Exists(noticePath))File.WriteAllText(noticePath,DateTimeOffset.UtcNow.ToString("O"));return new{accepted=noticeAccepted};
             case "notice.accept": File.WriteAllText(Path.Combine(dataDirectory,"notice-accepted-v2"),DateTimeOffset.UtcNow.ToString("O"));return true;
             case "connect":
-                if(session?.HasMounts==true||hostControl?.Enabled==true||claudeBridge?.Running==true)throw new InvalidOperationException("正在保护挂载目录或本机控制通道，请先停用并安全卸载再更换连接。");
+                if(deploying||maintenanceOperations>0||session?.HasMounts==true||WorkspaceHostControlEnabled||claudeBridge?.Running==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
                 if(connectionPending)throw new InvalidOperationException("连接正在处理中，请稍候。");
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
@@ -1051,8 +1053,9 @@ public sealed class MainWindow : Window
             while(logQueue.Count>1000)logQueue.Dequeue();
         }
     }
-    private SshSession RequireGatewaySession() => !connectionPending && session?.Server != null
-        ? session : throw new InvalidOperationException("请先连接服务器。");
+    private bool WorkspaceHostControlEnabled => keyDeviceTunnel == null && hostControl?.Enabled == true;
+    private SshSession RequireGatewaySession(bool fromApiAccess = false) => !connectionPending && session?.Server != null
+        ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
     private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new SshSessionUnavailableException("SSH 连接已断开，请重新连接。");
     private async Task RespondAsync(string id, object? result, string? error)
     {

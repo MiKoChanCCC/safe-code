@@ -569,6 +569,7 @@ html.macos-client .window:has(.workspace:not([hidden]):is([data-phase="connectin
 #connection-progress.failed { flex-wrap: wrap; align-content: center; justify-content: flex-end; gap: 3px 14px; }
 #connection-progress.failed #connection-progress-text { flex: 1 0 100%; max-height: 73px; overflow: auto; color: #833b31; }
 #connection-progress.failed .connection-spinner { display: none; }
+#connection-progress #disable-key-mode { margin-inline-end: auto; }
 
 .workspace-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0 14px; }
 .workspace-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }

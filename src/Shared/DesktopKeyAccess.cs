@@ -146,6 +146,28 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal long? StartedAt=>relay?.StartedAt;
     internal bool ReusesHostControl=>relay?.HostReady!=null;
     internal bool Configured=>File.Exists(StatePath);
+    internal const string ManagementLoginRequired = "请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。";
+
+    internal async Task RequireManagementGatewayAsync(SshSession target, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(28));
+        Relay active;
+        Ticket ticket;
+        await gate.WaitAsync(timeout.Token);
+        try
+        {
+            active = relay ?? throw new InvalidOperationException("请先启用 API Key 接入，再打开网关管理。");
+            ticket = Load().Remote;
+        }
+        finally { gate.Release(); }
+
+        await target.RequirePublicGatewayAsync(timeout.Token);
+        await target.RequireIssuedGatewayKeyAsync(ticket, timeout.Token);
+        if (!ReferenceEquals(active, Volatile.Read(ref relay)))
+            throw new InvalidOperationException("API Key 接入已变更，请重新打开网关管理。");
+    }
+
     internal async Task<KeyBalance> ReadBalanceAsync(CancellationToken ct)
     {
         Ticket remote;

@@ -375,9 +375,11 @@ internal sealed class MacBackend : IDisposable
                 if (!Flag("accepted")) throw new InvalidOperationException("请先点击公网网关的「启用」。");
                 return await RequireGatewaySession().EnablePublicGatewayAsync(ct);
             case "safeCodeApi.context":
-                var currentGatewaySession = RequireGatewaySession();
-                await currentGatewaySession.RequirePublicGatewayAsync(ct);
-                if (!ReferenceEquals(currentGatewaySession, RequireGatewaySession()))
+                bool fromApiAccess = Flag("fromApiAccess");
+                var currentGatewaySession = RequireGatewaySession(fromApiAccess);
+                if (fromApiAccess) await KeyAccess().RequireManagementGatewayAsync(currentGatewaySession, ct);
+                else await currentGatewaySession.RequirePublicGatewayAsync(ct);
+                if (!ReferenceEquals(currentGatewaySession, RequireGatewaySession(fromApiAccess)))
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
                 var context = new GatewayContext(currentGatewaySession, Guid.NewGuid().ToString("N"));
                 gatewayContext = context;
@@ -462,7 +464,7 @@ internal sealed class MacBackend : IDisposable
             case "connection.cancel":connecting?.Cancel();challenge=null;return true;
             case "connection.disconnect":
                 if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
-                    (session?.HasMounts == true || hostControl?.Enabled == true))
+                    (session?.HasMounts == true || WorkspaceHostControlEnabled))
                     throw new InvalidOperationException("请先停用本机控制，并安全卸载目录，再切换服务器。");
                 if(activeMutations>0||Interlocked.CompareExchange(ref connectionPending,1,0)!=0)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
@@ -470,7 +472,7 @@ internal sealed class MacBackend : IDisposable
                 {
                     if(session is {HasMounts:true} mounted)await mounted.UnmountAsync(ct);
                     if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
-                    if(hostControl?.Enabled==true)await hostControl.DisableAsync(ct);
+                    if(WorkspaceHostControlEnabled)await hostControl!.DisableAsync(ct);
                     session?.Dispose();
                     session=null;challenge=null;gatewayContext=null;gatewayObservation=null;keyStartedHost=null;
                     return true;
@@ -480,7 +482,7 @@ internal sealed class MacBackend : IDisposable
                 if(challenge is not {} current||current.Token!=Read("token"))throw new InvalidOperationException("服务器身份确认已失效。");
                 new HostTrustStore(directory).Accept(current.Key);challenge=null;return true;
             case "connect":
-                if(activeMutations>0||session?.HasMounts==true||hostControl?.Enabled==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
+                if(activeMutations>0||session?.HasMounts==true||WorkspaceHostControlEnabled)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
                 if(Interlocked.CompareExchange(ref connectionPending,1,0)!=0)throw new InvalidOperationException("正在连接，请稍候。");
                 try
                 {
@@ -604,8 +606,9 @@ internal sealed class MacBackend : IDisposable
             default:throw new InvalidOperationException("不支持的客户端操作："+op);
         }
     }
-    private SshSession RequireGatewaySession() => connectionPending == 0 && session?.Server != null
-        ? session : throw new InvalidOperationException("请先连接服务器。");
+    private bool WorkspaceHostControlEnabled => keyDeviceTunnel == null && hostControl?.Enabled == true;
+    private SshSession RequireGatewaySession(bool fromApiAccess = false) => connectionPending == 0 && session?.Server != null
+        ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
     private SshSession RequireSession()=>connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
     private DesktopKeyAccess KeyAccess()=>keyAccess??=new DesktopKeyAccess(directory,LocalSecrets.Protect,LocalSecrets.Unprotect,
         diagnostics:services);

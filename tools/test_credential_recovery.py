@@ -1,11 +1,12 @@
 """Real local SSH/SFTP authentication rotation; no VPS access or system password changes."""
-import base64,json,os,shlex,socket,subprocess,tempfile,threading,time
+import base64,hashlib,json,os,shlex,socket,subprocess,tempfile,threading,time
 from pathlib import Path
 import paramiko
 
 root=Path(__file__).resolve().parents[1]
 key=paramiko.RSAKey.generate(2048)
 state={'password':'fixture-old'}
+gateway_key_id=hashlib.sha256(b'A'*43).hexdigest()
 class Files(paramiko.SFTPServerInterface):
  def stat(self,path):return paramiko.SFTPAttributes.from_stat(os.stat(path))
  def lstat(self,path):return paramiko.SFTPAttributes.from_stat(os.lstat(path))
@@ -39,6 +40,12 @@ class Server(paramiko.ServerInterface):
    elif cmd=='cat /etc/os-release':output='ID=ubuntu\n'
    elif cmd.startswith('mktemp '):output=tempfile.mkdtemp(prefix='safe-code.',dir='/tmp')+'\n';remote_dirs.append(Path(output.strip()))
    elif '/proc/self/mountinfo' in cmd:output='mounted\n'
+   elif parts and parts[-1]=='--gateway-stdin':
+    with channel.makefile('r') as stream:request=json.loads(stream.read())
+    if request.get('action')=='ticket_endpoint' and request.get('keyId')==gateway_key_id and 'key' not in request:
+     output='SC_RESULT:'+json.dumps({'origin':'https://issuer.example.test','pin':'b'*64})+'\n'
+    else:
+     output='SC_ERROR:这把 Key 在当前 VPS 上不存在或已撤销。\n';status=1
    elif 'agent.py' in cmd and len(parts)>1:
     request=json.loads(Path(parts[-1]).read_text());options=request.get('options') or {}
     result={'clientId':options.get('clientId',''),'paths':[m['remote'] for m in options.get('mappings',[])]} if request['op'].startswith('mount_') else {'osId':'ubuntu','statuses':{}}

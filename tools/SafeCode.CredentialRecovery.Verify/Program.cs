@@ -16,6 +16,22 @@ var client=new SshClient(settings.Host,settings.Port,settings.Username,settings.
 Field("client").SetValue(session,client);Field("connection").SetValue(session,settings);Field("trustedKey").SetValue(session,key);Field("remoteDirectory").SetValue(session,directory);
 typeof(SshSession).GetProperty("Fingerprint")!.SetValue(session,"fixture-fingerprint");
 typeof(SshSession).GetProperty("Server")!.SetValue(session,new ServerInfo{MountReady=true});
+var ticket = new PublicGatewayTicket("https://alias.example.test", new string('b', 64), new string('A', 43));
+await session.RequireIssuedGatewayKeyAsync(ticket, default);
+try
+{
+    await session.RequireIssuedGatewayKeyAsync(ticket with { Pin = new string('c', 64) }, default);
+    throw new Exception("Gateway management accepted an issuer with a different pin");
+}
+catch (InvalidOperationException error) when (error.Message.Contains("不匹配")) { }
+try
+{
+    await session.RequireIssuedGatewayKeyAsync(ticket with { Key = new string('D', 43) }, default);
+    throw new Exception("Gateway management accepted a Key issued elsewhere");
+}
+catch (InvalidOperationException error) when (error.Message.Contains("不存在或已撤销")) { }
+Check(session.IsConnected,"Issuer verification interrupted SSH management");
+Console.WriteLine("GATEWAY_ISSUER_KEY_AND_CERTIFICATE_VERIFIED_OVER_SSH");
 var prefs=new ClientPreferences(Path.Combine(directory,"preferences"));
 Check(!prefs.RequiresAccountConfirmation(session),"First account configuration prompted");
 prefs.SaveDraft(session,new("workspace","fixture-host","fixture-work-password"));

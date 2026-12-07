@@ -510,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "copy":NSPasteboard.general.clearContents();NSPasteboard.general.setString(args["text"] as? String ?? "",forType:.string);answer(id,true)
         case "pickFolder":let picker=NSOpenPanel();picker.title="选择要挂载到 VPS 的本机目录";picker.canChooseFiles=false;picker.canChooseDirectories=true;picker.allowsMultipleSelection=false;picker.beginSheetModal(for:dialogHost){[weak self] result in self?.answer(id,result == .OK ? picker.url?.path ?? "":NSNull())}
         case "services.open":openServices();answer(id,true)
-        case "window.gateway.open":openGateway(id)
+        case "window.gateway.open":openGateway(id,fromApiAccess:args["fromApiAccess"] as? Bool == true)
         case "connect","preview.begin","connection.disconnect":
             guard !gatewayMutationPending && !gatewayOpening else{answer(id,error:"请等待当前网关操作完成。");return}
             if op == "connection.disconnect" && args["switching"] as? Bool == true {
@@ -717,18 +717,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }
         }
     }
-    private func openGateway(_ id:String) {
-        if let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil);answer(id,true);return}
+    private func openGateway(_ id:String,fromApiAccess:Bool) {
+        if !fromApiAccess,let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil);answer(id,true);return}
         guard !gatewayOpening else{answer(id,error:"网关管理正在打开，请稍候。");return}
-        if smokeOutput != nil {presentGateway(context:nil);answer(id,true);return}
+        if smokeOutput != nil {
+            if let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil)}
+            else {presentGateway(context:nil)}
+            answer(id,true);return
+        }
         gatewayOpening=true
-        request("safeCodeApi.context",deadline:(33,"打开网关管理超时。")){[weak self] result in
+        request("safeCodeApi.context",["fromApiAccess":fromApiAccess],deadline:(33,"打开网关管理超时。")){[weak self] result in
             guard let self=self else{return}
             self.gatewayOpening=false
             switch result {
             case .success(let value):
                 guard let context=value as? String else{self.answer(id,error:"无法绑定当前 SSH 会话。");return}
-                self.presentGateway(context:context)
+                if let panel=self.gatewayWindow {
+                    self.gatewayContext=context
+                    panel.makeKeyAndOrderFront(nil)
+                } else {self.presentGateway(context:context)}
                 self.answer(id,true)
             case .failure(let error):self.answer(id,error:error.localizedDescription)
             }
@@ -1391,6 +1398,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.smoke.closeDialog');
         await waitPanel('',0);
+        showScreen('api');
+        const apiGateway=document.querySelector('#api-manage-gateway');
+        apiGateway.disabled=false;
+        await apiGateway.onclick();
+        await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.ready&&state.visible;},'API gateway shortcut');
+        if(document.querySelector('#api-screen').hidden)throw Error('Gateway shortcut replaced the API screen');
+        if(!await rpc('window.smoke.gateway',{close:true}))throw Error('API gateway window did not close');
         showScreen('login');document.querySelector('#ip').value='127.0.0.1';document.querySelector('#ip').dispatchEvent(new Event('input'));document.querySelector('#username').value='';document.querySelector('#password').value='';await document.querySelector('#login-form').onsubmit({preventDefault(){}});switchMode('maintenance');
         if(!document.querySelector('#developer-preview'))throw Error('Preview was not explicitly labeled');
         if(!document.querySelector('#codex-launch').disabled||!document.querySelector('#bridge-start').disabled)throw Error('Windows adapter enabled on Mac');
@@ -1400,7 +1414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,apiGatewayShortcut:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
         web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots,"seedLanguage":seedLanguage],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}

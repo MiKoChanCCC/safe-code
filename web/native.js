@@ -295,10 +295,30 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       localeSelection=Object.hasOwn(localePresets,settings?.localeRegion)?settings.localeRegion:'';
     }
     function lockWorkspace(locked){for(const id of ['deployment-panel','maintenance-panel'])$( '#'+id).inert=locked;$('#workspace-screen').classList.toggle('is-connecting',locked);$('#maintenance-mode').disabled=locked;}
+    const stopConnectionKey=$('#disable-key-mode');
+    function renderConnectionKeyAction(){
+      stopConnectionKey.hidden=$('#workspace-screen').dataset.phase!=='failed'||!keyState.configured;
+      stopConnectionKey.disabled=keyBusy;
+      stopConnectionKey.textContent=keyState.unbindPending?'重试停用 API Key 模式':'一键停用 API Key 模式';
+    }
     function connectionProgress(text,failed=false){
       const phase=failed?'failed':'connecting';
       if($('#workspace-screen').dataset.phase!==phase){setWorkspacePhase(phase);if(!$('#workspace-screen').hidden)resizeScreen('workspace');}
-      $('#connection-progress').hidden=false;$('#connection-progress').classList.toggle('failed',failed);$('#connection-progress-text').textContent=text;$('#cancel-connect').hidden=failed;$('#retry-connect').hidden=!failed;$('#edit-connection').hidden=!failed;if(failed){busy=false;renderTasks();const values=$$('.network-top strong');for(const value of values)value.textContent='—';$('#rating-state').textContent='未连接';$('#ip-location').textContent='等待连接服务器';$('#server-address').textContent='待确认';}}
+      $('#connection-progress').hidden=false;
+      $('#connection-progress').classList.toggle('failed',failed);
+      $('#connection-progress-text').textContent=text;
+      $('#cancel-connect').hidden=failed;
+      $('#retry-connect').hidden=!failed;
+      $('#edit-connection').hidden=!failed;
+      if(failed){
+        busy=false;renderTasks();
+        for(const value of $$('.network-top strong'))value.textContent='—';
+        $('#rating-state').textContent='未连接';
+        $('#ip-location').textContent='等待连接服务器';
+        $('#server-address').textContent='待确认';
+      }
+      renderConnectionKeyAction();
+    }
     function stopConnectionMonitors(){
       clearInterval(metricsTimer);clearInterval(resourceTimer);clearInterval(environmentTimer);
       clearTimeout(publicGatewayTimer);
@@ -412,6 +432,21 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#back').textContent=previousServer?'重新连接上一台服务器':'返回使用声明';$('#ip').focus();
     };
     $('#retry-connect').onclick=()=>{if(lastSettings)void connect(lastSettings);};
+    stopConnectionKey.onclick=async()=>{
+      if(stopConnectionKey.hidden||keyBusy)return;
+      clearTimeout(startupRetryTimer);
+      const attempt=connectionAttempt;
+      const controls=[$('#retry-connect'),$('#edit-connection'),$('#cancel-connect')];
+      for(const button of controls)button.disabled=true;
+      connectionProgress('正在停用 API Key 模式…',true);
+      try{
+        const result=await keyAction('disable');
+        if(attempt!==connectionAttempt)return;
+        if(result&&!result.configured)connectionProgress('已停用 API Key 模式。点击「重试」继续连接服务器。',true);
+        else connectionProgress(keyProgress.textContent,true);
+        $('#connection-progress-text').focus({preventScroll:true});
+      }finally{for(const button of controls)button.disabled=false;}
+    };
     let previousServer = null;
     let enteringServer = false;
     let connectedPort = 22;
@@ -1396,7 +1431,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     const keyEnable=$('#desktop-key-enable'), keyReplace=$('#desktop-key-replace'), keyResume=$('#desktop-key-resume');
     let keyReplacing=false, keyDeviceSetup=null;
     const apiScreen=$('#api-screen'), apiUsage=$('#api-usage-message'), apiTable=$('#api-model-table');
-    let apiModeWrite=Promise.resolve();
+    const apiManageGateway=$('#api-manage-gateway');
+    let apiModeWrite=Promise.resolve(), apiGatewayOpening=false;
     function rememberApiMode(enabled){
       apiModeWrite=apiModeWrite.then(()=>native('desktopKey.mode',{enabled})).catch(()=>{});
     }
@@ -1419,6 +1455,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#api-device').textContent=keyState.deviceAlias||'';
       $('#api-web-account-warning').hidden=!keyState.running||keyState.missingWebAccount!==true;
       $('#api-manage-key').textContent=keyState.running?'接入设置':'恢复接入';
+      apiManageGateway.disabled=!keyState.running||keyBusy||apiGatewayOpening;
+      apiManageGateway.textContent=apiGatewayOpening?'正在打开…':'管理网关';
       setLaunchAvailability('api-open-claude',!!keyState.running&&!keyBusy);
       $('#api-usage-refresh').disabled=!keyState.running||apiFetching;
       $('#api-usage-clear').disabled=!keyState.running||apiFetching||!usageSnapshot||apiTable.hidden;
@@ -1479,6 +1517,13 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       showScreen(apiReturn==='workspace'&&connectionReady?'workspace':'login');
     }
     $('#api-server-mode').onclick=closeApiAccess;
+    apiManageGateway.onclick=async()=>{
+      if(apiManageGateway.disabled)return;
+      apiGatewayOpening=true;renderApi();
+      try{await native('window.gateway.open',{fromApiAccess:true},{ms:35000,message:'打开网关管理超时。'});}
+      catch(error){await showAppMessage(userErrorText(error),{title:'无法打开网关管理'});}
+      finally{apiGatewayOpening=false;renderApi();}
+    };
     $('#api-usage-refresh').onclick=refreshApiUsage;
     $('#api-usage-clear').onclick=async()=>{
       if(!usageSnapshot||apiFetching)return;
@@ -1794,6 +1839,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       setLaunchAvailability('desktop-key-open',keyState.running&&!keyBusy&&!keyReplacing);
       $('#desktop-key-close').disabled=keyBusy;
       renderDesktopAccess();
+      renderConnectionKeyAction();
       if(!apiScreen.hidden)renderApi();
     }
     async function keyAction(op,args={}){
@@ -1815,7 +1861,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(op==='enable'&&keyState.running)keyReplacing=false;
         keyProgress.textContent=describeKey(op,args);
         if(op==='enable'&&keyState.running)showApiAccess();
-        if(op==='disable'&&!keyState.unbindPending&&!apiScreen.hidden){keyDialog.close();closeApiAccess();}
+        if(op==='disable'&&!keyState.configured){
+          if(apiScreen.hidden)rememberApiMode(false);
+          else{keyDialog.close();closeApiAccess();}
+        }
+        return result;
       }catch(error){
         keyProgress.textContent=userErrorText(error);
       }finally{keyBusy=false;renderKey();if(keyDialog.open)void readLegacyHistory();}

@@ -51,7 +51,7 @@
       </div>
     </section>
     <footer class="api-actions">
-      <div><button class="text-button" type="button" id="api-manage-key">接入设置</button><button class="text-button" type="button" data-open-services>更新与反馈</button><button class="text-button" type="button" id="api-client-language">客户端汉化</button></div>
+      <div><button class="text-button" type="button" id="api-manage-key">接入设置</button><button class="text-button" type="button" data-open-services>更新与反馈</button><button class="text-button" type="button" id="api-client-language">客户端汉化</button><button class="text-button" type="button" id="api-manage-gateway" disabled>管理网关</button></div>
       <div><button class="key-secondary" type="button" id="api-switch-key">更换 Key</button><button class="primary" type="button" id="api-open-claude">打开 Claude Desktop</button></div>
     </footer>
   </section>
@@ -60,6 +60,7 @@
       <span class="connection-spinner" aria-hidden="true"></span>
       <span id="connection-progress-text" role="status" aria-live="polite" tabindex="-1">正在连接服务器…</span>
       <button type="button" id="cancel-connect" class="text-button">取消连接</button>
+      <button type="button" id="disable-key-mode" class="text-button" title="停用会中断本机正在使用此 Key 的会话" hidden>一键停用 API Key 模式</button>
       <button type="button" id="retry-connect" class="text-button" hidden>重试</button>
       <button type="button" id="edit-connection" class="text-button" hidden>返回登录</button>
     </div>
