@@ -65,7 +65,8 @@ Claude Desktop ──Messages──▶ SafeCode 本机转发 ──HTTPS──�
 ## 已知限制（v1）
 
 - 启用开关目前只通过网关 `config.json`；客户端「网关设置」UI 开关为后续工作。
-- 公网网关的安装/启用流程仍要求先有 CloudCLI（忠实模式运行本身不依赖 CloudCLI）。
+- 服务端闸1（会话构造）与闸2（设备配对）已拆除：干净 VPS 只要网关默认 `desktop_backend: "faithful"`，即可不装 CloudCLI 手动配置公网、签发 Key 与设备配对。每 Key 选 faithful 同样不需要 CloudCLI；但选 cloudcli 的 Key 仍要求 CloudCLI 配置在场（否则 503）。干净 VPS 上若网关默认不是 faithful，公网仍不可用（devices/issue 守卫）。
+- 客户端「启用」流程（闸3）仍检查/安装 CloudCLI，为独立后续任务；干净 VPS 目前需手动配置公网而非走客户端一键启用。
 - `tool_choice` 强制指定工具、自定义采样参数与停止序列仍按原桥接约束拒绝。
 - CLI 不支持完全关闭思考模式的单次请求语义（沿用原约束）。
 - 需要 Linux 实机验证真实 Claude Code 的 `--system-prompt`、`_meta` toolUseId 与流式行为；当前自动化测试使用仿真 CLI 覆盖协议链路。

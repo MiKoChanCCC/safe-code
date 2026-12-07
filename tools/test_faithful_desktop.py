@@ -23,10 +23,21 @@ if os.name == 'nt':
     fcntl_stub.LOCK_SH, fcntl_stub.LOCK_EX, fcntl_stub.LOCK_NB = 1, 2, 4
     fcntl_stub.flock = lambda *args: None
     sys.modules.setdefault('fcntl', fcntl_stub)
+    for posix_only in ('termios', 'tty', 'pty'):
+        sys.modules.setdefault(posix_only, types.ModuleType(posix_only))
+    if not hasattr(os, 'O_NOFOLLOW'):
+        os.O_NOFOLLOW = 0
+    if not hasattr(os, 'O_NONBLOCK'):
+        os.O_NONBLOCK = 0
+    import socketserver
+    if not hasattr(socketserver, 'ThreadingUnixStreamServer'):
+        class _UnixShim(socketserver.ThreadingTCPServer):
+            pass
+        socketserver.ThreadingUnixStreamServer = _UnixShim
 
-spec = importlib.util.spec_from_file_location('gateway', REMOTE / 'desktop_gateway.py')
+spec = importlib.util.spec_from_file_location('desktop_gateway', REMOTE / 'desktop_gateway.py')
 g = importlib.util.module_from_spec(spec)
-sys.modules['gateway'] = g
+sys.modules['desktop_gateway'] = g
 spec.loader.exec_module(g)
 sys.path.insert(0, str(REMOTE))
 import faithful_desktop as fd  # noqa: E402
@@ -374,6 +385,70 @@ class BackendSelectionTests(unittest.TestCase):
             registry.update(key_id, 'laptop', 0, backend=None)
             self.assertIsNone(registry.backend_policy(key_id))
             self.assertIsNone(registry.list()[0]['backend'])
+
+
+class CleanVpsGateTests(unittest.TestCase):
+    """闸1/闸2 拆除：干净 VPS（无 CloudCLI）＋网关默认 faithful 时公网可用。"""
+
+    def make_server(self, extra):
+        import datetime
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / 'keys').mkdir()
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'test')])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=365))
+                .sign(key, hashes.SHA256()))
+        (root / 'cert.pem').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        (root / 'key.pem').write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                                         serialization.PrivateFormat.PKCS8,
+                                                         serialization.NoEncryption()))
+        import server as srv
+        config = {'bind': '127.0.0.1', 'port': 0, 'instance': 'test', 'deviceFrpPort': 45999, **extra}
+        server = srv.PublicServer(root, config)
+        self.addCleanup(server.server_close)
+        return root, server
+
+    def test_gate2_devices_constructed_without_cloudcli(self):
+        with patch.object(g.Path, 'home', return_value=Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))):
+            root, server = self.make_server({'desktop_backend': 'faithful'})
+            self.assertIsNone(server.config['cloudcli'])
+            self.assertIsNotNone(server.devices)
+
+    def test_gate2_still_closed_without_faithful_default(self):
+        with patch.object(g.Path, 'home', return_value=Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))):
+            root, server = self.make_server({})
+            self.assertIsNone(server.devices)
+
+    def test_gate1_faithful_key_manager_without_cloudcli(self):
+        with patch.object(g.Path, 'home', return_value=Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))):
+            root, server = self.make_server({'desktop_backend': 'faithful'})
+            key_id = 'b' * 64
+            server.registry.register(key_id)
+            server.registry.update(key_id, '', 0, backend='faithful')
+            manager = server.account(key_id, 'windows')
+            self.addCleanup(manager.close)
+            self.assertIsNotNone(manager.faithful)
+            self.assertIsNone(manager.cloudcli)
+
+    def test_cloudcli_pinned_key_still_requires_cloudcli(self):
+        with patch.object(g.Path, 'home', return_value=Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))):
+            root, server = self.make_server({'desktop_backend': 'faithful'})
+            key_id = 'c' * 64
+            server.registry.register(key_id)
+            server.registry.update(key_id, '', 0, backend='cloudcli')
+            with self.assertRaises(g.GatewayError) as caught:
+                server.account(key_id, 'windows')
+            self.assertEqual(caught.exception.status, 503)
 
 
 if __name__ == '__main__':

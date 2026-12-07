@@ -478,7 +478,7 @@ class PublicHandler(Handler):
         proof = self.headers.get('X-SafeCode-Device-Proof')
         if not self.authorized():
             return self.reject_device_message(401, 'SafeCode API Key 无效或已停用。', 'key_rejected')
-        if self.server.config['cloudcli'] is None:
+        if self.server.config['cloudcli'] is None and not self.server.faithful_default:
             return self.reject_device_message(503, CLOUDCLI_REQUIRED)
         if self.headers.get('X-SafeCode-Diagnostics') == '1':
             active, waiting, slots = self.server.queue.snapshot()
@@ -756,11 +756,12 @@ class PublicServer(ThreadingHTTPServer):
         if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
             raise ValueError('直连 CloudCLI 网关不支持共享工作站，并且必须保留已配置的桌面工具审批。')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
+        self.faithful_default = config.get('desktop_backend') == 'faithful'
         self.review_prompt = PromptReviewer(root, cloudcli)
         self.frp_port = config.get('deviceFrpPort')
         if self.frp_port is not None and (type(self.frp_port) is not int or not 1024 <= self.frp_port <= 65535):
             raise ValueError('专用 FRP 控制端口无效。')
-        self.devices = Devices(root) if cloudcli and self.frp_port else None
+        self.devices = Devices(root) if (cloudcli or self.faithful_default) and self.frp_port else None
         self.owner_hosts = OwnerHosts(root)
         self.accounts = {}
         self.lock = threading.Lock()
@@ -856,7 +857,8 @@ class PublicServer(ThreadingHTTPServer):
                 key_backend = self.registry.backend_policy(digest)
                 if key_backend in ('cloudcli', 'faithful'):
                     config['desktop_backend'] = key_backend
-                m = PublicManager(folder, config, review_prompt=self.review_prompt)
+                m = PublicManager(folder, config, review_prompt=self.review_prompt,
+                                  require_cloudcli=config.get('desktop_backend') != 'faithful')
                 m.answer_translator = self.review_prompt.answer_translator
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
@@ -1210,7 +1212,7 @@ class PublicServer(ThreadingHTTPServer):
                         used_projects.add(project_id)
                 settings['project_bindings'] = json.dumps(list(bindings.values()), ensure_ascii=False) if bindings else None
             if operation=='issue':
-                if self.config['cloudcli'] is None:
+                if self.config['cloudcli'] is None and not self.faithful_default:
                     raise ValueError(CLOUDCLI_REQUIRED)
                 if self.devices is None or device_service_problem(self.config):
                     raise ValueError('设备服务尚未就绪，请先在网关设置中运行故障修复。')
