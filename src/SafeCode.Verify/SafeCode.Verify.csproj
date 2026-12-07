@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="../SafeCode.Core/SafeCode.Core.csproj" />
     <Compile Include="../SafeCode.Desktop/ConnectionErrors.cs" Link="ConnectionErrors.cs" />
+    <Compile Include="../SafeCode.Desktop/DiagnosticTrace.cs" Link="DiagnosticTrace.cs" />
     <Compile Include="../SafeCode.Desktop/MainPageRecovery.cs" Link="MainPageRecovery.cs" />
   </ItemGroup>
 </Project>

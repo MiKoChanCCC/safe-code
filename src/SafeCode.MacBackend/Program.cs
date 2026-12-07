@@ -438,7 +438,7 @@ internal sealed class MacBackend : IDisposable
             case "updates.check":return await services.CheckUpdateAsync(Flag("force"),ct);
             case "updates.download":update=await services.DownloadUpdateAsync((done,total)=>_=EmitAsync(new{type="updateProgress",done,total}),ct);return true;
             case "updates.install":
-                if(activeMutations>0||session?.HasMounts==true||hostControl?.Enabled==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再打开新版安装镜像。");
+                if(activeMutations>0||session?.HasMounts==true||WorkspaceHostControlEnabled)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再打开新版安装镜像。");
                 if(update==null)throw new InvalidOperationException("请先下载并校验 macOS 安装镜像。");
                 await ClientServices.VerifyInstallerAsync(update,ct);if(LocalSecrets.IsUnlocked)LocalSecrets.CheckpointLogin();await EmitAsync(new{type="openFile",path=update.Path});return true;
             case "gateways.resume-settings":
@@ -606,7 +606,7 @@ internal sealed class MacBackend : IDisposable
             default:throw new InvalidOperationException("不支持的客户端操作："+op);
         }
     }
-    private bool WorkspaceHostControlEnabled => keyDeviceTunnel == null && hostControl?.Enabled == true;
+    private bool WorkspaceHostControlEnabled => hostControl?.WorkspaceEnabled == true;
     private SshSession RequireGatewaySession(bool fromApiAccess = false) => connectionPending == 0 && session?.Server != null
         ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
     private SshSession RequireSession()=>connectionPending==0&&session?.IsConnected==true&&session.Server!=null?session:throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");

@@ -3190,7 +3190,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(response['content'][0]['text'], 'OK')
             self.assertEqual(sum(response['usage'].values()), 0)
-        self.assertEqual(self.request(conversation('.'))[0], 400)
+        status, response = self.request(conversation('.', max_tokens=1024))
+        self.assertEqual(status, 200)
+        self.assertEqual(response['content'], [{'type': 'text', 'text': 'OK'}])
+        self.assertEqual(sum(response['usage'].values()), 0)
+        self.assertEqual(self.request(conversation('<system-reminder>Fixture context</system-reminder>'))[0], 400)
         title = ('You are coming up with a succinct title for an agent chat session based on the provided description.\n'
                  'Here is the session description:\n<description>整理示例项目的文件</description>\n'
                  'Please generate a title for this session, in the predominant language of the description.')

@@ -43,7 +43,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 102
+GATEWAY_REVISION = 103
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'

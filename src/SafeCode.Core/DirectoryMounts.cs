@@ -136,10 +136,12 @@ public sealed partial class SshSession
             using var command=mountTransport!.CreateCommand(prefix+"python3 -I -c "+Quote(probe)+" "+Quote(mountClientId)+" "+guardedMappings.Count);command.CommandTimeout=TimeSpan.FromSeconds(10);await command.ExecuteAsync(ct);channelValidated=true;
             if(command.ExitStatus!=0)throw new IOException("挂载健康检查未完成。");
             await EnsureMountControlAsync(ct);
-            if(command.Result.Trim()=="missing")
+            var state=command.Result.Trim();
+            if(state is not ("missing" or "mounted"))throw new IOException("挂载健康检查返回了无法识别的状态。");
+            if(state=="missing"||mountState!="connected")
             {
                 mountState="reconnecting";mountMessage="通道已恢复，正在恢复服务器挂载";
-                await RequestAsync<MountResult>("mount_recover",new{clientId=mountClientId,port=mountRemotePort,username=fileServer.Username,password=fileServer.Password,mappings=guardedMappings},ct);
+                await RequestAsync<MountResult>("mount_recover",new{clientId=mountClientId,port=mountRemotePort,reapplyIfMissing=true,username=fileServer.Username,password=fileServer.Password,mappings=guardedMappings},ct);
             }
             mountState="connected";mountMessage="挂载守护中";
         }
@@ -149,7 +151,10 @@ public sealed partial class SshSession
             if(!channelValidated){var stale=mountTransport;var port=fileForward;mountTransport=null;fileForward=null;DisposeMountResource(stale);DisposeMountResource(port);}
             mountAuthenticationFailed=error is SshAuthenticationException;
             mountState=mountTrustFailed||mountAuthenticationFailed?"attention":"reconnecting";
-            mountMessage=mountTrustFailed?"服务器身份已变化，请先人工核对；未信任新密钥":mountAuthenticationFailed?"SSH 登录认证失败；若已更改服务器密码，请点击“更新登录密码”。原挂载和缓存已保留，自动重试已暂停。":"连接暂不可用，保留挂载和缓存并继续重试";
+            mountMessage=mountTrustFailed?"服务器身份已变化，请先人工核对。":
+                mountAuthenticationFailed?"SSH 登录认证失败。若已更改服务器密码，请点击「更新登录密码」。原挂载和缓存已保留，自动重试已暂停。":
+                error is RemoteOperationException {Code:"mount_failed" or "mount_timeout" or "mount_target_invalid"}?
+                    UserErrorText.Describe(error):"连接暂不可用，保留挂载和缓存并继续重试。";
         }
         finally{mountLifecycle.Release();}
     }

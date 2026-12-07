@@ -16,7 +16,8 @@ internal sealed class MacHostControl : IDisposable
     private volatile SshSession? session;
     private string client="";
     private volatile bool deviceActive;
-    public bool Enabled=>deviceActive||session?.HasHostControl==true;
+    internal bool WorkspaceEnabled=>session?.HasHostControl==true;
+    public bool Enabled=>deviceActive||WorkspaceEnabled;
     public string DefaultAlias=>"mac";
     public bool IsEnabledFor(SshSession target)=>!deviceActive&&Enabled&&ReferenceEquals(session,target);
     public HostControlStatus Status=>session?.HostControlStatus??new(false,"disabled","","","未启用；需先开启系统远程登录");

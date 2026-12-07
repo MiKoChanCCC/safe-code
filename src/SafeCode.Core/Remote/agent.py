@@ -2508,8 +2508,39 @@ def write_mount_secrets(client,urls,user='',password='',extra=None):
 def mount_davfs(target,url,config,uid,gid):
     try:completed=subprocess.run(['mount','-t','davfs',url,str(target),'-o','conf='+str(config)+',uid='+str(uid)+',gid='+str(gid)+',file_mode=0600,dir_mode=0700,noexec,nosuid,nodev'],input='',text=True,capture_output=True,timeout=75)
     except subprocess.TimeoutExpired:raise OperationError('mount_timeout','建立目录挂载超时，请检查 SSH 文件通道后重试。')
-    if completed.returncode:raise OperationError('mount_failed','目录挂载失败：'+(completed.stderr or completed.stdout or '')[-800:])
-    if not os.path.ismount(str(target)):raise OperationError('mount_failed','目标未成为实际挂载点。')
+    if completed.returncode:
+        detail=(completed.stderr or completed.stdout or '').casefold()
+        for terms,hint in (
+            (('could not connect','connection refused','connection reset','connection timed out'),
+             '服务器连接本机文件服务失败，请检查 SafeCode 是否运行及 SSH 文件通道是否连通。'),
+            (('authorization failed','authentication failed','401 unauthorized'),
+             '本机文件服务未接受挂载凭据，请在 SafeCode 重新保存目录挂载。'),
+            (('no space left on device',),'服务器磁盘空间不足，请清理空间后重试挂载。'),
+            (('fuse','unknown filesystem type'),
+             '服务器的 FUSE 或 WebDAV 挂载组件未能启动，请检查目录挂载组件后重试。'),
+        ):
+            if any(term in detail for term in terms):
+                raise OperationError('mount_failed',hint)
+        raise OperationError('mount_failed','服务器的目录挂载命令执行失败，请检查 WebDAV 挂载组件和目标目录后重试。')
+    if not os.path.ismount(str(target)):
+        raise OperationError('mount_failed','服务器未建立实际挂载点，请检查 WebDAV 挂载组件后重试。')
+
+def check_mount_channel(port,path,user,password):
+    connection=HTTPConnection('127.0.0.1',port,timeout=5)
+    try:
+        credential=base64.b64encode((user+':'+password).encode('ascii')).decode('ascii')
+        connection.request('OPTIONS',path,headers={'Authorization':'Basic '+credential})
+        response=connection.getresponse()
+        if response.status==401:
+            raise OperationError('mount_failed','本机文件服务未接受挂载凭据，请在 SafeCode 重新保存目录挂载。')
+        if response.status==403:
+            raise OperationError('mount_target_invalid','本机文件服务无法访问所选目录，请检查目录权限后重试。')
+        if response.status!=200 or '1' not in (v.strip() for v in response.getheader('DAV','').split(',')):
+            raise OperationError('mount_failed','SSH 文件通道未返回有效的 WebDAV 响应，请重新连接服务器后重试。')
+    except (OSError,HTTPException):
+        raise OperationError('mount_failed','SSH 文件通道已监听，但无法连接本机文件服务，请检查 SafeCode 是否仍在运行。') from None
+    finally:
+        connection.close()
 
 def link_mount_alias(alias,target):
     try:user_files('alias',str(Path(alias).relative_to(home())),destination=str(target))
@@ -2554,7 +2585,11 @@ def apply_mounts(options,recover=False):
     if not 1<=len(mappings)<=12:raise OperationError('invalid_argument','请选择 1–12 组目录。')
     REDACTIONS.append(password)
     listeners=run(['ss','-H','-lnt','sport = :'+str(port)]).stdout
-    if '127.0.0.1:'+str(port) not in listeners or any(x in listeners for x in ['0.0.0.0:'+str(port),'*:'+str(port),'[::]:'+str(port)]):raise OperationError('mount_failed','反向文件端口未限定为回环地址，请检查 sshd 的 GatewayPorts 设置。')
+    endpoints=set(listeners.split())
+    if any(address+':'+str(port) in endpoints for address in ('0.0.0.0','*','[::]','::')):
+        raise OperationError('mount_failed','反向文件端口未限定为回环地址，请检查 sshd 的 GatewayPorts 设置。')
+    if '127.0.0.1:'+str(port) not in endpoints:
+        raise OperationError('mount_failed','服务器上的 SSH 反向文件端口尚未监听，请重新连接服务器后重试挂载。')
     aliases=[]
     previous_record=STATE/('mount-'+client+'.json')
     previous=json.loads(previous_record.read_text()) if previous_record.exists() else {}
@@ -2580,6 +2615,8 @@ def apply_mounts(options,recover=False):
         raise OperationError('mount_target_invalid','挂载记录已丢失，但目录仍处于挂载状态。请先核对现有挂载。')
     urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
     if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
+    for i in range(len(targets)):
+        check_mount_channel(port,f'/m{i}/',user,password)
     # 先完成不会破坏旧挂载的目录、配置和 FUSE 检查，再卸载旧挂载。
     try:
         managed=Path('/mnt/safe-code');secure_root_directory(managed,0o755);managed=managed/a['username'];secure_root_directory(managed,0o755);managed=managed/client;secure_root_directory(managed,0o755)
@@ -2629,7 +2666,7 @@ def apply_mounts(options,recover=False):
             except Exception as restore_error:log('恢复原目录挂载未完成：'+str(restore_error))
         if cleanup_error is not None:
             code=error.code if isinstance(error,OperationError) else 'mount_failed'
-            raise OperationError(code,str(error)+'\n清理未完成：'+str(cleanup_error)) from error
+            raise OperationError(code,deployment_error_text(error)+'\n清理未完成。'+deployment_error_text(cleanup_error)) from error
         raise
 
 def start_job(request):

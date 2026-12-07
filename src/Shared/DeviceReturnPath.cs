@@ -19,7 +19,8 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
     private int verifiedGeneration = -1;
     private int verificationCount;
     private long lastLease, lastVerification;
-    private volatile string? failure;
+    private sealed record FailedCheck(int Generation, InvalidOperationException Error);
+    private volatile FailedCheck? failure;
     internal string Command { get; private set; } = "";
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private static bool Recent(long time,long limit) { long age=Now-time; return age>=0 && age<limit; }
@@ -29,7 +30,7 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
         get
         {
             if(processExited())return "设备隧道进程已退出，请在 SafeCode 停用后重新启用设备接入。";
-            if(failure is {} reason)return reason;
+            if(failure is {} failed)return failed.Error.Message;
             if(!transportReady())return "设备隧道正在重连，请检查本机网络和网关连接。";
             return Volatile.Read(ref verifiedGeneration)==Volatile.Read(ref generation) && Recent(Interlocked.Read(ref lastLease),45000)
                 ? null : "正在重新确认设备租约和网关到本机的 SSH 回连，请稍后重试。";
@@ -64,6 +65,7 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
     internal async Task EnsureAsync(bool force,CancellationToken ct)
     {
         var previousProof = Volatile.Read(ref verificationCount);
+        var previousFailure = failure;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct,lifetime);
         linked.CancelAfter(TimeSpan.FromSeconds(12));
         try { await check.WaitAsync(linked.Token).ConfigureAwait(false); }
@@ -74,26 +76,37 @@ internal sealed class DeviceReturnPath(Func<CancellationToken,Task<JsonElement>>
         }
         try
         {
+            ct.ThrowIfCancellationRequested();
+            lifetime.ThrowIfCancellationRequested();
+            if (failure is {} shared && shared != previousFailure && shared.Generation == Generation)
+                throw new InvalidOperationException(shared.Error.Message, shared.Error.InnerException);
             bool needsFreshProof = force && previousProof == Volatile.Read(ref verificationCount);
-            await CheckAsync(needsFreshProof,linked.Token).ConfigureAwait(false);
+            await CheckAndRecordFailureAsync(needsFreshProof, linked.Token, ct).ConfigureAwait(false);
         }
+        finally {check.Release();}
+    }
+
+    private async Task CheckAndRecordFailureAsync(bool force, CancellationToken deadline, CancellationToken ct)
+    {
+        try { await CheckAsync(force,deadline).ConfigureAwait(false); }
         catch(Exception error) when(error is HttpRequestException or IOException or JsonException or InvalidOperationException or
                                     OperationCanceledException or TimeoutException)
         {
             ct.ThrowIfCancellationRequested();
             lifetime.ThrowIfCancellationRequested();
-            failure=error switch {
+            var message=error switch {
                 InvalidOperationException or TimeoutException => SafeCode.Core.UserErrorText.Describe(error),
                 OperationCanceledException => VerificationTimeout,
                 HttpRequestException {HttpRequestError:HttpRequestError.SecureConnectionError} => "与设备网关的 TLS 握手未完成。请先检查网络，若持续失败再核对网关证书。",
                 HttpRequestException => "无法联系设备授权网关，请检查网络和网关证书。",
                 _ => "设备网关没有返回有效的续租或 SSH 验证结果，请检查网关服务。"
             };
-            Invalidate();
-            var cause=error is OperationCanceledException ? new TimeoutException(failure,error) : error;
-            throw new InvalidOperationException(failure,cause);
+            var epoch = Interlocked.Increment(ref generation);
+            var cause=error is OperationCanceledException ? new TimeoutException(message,error) : error;
+            var wrapped = new InvalidOperationException(message,cause);
+            failure = new(epoch,wrapped);
+            throw wrapped;
         }
-        finally {check.Release();}
     }
 
     private async Task CheckAsync(bool force,CancellationToken ct)

@@ -18,7 +18,8 @@ internal static class DesktopWebHistory
     private const int ResponseLimit = 40 * 1024 * 1024;
     private const long PrefetchLimit = 96 * 1024 * 1024;
     private sealed record Entry(string Stamp, string Cwd);
-    private sealed record Pending(string Project, string Scope, string Session, string Title, long Updated, Entry Entry);
+    private sealed record Pending(string Project, string Scope, string Session, string Title, long Updated,
+                                  Entry Entry, bool Placeholder);
     private sealed class HistoryAuthorizationException() : HttpRequestException(
         "CloudCLI 网页授权不可用。请签发 Key 的网关管理员在 Safe Code「网关设置」核对 CloudCLI 网页账号授权。",null,HttpStatusCode.ServiceUnavailable);
 
@@ -264,6 +265,7 @@ internal static class DesktopWebHistory
         if (!index.RootElement.TryGetProperty("deferredSessions",out var deferred)) return;
         var running = deferred.EnumerateArray().Select(row => row.GetString()).ToHashSet();
         var before = ReadManifest(ManifestPath(root,source));
+        var nativeIds = NativeSessionIds(root);
         var pending = new List<(string File,string Project,string Session,string Scope,long Updated)>();
         foreach (var project in index.RootElement.GetProperty("projects").EnumerateArray())
         {
@@ -272,7 +274,7 @@ internal static class DesktopWebHistory
             {
                 var session = Uuid(Text(row,"id"));
                 var scope = Uuid(Text(row,"scope"));
-                if (running.Contains(session) || HasNativeScope(root,row,scope)) continue;
+                if (running.Contains(session) || SkipMirror(root,row,scope,session,nativeIds)) continue;
                 var stamp = HistoryStamp(row);
                 if (before.TryGetValue(scope,out var prior) && prior.Stamp == stamp &&
                     File.Exists(Path.Combine(root,"local_"+scope+".json"))) continue;
@@ -323,45 +325,43 @@ internal static class DesktopWebHistory
         var before = ReadManifest(manifest);
         var enabled = index.RootElement.GetProperty("developer").GetBoolean();
         var partial = IsPartial(index.RootElement);
-        if (!enabled)
-        {
-            PruneCache(cache,[]);
-            if (source is not null) return;
-        }
+        if (!enabled) PruneCache(cache,[]);
         var projectManifest = Path.Combine(root,source is null?"safecode-web-projects.json":$"safecode-web-projects-{Uuid(source)}.json");
-        var oldFolders = File.Exists(projectManifest)
-            ? JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(projectManifest)) ?? [] : Array.Empty<string>();
-        if (!enabled && before.Count == 0 && oldFolders.Length == 0) return;
+        var inactiveHistory = OtherManifests(root,"safecode-web-history",manifest).ToArray();
+        var inactiveProjects = OtherManifests(root,"safecode-web-projects",projectManifest).ToArray();
+        var otherEntries = inactiveHistory.SelectMany(ReadManifest).ToLookup(entry => entry.Key, entry => entry.Value);
+        var oldFolders = inactiveProjects.Append(projectManifest).Where(File.Exists).SelectMany(path =>
+            JsonSerializer.Deserialize<string[]>(File.ReadAllBytes(path)) ?? []).ToHashSet();
+        if (!enabled && before.Count == 0 && otherEntries.Count == 0 && oldFolders.Count == 0) return;
         var projects = Path.Combine(dataDirectory, "CloudCLI Projects", organization);
-        var folders = new HashSet<string>();
         var removed = new HashSet<string>();
         var next = new Dictionary<string, Entry>();
         var pending = new List<Pending>();
         if (enabled)
         {
+            var nativeIds = NativeSessionIds(root);
             if (index.RootElement.TryGetProperty("removedScopes", out var stale))
                 foreach (var value in stale.EnumerateArray()) removed.Add(Uuid(value.GetString()));
             foreach (var project in index.RootElement.GetProperty("projects").EnumerateArray())
             {
                 var id = Uuid(Text(project, "id"));
                 var name = Regex.Replace(Text(project, "name") ?? "", @"[^\p{L}\p{M}\p{N} ._()·-]", "_").Trim(' ', '.');
-                var cwd = Path.Combine(projects, id, name.Length == 0 ? "CloudCLI" : name[..Math.Min(name.Length, 60)]);
-                Directory.CreateDirectory(cwd);
-                folders.Add(cwd);
                 var directory = Text(project,"directory");
-                if (directory != null && Path.IsPathFullyQualified(directory) && Directory.Exists(directory))
-                    cwd = directory;
+                var placeholder = directory == null || !Path.IsPathFullyQualified(directory) || !Directory.Exists(directory);
+                var cwd = placeholder
+                    ? Path.Combine(projects, id, name.Length == 0 ? "CloudCLI" : name[..Math.Min(name.Length, 60)])
+                    : directory!;
                 foreach (var row in project.GetProperty("sessions").EnumerateArray())
                 {
                     var scope = Uuid(Text(row, "scope"));
-                    if (HasNativeScope(root,row,scope)) continue;
                     var session = Uuid(Text(row, "id"));
+                    if (SkipMirror(root,row,scope,session,nativeIds)) continue;
                     var updated = Timestamp(row, "updated", 0);
                     var stamp = HistoryStamp(row);
                     var entry = new Entry(stamp, cwd);
                     var metadata = Path.Combine(root, "local_"+scope+".json");
-                    if (source is not null && File.Exists(metadata) &&
-                        (!before.ContainsKey(scope) || !IsStagedMirror(metadata,staging))) continue;
+                    if (File.Exists(metadata) && !IsStagedMirror(metadata,staging,scope)) continue;
+                    if (partial && otherEntries.Contains(scope) && !before.ContainsKey(scope)) continue;
                     next.Add(scope, entry);
                     if (before.TryGetValue(scope, out var prior) && File.Exists(metadata))
                     {
@@ -369,10 +369,11 @@ internal static class DesktopWebHistory
                             MigrateMirror(metadata, staging, scope);
                         else
                             SetMissingMirrorMode(metadata);
-                        if (prior == entry || prior == new Entry(stamp[MirrorFormat.Length..],cwd))
+                        if ((prior == entry || prior == new Entry(stamp[MirrorFormat.Length..],cwd)) &&
+                            (!placeholder || Directory.Exists(cwd)))
                             continue;
                     }
-                    pending.Add(new(id, scope, session, Text(row, "title") ?? "CloudCLI", updated, entry));
+                    pending.Add(new(id, scope, session, Text(row, "title") ?? "CloudCLI", updated, entry, placeholder));
                 }
             }
         }
@@ -396,8 +397,7 @@ internal static class DesktopWebHistory
                     if (Text(response!.RootElement, "scope") != row.Scope)
                         throw new InvalidDataException("CloudCLI 返回了错误的网页会话。");
                     var messages = response.RootElement.GetProperty("messages");
-                    WriteSession(root, staging, row, messages, fallbackModel);
-                    if (messages.GetArrayLength() == 0) retry.Add(row.Scope);
+                    if (!WriteSession(root, staging, row, messages, fallbackModel)) retry.Add(row.Scope);
                 }
                 catch (HttpRequestException error) when (CanDeferSession(error,token))
                 {
@@ -410,24 +410,34 @@ internal static class DesktopWebHistory
         if (allDeferred) partial = true;
         // A missing, unfinished or temporarily unreadable transcript is eligible for the next sync.
         foreach (var scope in retry) next[scope] = next[scope] with { Stamp = "" };
-        if (source is not null || partial)
+        if (partial)
         {
             foreach (var (scope, entry) in before) next.TryAdd(scope,entry);
-            folders.UnionWith(oldFolders);
         }
-        foreach (var scope in source is null && !partial ? before.Keys.Concat(removed).Except(next.Keys):[])
+        else
         {
-            Uuid(scope);
-            var file = Path.Combine(root, "local_"+scope+".json");
-            if (File.Exists(file))
-                File.Move(file, Path.Combine(staging, "safecode-inactive-"+scope+".json"), overwrite:true);
+            // The complete index authorizes this source's mirrors. Hide other
+            // staged records, retaining their metadata and transcript on disk.
+            var keep = next.Keys.Except(retry.Where(scope => otherEntries.Contains(scope) && !before.ContainsKey(scope)));
+            foreach (var scope in before.Keys.Concat(otherEntries.Select(entry => entry.Key)).Concat(removed).Except(keep))
+            {
+                Uuid(scope);
+                var file = Path.Combine(root, "local_"+scope+".json");
+                if (IsStagedMirror(file,staging,scope))
+                    File.Move(file, Path.Combine(staging, "safecode-inactive-"+scope+".json"), overwrite:true);
+            }
+            foreach (var path in inactiveHistory.Concat(inactiveProjects)) File.Delete(path);
         }
-        foreach (var folder in partial ? [] : oldFolders.Concat(before.Values.Select(entry => entry.Cwd)).Distinct().Except(folders))
+        var folders = next.Values.Select(entry => entry.Cwd)
+            .Where(folder => IsManagedProject(folder,projects) && Directory.Exists(folder)).ToHashSet();
+        if (partial) folders.UnionWith(oldFolders);
+        var previousFolders = oldFolders.Concat(before.Values.Select(entry => entry.Cwd))
+            .Concat(otherEntries.SelectMany(entries => entries).Select(entry => entry.Cwd));
+        foreach (var folder in partial ? [] : previousFolders.Distinct().Except(folders))
         {
             var parent = Path.GetDirectoryName(folder);
-            if (parent == null || Path.GetDirectoryName(parent) != projects ||
-                !Guid.TryParseExact(Path.GetFileName(parent), "D", out _) || !Directory.Exists(folder) ||
-                Path.GetFullPath(folder) != folder || File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint)) continue;
+            if (!IsManagedProject(folder,projects) || parent == null || !Directory.Exists(folder) ||
+                File.GetAttributes(parent).HasFlag(FileAttributes.ReparsePoint)) continue;
             // Only remove empty directories directly created by this mirror.
             foreach (var path in new[] {folder, parent})
                 if (Directory.Exists(path) && !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) &&
@@ -494,16 +504,68 @@ internal static class DesktopWebHistory
     private static Dictionary<string,Entry> ReadManifest(string path) =>
         File.Exists(path) ? JsonSerializer.Deserialize<Dictionary<string,Entry>>(File.ReadAllBytes(path)) ?? new() : new();
 
-    private static bool IsStagedMirror(string metadata,string staging)
+    private static IEnumerable<string> OtherManifests(string root,string prefix,string active)
     {
-        using var record=JsonDocument.Parse(File.ReadAllBytes(metadata));
-        return Text(record.RootElement,"stagedTranscriptPath") is string transcript &&
-            Path.GetDirectoryName(transcript)==staging && File.Exists(transcript);
+        if (!Directory.Exists(root)) yield break;
+        foreach (var path in Directory.EnumerateFiles(root,prefix+"*.json"))
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (path != active && (name == prefix || name.StartsWith(prefix+"-",StringComparison.Ordinal) &&
+                Guid.TryParseExact(name[(prefix.Length+1)..],"D",out _)))
+                yield return path;
+        }
     }
 
-    private static bool HasNativeScope(string root,JsonElement row,string scope) =>
-        row.TryGetProperty("localScopes",out var scopes) && scopes.EnumerateArray().Select(local => Uuid(local.GetString()))
-            .Any(id => id != scope && File.Exists(Path.Combine(root,"local_"+id+".json")));
+    private static bool IsManagedProject(string folder,string projects) =>
+        Path.IsPathFullyQualified(folder) && Path.GetFullPath(folder) == folder &&
+        Path.GetDirectoryName(folder) is {} parent && Path.GetDirectoryName(parent) == projects &&
+        Guid.TryParseExact(Path.GetFileName(parent),"D",out _);
+
+    private static bool IsStagedMirror(JsonElement record,string staging,string scope) =>
+        Text(record,"importedFrom") == "local-1p-code" && Text(record,"cliSessionId") == scope &&
+        Text(record,"stagedTranscriptPath") == Path.Combine(staging,scope+".jsonl");
+
+    private static bool IsStagedMirror(string metadata,string staging,string scope)
+    {
+        if (!File.Exists(metadata)) return false;
+        try
+        {
+            if (File.GetAttributes(metadata).HasFlag(FileAttributes.ReparsePoint)) return false;
+            using var record=JsonDocument.Parse(File.ReadAllBytes(metadata));
+            return IsStagedMirror(record.RootElement,staging,scope);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return false; }
+    }
+
+    private static HashSet<string> NativeSessionIds(string root)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(root)) return ids;
+        var staging = Path.Combine(root,"imported-staging");
+        foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file)[6..],"D",out var ui)) continue;
+            var scope = ui.ToString("D");
+            try
+            {
+                if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) continue;
+                using var record = JsonDocument.Parse(File.ReadAllBytes(file));
+                if (IsStagedMirror(record.RootElement,staging,scope)) continue;
+                if (Guid.TryParse(Text(record.RootElement,"cliSessionId"),out var cli)) ids.Add(cli.ToString("D"));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+            ids.Add(scope);
+        }
+        return ids;
+    }
+
+    private static bool SkipMirror(string root,JsonElement row,string scope,string session,HashSet<string> nativeIds)
+    {
+        IEnumerable<string> ids = row.TryGetProperty("localScopes",out var scopes)
+            ? scopes.EnumerateArray().Select(local => Uuid(local.GetString())).Prepend(session).Prepend(scope)
+            : [scope,session];
+        return ids.Any(id => nativeIds.Contains(id) || File.Exists(Path.Combine(root,"deleted_"+id)));
+    }
 
     private static string HistoryStamp(JsonElement row) => MirrorFormat+row.GetProperty("updated").GetRawText()
         +"/"+row.GetProperty("count").GetRawText()+"/"+Text(row,"title");
@@ -600,13 +662,13 @@ internal static class DesktopWebHistory
             {
                 if (!Directory.Exists(root)) continue;
                 var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
-                if (files.TryGetValue(session,out var known) && Path.GetDirectoryName(known) == root &&
-                    TryRead(known,session,out var mode)) return mode;
-                if (TryRead(direct,session,out mode))
+                if (TryRead(direct,session,out var mode))
                 {
                     files[session]=direct;
                     return mode;
                 }
+                if (files.TryGetValue(session,out var known) && known != direct &&
+                    Path.GetDirectoryName(known) == root && TryRead(known,session,out mode)) return mode;
                 foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
                 {
                     if (file == direct) continue;
@@ -632,8 +694,16 @@ internal static class DesktopWebHistory
             using var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
             using var record = JsonDocument.Parse(stream);
             var value = record.RootElement;
-            if (!Guid.TryParse(Text(value,"cliSessionId"),out var cli) || cli != session) return null;
+            if (!MatchesSession(value,path,session) || Text(value,"permissionMode") != "plan") return null;
             return Text(value,"cwd");
+        }
+
+        private static bool MatchesSession(JsonElement value,string file,Guid session)
+        {
+            if (Guid.TryParse(Text(value,"cliSessionId"),out var cli) && cli == session) return true;
+            var name = "local_"+session.ToString("D");
+            return Path.GetFileNameWithoutExtension(file).Equals(name,StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Text(value,"sessionId"),name,StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool TryRead(string file,Guid session,out string? mode)
@@ -645,11 +715,10 @@ internal static class DesktopWebHistory
                 using var stream = new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
                 using var record = JsonDocument.Parse(stream);
                 var value=record.RootElement;
-                if (value.ValueKind != JsonValueKind.Object ||
-                    !Guid.TryParse(Text(value,"cliSessionId"),out var cli) || cli != session) return false;
+                if (!MatchesSession(value,file,session)) return false;
                 mode=Text(value,"permissionMode");
                 if (mode == "manual") mode="default";
-                return true;
+                return !string.IsNullOrEmpty(mode);
             }
             catch (FileNotFoundException) { return false; }
         }
@@ -753,7 +822,7 @@ internal static class DesktopWebHistory
         catch (JsonException) { return false; }
     }
 
-    private static void WriteSession(string root, string staging, Pending row, JsonElement messages, string fallbackModel)
+    private static bool WriteSession(string root, string staging, Pending row, JsonElement messages, string fallbackModel)
     {
         var sessionId = "local_"+row.Scope;
         var transcript = Path.Combine(staging, row.Scope+".jsonl");
@@ -789,20 +858,33 @@ internal static class DesktopWebHistory
             output.WriteByte((byte)'\n');
             parent = id;
         }
-        DesktopKeyAccess.WriteProfileFile(transcript, output.ToArray());
         var metadataPath = Path.Combine(root,sessionId+".json");
+        if (output.Length == 0 || File.Exists(Path.Combine(root,"deleted_"+row.Scope))) return false;
         var mode = "auto";
         if (File.Exists(metadataPath))
         {
             using var previous = JsonDocument.Parse(File.ReadAllBytes(metadataPath));
+            if (!IsStagedMirror(previous.RootElement,staging,row.Scope)) return false;
             mode = Text(previous.RootElement,"permissionMode") ?? mode;
         }
+        else
+        {
+            var inactive = Path.Combine(staging,"safecode-inactive-"+row.Scope+".json");
+            if (IsStagedMirror(inactive,staging,row.Scope))
+            {
+                using var previous = JsonDocument.Parse(File.ReadAllBytes(inactive));
+                mode = Text(previous.RootElement,"permissionMode") ?? mode;
+            }
+        }
+        if (row.Placeholder) Directory.CreateDirectory(row.Entry.Cwd);
+        DesktopKeyAccess.WriteProfileFile(transcript, output.ToArray());
         DesktopKeyAccess.WriteProfileFile(metadataPath, JsonSerializer.SerializeToUtf8Bytes(new
         {
             sessionId, cliSessionId=row.Scope, cwd=row.Entry.Cwd, originCwd=row.Entry.Cwd, title=row.Title,
             createdAt=created == 0 ? updated : created, lastActivityAt=updated, indexedAt=updated, titleSetAtMs=updated,
             model, isArchived=false, permissionMode=mode, importedFrom="local-1p-code", stagedTranscriptPath=transcript
         }));
+        return true;
     }
 
     internal static async Task<JsonDocument?> GetAsync(HttpClient client, string url, bool optional, CancellationToken ct,

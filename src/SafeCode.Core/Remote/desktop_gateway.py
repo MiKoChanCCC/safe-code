@@ -5778,7 +5778,9 @@ class CloudCliBackend:
             return self.local_reply(data['model'], 'OK')
         if (not attachments and len(original) == 1 and not scope
                 and not data.get('tools') and not data.get('system') and task == '.'):
-            raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
+            # Older Desktop builds send an unscoped connectivity probe without
+            # the one-token limit. It must not start a CloudCLI turn.
+            return self.local_reply(data['model'], 'OK')
         if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
             title = cloudcli_title_response(title_task, data)
