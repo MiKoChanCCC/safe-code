@@ -607,7 +607,7 @@ internal static class DesktopWebHistory
         private readonly string[] userDirectories = alternateDirectories.Length == 0
             ? AccountDirectories(userData) : [userData, .. alternateDirectories];
 
-        private IEnumerable<string> SessionRoots()
+        private IEnumerable<string> SessionRoots(bool includeChatProfiles = false)
         {
             var org = Uuid(organization);
             string? accountId = null;
@@ -625,7 +625,8 @@ internal static class DesktopWebHistory
             foreach (var directory in userDirectories.Distinct(comparer))
             {
                 var root = Path.Combine(directory,"claude-code-sessions",accountId,org);
-                if (!Directory.Exists(root)) continue;
+                if (!Directory.Exists(root) &&
+                    (!includeChatProfiles || !Directory.Exists(ChatRoot(directory,accountId,org)))) continue;
                 try { File.GetAttributes(Path.Combine(directory,"config.json")); }
                 catch (FileNotFoundException)
                 {
@@ -659,31 +660,61 @@ internal static class DesktopWebHistory
             // A Windows package can have an account config beside its managed
             // profile while the matching native session is in LocalAppData.
             foreach (var root in SessionRoots())
+                if (ReadRoot(root,session) is { } mode) return mode;
+            return ReadCowork(session);
+        }
+
+        private string? ReadRoot(string root,Guid session,bool cowork = false)
+        {
+            if (!Directory.Exists(root)) return null;
+            var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
+            if (TryRead(direct,session,out var mode,cowork))
             {
-                if (!Directory.Exists(root)) continue;
-                var direct = Path.Combine(root,"local_"+session.ToString("D")+".json");
-                if (TryRead(direct,session,out var mode))
+                files[session]=direct;
+                return mode;
+            }
+            if (files.TryGetValue(session,out var known) && known != direct &&
+                Path.GetDirectoryName(known) == root && TryRead(known,session,out mode,cowork)) return mode;
+            foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
+            {
+                if (file == direct) continue;
+                try
                 {
-                    files[session]=direct;
-                    return mode;
+                    if (!TryRead(file,session,out mode,cowork)) continue;
                 }
-                if (files.TryGetValue(session,out var known) && known != direct &&
-                    Path.GetDirectoryName(known) == root && TryRead(known,session,out mode)) return mode;
-                foreach (var file in Directory.EnumerateFiles(root,"local_*.json"))
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
                 {
-                    if (file == direct) continue;
-                    try
-                    {
-                        if (!TryRead(file,session,out mode)) continue;
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
-                    {
-                        // Desktop may be writing another session while this one sends.
-                        continue;
-                    }
-                    files[session]=file;
-                    return mode;
+                    // Desktop may be writing another session while this one sends.
+                    continue;
                 }
+                files[session]=file;
+                return mode;
+            }
+            return null;
+        }
+
+        private static string ChatRoot(string profile,string account,string organization) =>
+            Path.Combine(profile,"local-agent-mode-sessions",account[..8],organization[..8]);
+
+        private string? ReadCowork(Guid session)
+        {
+            // Unified Claude stores local Chat sessions under short account and
+            // organization directories. The origin record confirms the full organization.
+            foreach (var codeRoot in SessionRoots(includeChatProfiles:true))
+            {
+                var codeDirectory = new DirectoryInfo(codeRoot);
+                var account = codeDirectory.Parent;
+                var profile = account?.Parent?.Parent;
+                if (profile == null) continue;
+                var org = codeDirectory.Name;
+                var root = ChatRoot(profile.FullName,account!.Name,org);
+                var origin = root+".profile-origin.json";
+                if (!Directory.Exists(root) || !File.Exists(origin)) continue;
+                using var stream = new FileStream(origin,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+                using var metadata = JsonDocument.Parse(stream);
+                if (Text(metadata.RootElement,"mode") != "local" ||
+                    !string.Equals(Text(metadata.RootElement,"org"),org,StringComparison.OrdinalIgnoreCase)) continue;
+                if (ReadRoot(root,session,cowork:true) is { } mode) return mode;
             }
             return null;
         }
@@ -706,17 +737,18 @@ internal static class DesktopWebHistory
                 string.Equals(Text(value,"sessionId"),name,StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool TryRead(string file,Guid session,out string? mode)
+        private static bool TryRead(string file,Guid session,out string? mode,bool cowork=false)
         {
             mode=null;
             if (!File.Exists(file)) return false;
             try
             {
+                if (cowork && File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) return false;
                 using var stream = new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
                 using var record = JsonDocument.Parse(stream);
                 var value=record.RootElement;
                 if (!MatchesSession(value,file,session)) return false;
-                mode=Text(value,"permissionMode");
+                mode=Text(value,"permissionMode") ?? (cowork ? "cowork" : null);
                 if (mode == "manual") mode="default";
                 return !string.IsNullOrEmpty(mode);
             }

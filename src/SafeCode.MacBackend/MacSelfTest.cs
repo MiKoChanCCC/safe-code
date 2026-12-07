@@ -48,6 +48,19 @@ internal static class MacSelfTest
             SetAccount(profile,first);
             if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != native)
                 throw new Exception("未从同账户的原生会话目录读取计划模式。");
+            var coworkSession = Guid.NewGuid();
+            var cowork = Path.Combine(native,"local-agent-mode-sessions",first.ToString("D")[..8]);
+            var coworkRoot = Directory.CreateDirectory(Path.Combine(cowork,organization[..8])).FullName;
+            var coworkId = "local_"+Guid.NewGuid().ToString("D");
+            File.WriteAllText(Path.Combine(coworkRoot,coworkId+".json"),
+                JsonSerializer.Serialize(new {sessionId=coworkId,cliSessionId=coworkSession}));
+            var origin = Path.Combine(cowork,organization[..8]+".profile-origin.json");
+            File.WriteAllText(origin,JsonSerializer.Serialize(new {mode="local",org=Guid.NewGuid()}));
+            if (modes.Read(coworkSession) != null)
+                throw new Exception("Chat 权限模式跨越了当前组织。");
+            File.WriteAllText(origin,JsonSerializer.Serialize(new {mode="local",org=organization}));
+            if (modes.Read(coworkSession) != "cowork" || modes.Read(Guid.NewGuid()) != null)
+                throw new Exception("未区分已确认的 Chat 会话和缺失权限模式的 Code 会话。");
             var preferred = Record(profile,first,organization);
             File.WriteAllText(preferred,JsonSerializer.Serialize(new {cliSessionId=session}));
             if (modes.Read(session) != "plan")

@@ -240,6 +240,7 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
             foreach (var label in ambiguous) labels.Remove(label);
         }
         foreach (var (english,chinese) in SettingsAdditions) labels[english] = chinese;
+        labels.Remove("settings.json");
         DesktopKeyAccess.WriteProfileFile(output,JsonSerializer.SerializeToUtf8Bytes(labels));
         DesktopKeyAccess.WriteProfileFile(stamp,System.Text.Encoding.UTF8.GetBytes(fingerprint));
     }

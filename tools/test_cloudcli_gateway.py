@@ -5108,8 +5108,19 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')
             self.assertEqual(len(sent), 6)
             turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
-            manager.run(turn, session_header=scope, permission_mode='native')
+            reply = manager.run(turn, session_header=scope, permission_mode='native')
             self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
+            turn['messages'].extend([{'role':'assistant','content':reply['content']},
+                                     {'role':'user','content':'Continue from unified Chat.'}])
+            del turn['safeguards']
+            reply = manager.run(turn, session_header=scope, permission_mode='cowork')
+            self.assertEqual(sent[-1]['options']['permissionMode'], 'default')
+            turn['messages'].extend([{'role':'assistant','content':reply['content']},
+                                     {'role':'user','content':'Continue with the native Auto signal.'}])
+            turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
+            manager.run(turn, session_header=scope, permission_mode='cowork')
+            self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
+            self.assertEqual(len({item['sessionId'] for item in sent}),1)
         self.assertFalse(self.cloud.requests)
 
     def test_public_auto_requires_web_authorization_and_never_uses_agent_api(self):

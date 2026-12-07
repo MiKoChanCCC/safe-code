@@ -455,7 +455,7 @@ class PublicHandler(Handler):
         # Older gateways reject these paths before dispatch instead of running a manual turn in Auto.
         path, separator, query = self.path.partition('?')
         mode = path.removeprefix('/v1/cloudcli/messages/')
-        self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode == 'native') else None
+        self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode in ('native','cowork')) else None
         if self.desktop_permission is not None:
             self.path = MESSAGES_PATH + separator + query
         elif path in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):

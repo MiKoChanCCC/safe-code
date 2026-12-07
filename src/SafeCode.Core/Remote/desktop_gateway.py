@@ -720,8 +720,9 @@ DESKTOP_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk')
 
 def desktop_permission_mode(data, selected=None):
     """Use a session selection or a versioned native signal, never client tool rules."""
-    if selected == 'native':
-        selected = None  # Desktop has no saved selection yet. The native request may supply it.
+    fallback = 'default' if selected == 'cowork' else None
+    if selected in ('native', 'cowork'):
+        selected = None
     safeguards = data.get('safeguards')
     contexts = [item.get('classifier_context') for item in safeguards
                 if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use'] if isinstance(safeguards, list) else []
@@ -736,8 +737,8 @@ def desktop_permission_mode(data, selected=None):
             if selected is not None and wire is not None and selected != wire:
                 raise CloudCliError('本次请求与桌面会话的权限模式不一致，请确认当前模式后重试。', 409,
                                     route_reason='permission_mode_mismatch')
-            return selected or wire
-    return selected
+            return selected or wire or fallback
+    return selected or fallback
 
 
 SIDE_QUESTION_PREFIX = '<system-reminder>This is a side question from the user.'
