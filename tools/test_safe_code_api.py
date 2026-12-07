@@ -318,9 +318,10 @@ class SafeCodeApiTest(unittest.TestCase):
         self.assertEqual(self.registry.project_bindings(updated['id']), [{**entry, **windows}])
         self.assertEqual(self.registry.project_bindings(issued['id']), [{**entry, **binding}])
 
-    def test_turn_footer_uses_key_ledger_and_cached_windows_only(self):
+    def test_turn_footer_uses_key_ledger_and_ignores_expired_windows(self):
         gateway = object.__new__(server.PublicServer)
         gateway.registry = self.registry
+        gateway.config = {'cloudcli': None}
         gateway.subscription = {'windows': {}}
         gateway.subscription_path = self.root/'snapshot'
         digest, other = self.digests[:2]
@@ -340,6 +341,82 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
             gateway.remember_subscription({'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
             self.assertIn('5 小时暂无记录 · 7 天暂无记录', gateway.account_footer(digest, model, {})[1])
+
+    def test_turn_footer_subtracts_only_the_unbilled_part_of_realtime_usage(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.registry = self.registry
+        gateway.config = {'cloudcli': None}
+        gateway.subscription = {'windows': {}}
+        digest = self.digests[0]
+        self.registry.update(digest, '', 0, budget_nanos=1_000_000_000)
+        model = 'claude-sonnet-5-5'
+        summary = {'input_tokens': 40_000}
+        meter = server.RealtimeUsage(self.registry, digest, self.root)
+        receipt = {('native-message', model): {**dict.fromkeys(server.USAGE_FIELDS, 0), 'input_tokens': 10_000}}
+        meter.unlogged = self.registry.record_live_usage(digest, 'native-session', receipt)
+        meter.samples = receipt
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 980_000_000)
+        self.assertEqual(gateway.account_footer(digest, model, summary, meter)[0], 'Key 余额 $0.9200')
+        metered_tokens, covered = meter.take_settlement()
+        self.assertEqual(metered_tokens, 10_000)
+        self.registry.record(digest, model, False, server.unmetered_usage(summary, covered))
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
+
+    def test_concurrent_replies_share_a_bounded_plugin_refresh_and_retry_on_the_next_completion(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.config = {'cloudcli': {'desktopQuestions': {'fixture': True}}}
+        gateway.lock = threading.Lock()
+        gateway.usage_lock = threading.Lock()
+        gateway.reply_subscription_done = None
+        gateway.subscription_path = self.root/'snapshot'
+        sampled = int(time.time())
+        gateway.subscription = {'state':'available','source':'cloudcli_plugin','sampled_at':sampled-10,
+                                'windows':{'five_hour':{'used':30}}}
+        entered, release = threading.Event(), threading.Event()
+        def plugin(method, path, **options):
+            if path == '/api/plugins':
+                return {'plugins':[{'name':'claude-usage','enabled':True}]}
+            self.assertEqual((method,path), ('GET','/api/plugins/claude-usage/rpc/live'))
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('fixture never released')
+            return {'fetchedAt':sampled*1000,'limits':[{'kind':'session','percent':40}]}
+
+        web_request = Mock(side_effect=plugin)
+        gateway.catalog_backend = SimpleNamespace(web_request=web_request)
+        with patch.dict(os.environ, {}, clear=True), patch.object(server, 'REPLY_SUBSCRIPTION_WAIT', .05), \
+                patch.object(server, 'read_subscription') as legacy, ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(gateway.subscription_after_reply)
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(gateway.subscription_after_reply)
+                self.assertEqual(first.result(timeout=1)['windows']['five_hour']['used'], 30)
+                self.assertEqual(second.result(timeout=1)['windows']['five_hour']['used'], 30)
+                self.assertEqual(web_request.call_count, 2)
+            finally:
+                release.set()
+                self.assertTrue(gateway.reply_subscription_done.wait(2))
+            self.assertEqual(gateway.subscription['windows']['five_hour']['used'], 40)
+            gateway.subscription_after_reply()
+            self.assertTrue(gateway.reply_subscription_done.wait(2))
+            self.assertEqual(web_request.call_count, 4)
+            legacy.assert_not_called()
+
+    def test_automatic_reply_refresh_never_starts_the_legacy_cli(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.config = {'cloudcli': {'desktopQuestions': {'fixture': True}}}
+        gateway.lock = threading.Lock()
+        gateway.usage_lock = threading.Lock()
+        gateway.reply_subscription_done = None
+        gateway.subscription = {'state': 'unavailable', 'windows': {}}
+        gateway.catalog_backend = SimpleNamespace(web_request=Mock())
+        with patch.object(server, 'plugin_subscription', side_effect=PluginUsageUnavailable(
+                'claude_usage_login_unsupported', '当前登录方式无法查询额度。')) as plugin, \
+                patch.object(server, 'read_subscription') as legacy:
+            result = gateway.subscription_after_reply()
+        self.assertEqual(result['code'], 'claude_usage_login_unsupported')
+        plugin.assert_called_once()
+        legacy.assert_not_called()
 
     def wait_for(self, predicate):
         start=time.monotonic()

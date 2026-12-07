@@ -1,6 +1,7 @@
 """Standalone TLS Messages API for the SafeCode desktop bridge, independent of SSH leases."""
 import argparse
 import base64
+from contextlib import nullcontext
 import errno
 import fcntl
 import hashlib
@@ -37,12 +38,13 @@ from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, Di
                                installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptBlocked, PromptReviewer
-from realtime_usage import RealtimeUsage, USAGE_FIELDS
+from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 95
+GATEWAY_REVISION = 96
+REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -142,9 +144,7 @@ class PublicManager(Manager):
             metered_tokens += added
             for field, count in observed.items():
                 covered[field] += count
-        remainder = {field: max(0, summary.get(field, 0) - covered[field]) for field in covered}
-        remainder['one_hour_cache_writes'] = min(remainder['one_hour_cache_writes'], remainder['cache_creation_input_tokens'])
-        return remainder, metered_tokens
+        return unmetered_usage(summary, covered), metered_tokens
 
 
 class AdminServer(socketserver.ThreadingUnixStreamServer):
@@ -759,6 +759,7 @@ class PublicServer(ThreadingHTTPServer):
         self.accounts = {}
         self.lock = threading.Lock()
         self.usage_lock = threading.Lock()
+        self.reply_subscription_done = None
         self.subscription = {'state': 'unavailable', 'windows': {}}
         self.subscription_path = root/'subscription-snapshot.json'
         try:
@@ -849,7 +850,7 @@ class PublicServer(ThreadingHTTPServer):
                 m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
                                            'pairedDevice':device}, review_prompt=self.review_prompt)
                 m.answer_translator = self.review_prompt.answer_translator
-                m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
+                m.account_footer = lambda model, usage, meter: self.account_footer(digest, model, usage, meter)
                 if m.cloudcli:
                     m.cloudcli.parallel = True
 
@@ -930,7 +931,7 @@ class PublicServer(ThreadingHTTPServer):
                 self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
             return self.catalog_backend
 
-    def refresh_subscription(self):
+    def refresh_subscription(self, *, allow_legacy=True):
         if not self.usage_lock.acquire(blocking=False):
             return {**self.subscription, 'state': 'loading'}
         try:
@@ -940,7 +941,7 @@ class PublicServer(ThreadingHTTPServer):
                                                  '请在网关设置中授权 CloudCLI 网页账户，再查询 Claude 用量。')
                 sample = plugin_subscription(self.cloudcli_management_backend().web_request)
             except PluginUsageUnavailable as error:
-                if error.code == 'claude_usage_login_unsupported':
+                if allow_legacy and error.code == 'claude_usage_login_unsupported':
                     # The plugin did not query upstream for this login method.
                     try:
                         windows = read_subscription(timeout=6)
@@ -960,24 +961,49 @@ class PublicServer(ThreadingHTTPServer):
         finally:
             self.usage_lock.release()
 
-    def account_footer(self, digest, model, usage):
+    def refresh_reply_subscription(self, done):
+        try:
+            self.refresh_subscription(allow_legacy=False)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger(__name__).warning('对话完成后的 Claude 用量查询未能保存。')
+        finally:
+            done.set()
+
+    def subscription_after_reply(self):
+        if not (self.config['cloudcli'] or {}).get('desktopQuestions'):
+            return self.subscription
+        with self.lock:
+            done = self.reply_subscription_done
+            if done is None or done.is_set():
+                done = self.reply_subscription_done = threading.Event()
+                worker = threading.Thread(target=self.refresh_reply_subscription, args=(done,), daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    done.set()
+        done.wait(REPLY_SUBSCRIPTION_WAIT)
+        return self.subscription
+
+    def account_footer(self, digest, model, usage, meter=None):
+        sample = self.subscription_after_reply()
         # The response is saved for replay before the handler posts the charge.
-        # Include this turn once, using the same prices as the ledger.
+        # Subtract only the part of this turn that the live meter has not billed.
         amount = '暂不可用'
         try:
-            balance = self.registry.balance(digest)
-            if balance is not None:
-                remaining = balance['remaining_nanos']
-                if remaining is None:
-                    amount = '不限额'
-                else:
-                    cost, _ = usage_price(model, usage)
-                    nanos = max(0, remaining - cost)
-                    amount = '< $0.0001' if 0 < nanos < 100_000 else f'${nanos / 1_000_000_000:.4f}'
+            with meter.lock if meter is not None else nullcontext():
+                balance = self.registry.balance(digest)
+                if balance is not None:
+                    remaining = balance['remaining_nanos']
+                    if remaining is None:
+                        amount = '不限额'
+                    else:
+                        unpaid = unmetered_usage(usage, meter.covered_usage()) if meter is not None else usage
+                        cost, _ = usage_price(model, unpaid)
+                        nanos = max(0, remaining - cost)
+                        amount = '< $0.0001' if 0 < nanos < 100_000 else f'${nanos / 1_000_000_000:.4f}'
         except sqlite3.Error:
             pass
 
-        sample = self.subscription
         windows = sample['windows']
         values = []
         for key, label in (('five_hour', '5 小时'), ('seven_day', '7 天')):

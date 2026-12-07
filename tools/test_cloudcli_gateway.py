@@ -275,6 +275,26 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertNotIn('已接收任务', text)
         stream.thinking.assert_any_call('\n\n[SafeCode] 已接收任务\n\n')
 
+    def test_footer_is_visible_after_the_answer_in_streaming_and_buffered_replies(self):
+        from unittest.mock import Mock
+
+        for stream in (Mock(), None):
+            with self.subTest(streaming=stream is not None):
+                progress = gateway.CloudCliProgress(stream, None)
+                progress.account_footer = Mock(return_value=(
+                    'Key 余额 $0.9200', '账户额度（上次查询） · 5 小时剩余 75%'))
+                progress.notice('已接收任务')
+                progress.feed({'kind':'text','role':'assistant','content':'测试回答。'})
+                progress.account_footer.assert_not_called()
+                usage = {'input_tokens': 100}
+                parts = progress.finish(usage)
+                progress.account_footer.assert_called_once_with(None, usage, None)
+                footers = '\n\n> **SafeCode** · Key 余额 $0.9200\n\n> **SafeCode** · 账户额度（上次查询） · 5 小时剩余 75%\n\n'
+                self.assertEqual(parts[-1], {'type':'text','text':'测试回答。'+footers})
+                self.assertTrue(all('Key 余额' not in item.get('thinking', '') for item in parts))
+                if stream is not None:
+                    stream.text.assert_called_with(footers)
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()

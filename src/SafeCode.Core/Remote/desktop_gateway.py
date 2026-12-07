@@ -2268,8 +2268,9 @@ class CloudCliProgress:
         if not self.has_assistant_text and not self.sent:
             self.notice('CloudCLI 已完成本轮，未返回额外的助手文字', alert=True)
         if self.account_footer is not None and usage is not None:
-            for line in self.account_footer(self.reported_model or self.model, usage):
-                self.notice(line)
+            self.flush_answer()
+            lines = self.account_footer(self.reported_model or self.model, usage, self.live_usage)
+            self.write_part(''.join('\n\n> **SafeCode** · '+line for line in lines)+'\n\n')
         return self.take_content()
 
     def take_content(self):
