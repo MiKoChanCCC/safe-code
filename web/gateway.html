@@ -213,6 +213,7 @@
         <label>网关默认后端<select id="backend-value"><option value="">未设置（有 CloudCLI 配置时用 CloudCLI）</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select></label>
         <p class="muted">CloudCLI 把任务交远端执行（旧行为）；忠实代理透传提示词/工具/历史、工具在本机执行（更还原原版）。</p>
         <label class="prompt-review-switch"><span>整体替换系统提示<small>关＝追加：保留 CLI 原生身份＋Desktop 提示，指纹风险低、手感略逊。开＝替换：仅 Desktop 提示，最还原但指纹更显眼。</small></span><input id="backend-prompt-replace" type="checkbox" role="switch"></label>
+        <p class="muted"><strong>控制风险两前提：</strong>① 单用户自用（不分发/转售 Key）；② 保持默认 append。replace 仅在自用且接受更高上游指纹时开启。</p>
         <p class="muted">未单独选择后端的 Key 跟随此默认。保存后需重启网关服务生效；干净 VPS 设为忠实代理后可免 CloudCLI 手动配置公网。</p>
         <p id="backend-status" class="notice" role="status"></p>
       </div>
@@ -260,6 +261,7 @@
     <form id="key-form">
       <header class="dialog-heading"><h2 id="editor-title">创建密钥</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
       <div class="dialog-content">
+        <p class="muted"><strong>安全前提：</strong>Key 仅限本人自用；向他人分发或转售订阅违反 Anthropic 条款，显著抬高封号风险。</p>
         <label>备注<input type="text" id="note" maxlength="120" placeholder="例如：工作笔记本"></label>
         <label>每分钟请求上限<input type="number" id="rpm" min="0" max="600" step="1" value="0" required><small>设为 0 时不限频。</small></label>
         <label id="budget-field" hidden>累计额度（美元）<input type="number" id="budget" min="0" max="1000000" step="0.01" placeholder="留空不限额" disabled><small id="budget-detail">从额度扣除估算费用。余额用完后暂停新请求。</small></label>
