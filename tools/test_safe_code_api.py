@@ -904,8 +904,8 @@ class SafeCodeApiTest(unittest.TestCase):
             runner.side_effect = [RuntimeError('reload failed'), SimpleNamespace(returncode=0)]
             agent.migrate_default_cloudcli_memory_limit(entry)
             self.assertEqual(unit.read_text(), legacy)
-            self.assertEqual(runner.call_args_list, [call(['systemctl','daemon-reload'], timeout=15),
-                                                    call(['systemctl','daemon-reload'], check=False, timeout=15)])
+            self.assertEqual(runner.call_args_list, [call(['systemctl','daemon-reload'], timeout=120),
+                                                    call(['systemctl','daemon-reload'], check=False, timeout=120)])
 
             runner.side_effect = None
             runner.reset_mock()
@@ -913,7 +913,7 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual(unit.read_text(), public)
             self.assertEqual(override.read_text(), '[Service]\nMemoryMax=2G\n')
             agent.migrate_default_cloudcli_memory_limit(entry)
-            runner.assert_called_once_with(['systemctl','daemon-reload'], timeout=15)
+            runner.assert_called_once_with(['systemctl','daemon-reload'], timeout=120)
 
     def test_repair_uses_ssh_agent_instead_of_gateway_admin_socket(self):
         app = self.root/'desktop-api'

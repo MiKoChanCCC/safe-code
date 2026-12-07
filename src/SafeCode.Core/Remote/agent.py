@@ -44,6 +44,7 @@ CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git
 CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
 CLOUDCLI_ENTRYPOINT=Path('node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
 CLOUDCLI_LEGACY_MEMORY_LIMIT='\nMemoryMax=1G\n'
+CLOUDCLI_MEMORY_RELOAD_TIMEOUT=120
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
@@ -1273,10 +1274,10 @@ def migrate_default_cloudcli_memory_limit(entry):
         mode = unit.stat().st_mode & 0o777
         write(unit, updated, mode)
         try:
-            run(['systemctl','daemon-reload'],timeout=15)
+            run(['systemctl','daemon-reload'],timeout=CLOUDCLI_MEMORY_RELOAD_TIMEOUT)
         except (OSError,RuntimeError,subprocess.TimeoutExpired):
             write(unit, original, mode)
-            run(['systemctl','daemon-reload'],check=False,timeout=15)
+            run(['systemctl','daemon-reload'],check=False,timeout=CLOUDCLI_MEMORY_RELOAD_TIMEOUT)
             raise
     except (OSError,RuntimeError,UnicodeError,subprocess.TimeoutExpired):
         log('CloudCLI 的旧版默认内存上限未能更新，请检查服务设置。')
