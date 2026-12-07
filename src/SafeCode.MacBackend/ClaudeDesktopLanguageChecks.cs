@@ -73,17 +73,21 @@ internal static class ClaudeDesktopLanguageChecks
 
             // A sealed Code UI can have an English-only catalog alongside translated native menus.
             string archive = Path.Combine(resources, "ion-dist.asar");
-            byte[] header = Encoding.UTF8.GetBytes("""{"files":{"i18n":{"files":{"en-US.json":{"size":2}}}}}""");
+            byte[] english = Encoding.UTF8.GetBytes("""{"D3idYvSLF9":"Settings","notTranslated":"Unmatched sample"}""");
+            byte[] header = Encoding.UTF8.GetBytes(
+                "{\"files\":{\"i18n\":{\"files\":{\"en-US.json\":{\"offset\":\"0\",\"size\":" + english.Length + "}}}}}");
             using (var writer = new BinaryWriter(File.Create(archive)))
             {
                 writer.Write(4); writer.Write(header.Length + 8); writer.Write(header.Length + 4);
-                writer.Write(header.Length); writer.Write(header); writer.Write("{}"u8);
+                writer.Write(header.Length); writer.Write(header); writer.Write(english);
             }
             var untouched = File.ReadAllBytes(archive);
             foreach (var host in new[] {language, registered})
             {
                 Check(host.Run("status", () => true) is { AssistAvailable: true, AssistEnabled: false, Managed: false });
                 Check(host.Run("assist-on", () => true).AssistEnabled);
+                var settingsLabels = JsonNode.Parse(File.ReadAllBytes(Path.Combine(state,ClaudeDesktopLanguage.AssistSettingsCatalog)))!;
+                Check((string?)settingsLabels["Settings"] == "设置" && (string?)settingsLabels["Your setup"] == "个性化设置");
                 Check(host.Run("status", () => true).AssistEnabled && File.ReadAllText(config) == "invalid");
                 Check(!host.Run("assist-off", () => true).AssistEnabled);
             }

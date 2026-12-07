@@ -16,6 +16,7 @@ internal sealed class ClaudeLanguageAssist
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(650) };
     private readonly List<Window> badges = [];
     private Dictionary<string,string>? labels;
+    private Dictionary<string,string> settings = new(StringComparer.Ordinal);
     private nint foreground;
     private bool reading;
     private int generation;
@@ -33,6 +34,18 @@ internal sealed class ClaudeLanguageAssist
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
         throw new InvalidOperationException("中文标注词库缺失，请重新安装 SafeCode。");
+    }
+
+    internal void LoadSettingsCatalog(string directory)
+    {
+        var path=Path.Combine(directory,ClaudeDesktopLanguage.AssistSettingsCatalog);
+        try
+        {
+            if (File.Exists(path))
+                settings=JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllBytes(path)) ?? new(StringComparer.Ordinal);
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
+        generation++;
     }
 
     internal void SetEnabled(bool enabled)
@@ -53,7 +66,7 @@ internal sealed class ClaudeLanguageAssist
         }
     }
 
-    private sealed record Label(string Text, Rect Frame);
+    private sealed record Label(string Text, Rect Frame,bool CoversOriginal=false);
     private async void Refresh()
     {
         var window = GetForegroundWindow();
@@ -65,6 +78,7 @@ internal sealed class ClaudeLanguageAssist
         }
         if (window == 0 || reading || labels == null) return;
         int token = generation;
+        var settingsLabels = settings;
         reading = true;
         try
         {
@@ -76,7 +90,7 @@ internal sealed class ClaudeLanguageAssist
                 var started = process.StartTime.ToFileTimeUtc();
                 if (previousProcess is not { } old || old.Id != pid || old.Started != started)
                     previousProcess = (pid,started,await WindowsClaudeDesktop.IsLanguageTargetAsync(process));
-                if (previousProcess.Value.Matched) return ReadControls(window, labels);
+                if (previousProcess.Value.Matched) return ReadControls(window, labels,settingsLabels);
                 return Array.Empty<Label>();
             });
             if (timer.IsEnabled && token == generation && window == GetForegroundWindow()) ShowLabels(window, result);
@@ -89,24 +103,34 @@ internal sealed class ClaudeLanguageAssist
         finally { reading = false; }
     }
 
-    private static Label[] ReadControls(nint window, Dictionary<string,string> labels)
+    private static Label[] ReadControls(nint window, Dictionary<string,string> labels, Dictionary<string,string> settings)
     {
         var roles = new[] {ControlType.Button,ControlType.Hyperlink,ControlType.MenuItem,ControlType.TabItem,
             ControlType.RadioButton,ControlType.CheckBox,ControlType.ComboBox,ControlType.SplitButton};
         var allowedRoles = new OrCondition(roles.Select(role => (System.Windows.Automation.Condition)new PropertyCondition(
             AutomationElement.ControlTypeProperty,role)).ToArray());
+        var visible=new PropertyCondition(AutomationElement.IsOffscreenProperty,false);
+        var root = AutomationElement.FromHandle(window);
+        var settingsPanel = root.FindFirst(TreeScope.Descendants, new AndCondition(visible,
+            new PropertyCondition(AutomationElement.NameProperty,"Settings"),
+            new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Group),
+                new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Window),
+                new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Pane))));
         var names = new OrCondition(labels.Keys.Select(name => (System.Windows.Automation.Condition)new PropertyCondition(
             AutomationElement.NameProperty,name)).ToArray());
-        var filter = new AndCondition(allowedRoles,names,new PropertyCondition(AutomationElement.IsOffscreenProperty,false));
         var cache = new CacheRequest { AutomationElementMode = AutomationElementMode.None };
         cache.Add(AutomationElement.NameProperty);
         cache.Add(AutomationElement.BoundingRectangleProperty);
-        var root = AutomationElement.FromHandle(window);
         using var active = cache.Activate();
-        var items = root.FindAll(TreeScope.Descendants,filter);
-        return items.Cast<AutomationElement>().Take(50)
-            .Where(item => !item.Cached.BoundingRectangle.IsEmpty && labels.ContainsKey(item.Cached.Name))
-            .Select(item => new Label(labels[item.Cached.Name],item.Cached.BoundingRectangle)).ToArray();
+        var filter = settingsPanel != null
+            ? new AndCondition(visible,new OrCondition(allowedRoles,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Text)))
+            : new AndCondition(visible,allowedRoles,names);
+        var catalog = settingsPanel != null ? settings : labels;
+        return (settingsPanel ?? root).FindAll(TreeScope.Descendants,filter).Cast<AutomationElement>()
+            .Select(item => (item.Cached.Name,item.Cached.BoundingRectangle))
+            .Where(item => !item.BoundingRectangle.IsEmpty && catalog.ContainsKey(item.Name))
+            .OrderBy(item => item.BoundingRectangle.Width*item.BoundingRectangle.Height).Take(100)
+            .Select(item => new Label(catalog[item.Name],item.BoundingRectangle,settingsPanel != null)).ToArray();
     }
 
     private void ShowLabels(nint target, Label[] items)
@@ -119,9 +143,10 @@ internal sealed class ClaudeLanguageAssist
             var r = item.Frame;
             if (r.Width <= 0 || r.Height <= 0 || r.Left < window.Left-2 || r.Right > window.Right+2
                 || r.Top < window.Top || r.Bottom > window.Bottom) continue;
-            int width = (int)Math.Ceiling((12*item.Text.Length+10)*scale), height = (int)Math.Ceiling(19*scale);
-            int left = (int)Math.Min(window.Right-width-2, r.Width>135*scale ? r.Right-width-6*scale : r.Right+3*scale);
-            int top = (int)(r.Top+(r.Height-height)/2);
+            int width = item.CoversOriginal ? (int)Math.Ceiling(r.Width) : (int)Math.Ceiling((12*item.Text.Length+10)*scale);
+            int height = item.CoversOriginal ? (int)Math.Ceiling(r.Height) : (int)Math.Ceiling(19*scale);
+            int left = item.CoversOriginal ? (int)r.Left : (int)Math.Min(window.Right-width-2, r.Width>135*scale ? r.Right-width-6*scale : r.Right+3*scale);
+            int top = item.CoversOriginal ? (int)r.Top : (int)(r.Top+(r.Height-height)/2);
             var rect = new Rect(left,top,width,height);
             if (occupied.Any(other=>other.IntersectsWith(rect))) continue;
             int index = occupied.Count;
@@ -139,7 +164,13 @@ internal sealed class ClaudeLanguageAssist
                 badges.Add(badge);
             }
             var current = badges[index];
-            ((TextBlock)((Border)current.Content).Child).Text = item.Text;
+            var border=(Border)current.Content;
+            var text=(TextBlock)border.Child;
+            border.Background=item.CoversOriginal ? SystemColors.WindowBrush : SystemColors.InfoBrush;
+            border.CornerRadius=new CornerRadius(item.CoversOriginal ? 0 : 4);
+            text.Text=item.Text;
+            text.TextWrapping=item.CoversOriginal ? TextWrapping.Wrap : TextWrapping.NoWrap;
+            text.TextAlignment=item.CoversOriginal && r.Width>120*scale ? TextAlignment.Left : TextAlignment.Center;
             SetWindowPos(new WindowInteropHelper(current).Handle,-1,left,top,width,height,0x0010);
             if (!current.IsVisible) current.Show();
         }

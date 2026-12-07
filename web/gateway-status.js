@@ -1,14 +1,14 @@
 'use strict';
 
-function renderClaudeSubscription(container, subscription) {
+function renderClaudeSubscription(container, subscription, showReason = false) {
   const state = subscription?.state;
   container.dataset.state = state ?? 'unavailable';
-  const needsPlugin = ['claude_usage_plugin_missing', 'claude_usage_plugin_disabled'].includes(subscription?.code);
+  const needsPlugin = ['claude_usage_plugin_missing', 'claude_usage_plugin_disabled', 'claude_usage_gateway_upgrade'].includes(subscription?.code);
   const note = container.querySelector('.quota-note');
   const reason = subscription?.reason ? userErrorText(subscription.reason) : '';
   if (note) {
-    note.hidden = !needsPlugin;
-    note.textContent = needsPlugin ? reason : '';
+    note.textContent = needsPlugin || showReason && state === 'unavailable' ? reason || '暂无记录' : '';
+    note.hidden = !note.textContent;
   }
   const details = [];
   for (const [name, label] of [['five_hour', '5 小时'], ['seven_day', '7 天']]) {

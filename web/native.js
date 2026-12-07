@@ -1431,6 +1431,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     const keyEnable=$('#desktop-key-enable'), keyReplace=$('#desktop-key-replace'), keyResume=$('#desktop-key-resume');
     let keyReplacing=false, keyDeviceSetup=null;
     const apiScreen=$('#api-screen'), apiUsage=$('#api-usage-message'), apiTable=$('#api-model-table');
+    const apiSubscription=$('#api-subscription');
     const apiManageGateway=$('#api-manage-gateway');
     let apiModeWrite=Promise.resolve(), apiGatewayOpening=false;
     function rememberApiMode(enabled){
@@ -1465,19 +1466,24 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function resetApiUsage(message){
       apiRequest++;apiFetching=false;usageSnapshot=null;
       $('#api-balance').textContent=$('#api-spend').textContent='—';
+      apiSubscription.hidden=true;renderClaudeSubscription(apiSubscription,null);
       $('#api-models').replaceChildren();apiTable.hidden=true;
       apiUsage.hidden=false;apiUsage.textContent=message;
     }
-    async function refreshApiUsage(){
+    async function refreshApiUsage(refreshSubscription=false){
       if(apiScreen.hidden||!keyState.running||apiFetching)return;
       apiFetching=true;renderApi();
       const request=++apiRequest;
       try{
-        const data=await native('desktopKey.dashboardBalance');
+        const data=await native('desktopKey.dashboardBalance',{refreshSubscription});
         if(request!==apiRequest)return;
         usageSnapshot=data.snapshotId;
         $('#api-balance').textContent=data.remainingNanos===null?'不限额':money(data.remainingNanos);
         $('#api-spend').textContent=money(data.usedNanos);
+        renderClaudeSubscription(apiSubscription,data.subscription || {
+          state:'unavailable',reason:'请更新网关后查询订阅额度。'
+        },true);
+        apiSubscription.hidden=false;
         const rows=Array.isArray(data.models)?data.models:[];
         const elements=rows.map(model=>{
           const row=document.createElement('tr');
@@ -1509,7 +1515,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }
       if(keyDialog.open)keyDialog.close();
       resetApiUsage(keyState.running?'正在查询用量…':'恢复接入后即可查看用量。');
-      renderApi();void refreshApiUsage();
+      renderApi();void refreshApiUsage(true);
     }
     function closeApiAccess(){
       rememberApiMode(false);
@@ -1524,7 +1530,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       catch(error){await showAppMessage(userErrorText(error),{title:'无法打开网关管理'});}
       finally{apiGatewayOpening=false;renderApi();}
     };
-    $('#api-usage-refresh').onclick=refreshApiUsage;
+    $('#api-usage-refresh').onclick=()=>refreshApiUsage(true);
     $('#api-usage-clear').onclick=async()=>{
       if(!usageSnapshot||apiFetching)return;
       const request=++apiRequest;
@@ -1550,7 +1556,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         const state = await native('claudeDesktop.language', {action:'status'});
         const assistance = async enable => {
           const description = enable
-            ? 'SafeCode 运行时，会在 Claude Desktop 窗口中的英文导航和常用按钮旁显示中文标注。' + (isMac ? '请在系统「隐私与安全性 → 辅助功能」中允许 Safe Code。' : '')
+            ? 'SafeCode 运行时，会为 Claude Desktop 的设置页、常用导航和按钮显示简体中文。' + (isMac ? '请在系统「隐私与安全性 → 辅助功能」中允许 Safe Code。' : '')
             : state.assistIssue || '关闭后，Claude Desktop 中的中文标注会消失。';
           if (!await showAppMessage(description, {title, confirm:enable?'启用中文标注':'关闭中文标注',cancel:'取消'})) return;
           const next = await native('claudeDesktop.language', {action:enable?'assist-on':'assist-off'});
@@ -1558,7 +1564,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           await showAppMessage(enable ? '中文标注已启用。切回 Claude Desktop 查看，重开客户端后也会继续显示。' : '中文标注已关闭。', {title});
         };
         if (state.assistEnabled) { await assistance(false); return; }
-        if (state.assistAvailable && !state.managed) { await assistance(true); return; }
+        if (state.assistAvailable) { await assistance(true); return; }
         if (!state.managed && !state.menuAvailable && !state.catalogAvailable) {
           await showAppMessage(state.unavailableReason || '当前 Claude Desktop 版本没有可用的简体中文资源。请确认已安装客户端，更新后再试。', {title});
           return;
@@ -1571,7 +1577,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           ? '将使用 GitHub 项目 javaht/claude-desktop-zh-cn 1.4.28 的词库翻译可匹配的界面文字。'
           : '这个版本支持内置简体中文菜单和原生提示。Code 页面使用独立的签名资源，部分内容仍会显示英文。';
         const message = state.needsRecovery ? '上次汉化中断。请先恢复原语言，再重新安装。' : state.managed
-          ? (state.assistAvailable ? '以前的设置只涉及原生菜单，Code 主界面仍是英文。先恢复旧设置，随后可以启用本机中文标注。' : '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。')
+          ? '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。'
           : scope;
         const confirmed = await showAppMessage(message + '\n\n请先完全退出 Claude Desktop，下次打开时生效。', {
           title, confirm:state.managed ? '恢复原语言' : state.catalogAvailable ? '安装简体中文' : '启用中文菜单', cancel:'取消'
@@ -1582,7 +1588,6 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           : updated.translated ? '已安装简体中文词库，匹配到 ' + updated.translated + ' 条界面文字。'
           : updated.chineseMenus ? '已设置 Claude Desktop 原生菜单语言，Code 主界面另有语言设置。' : '当前版本没有匹配的界面译文。';
         await showAppMessage(result + ' 下次打开 Claude Desktop 时生效。', {title});
-        if (state.assistAvailable && state.managed && !updated.managed) await assistance(true);
       } catch (error) {
         await showAppMessage(userErrorText(error), {title});
       } finally {

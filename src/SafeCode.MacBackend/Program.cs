@@ -350,7 +350,7 @@ internal sealed class MacBackend : IDisposable
                 finally{await StopKeyDeviceAsync();}
             case "desktopKey.refreshModels": return await KeyAccess().RefreshModelsAsync(ct);
             case "desktopKey.balance": return await KeyAccess().ReadBalanceAsync(ct);
-            case "desktopKey.dashboardBalance": return await KeyAccess().DashboardBalanceAsync(ct);
+            case "desktopKey.dashboardBalance": return await KeyAccess().DashboardBalanceAsync(ct,Flag("refreshSubscription"));
             case "desktopKey.clearUsageRows": return await KeyAccess().ClearDashboardRowsAsync(Read("snapshotId"),ct);
             case "safeCodeApi.deployWebsite":
                 var websiteSession=RequireGatewaySession();

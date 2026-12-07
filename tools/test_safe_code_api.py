@@ -27,7 +27,7 @@ from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tools/desktop-api'), str(ROOT/'src/SafeCode.Core/Remote')]
-from claude_usage import PluginUsageUnavailable, UsageUnavailable, plugin_subscription, query_usage, read_subscription
+from claude_usage import PluginUsageUnavailable, plugin_subscription
 from desktop_gateway import CloudCliError, CloudCliWebAuthorizationError, GatewayError
 import gateway_directory as directory
 from management import KeyRegistry, RequestQueue, send_admin
@@ -328,20 +328,19 @@ class SafeCodeApiTest(unittest.TestCase):
         self.registry.update(digest, '', 0, budget_nanos=1_000_000_000)
         model = 'claude-sonnet-5-5'
         usage = {'input_tokens': 40_000}
-        with patch.object(server, 'read_subscription', side_effect=AssertionError('Unexpected quota probe')):
-            sample = {'sampled_at': 100, 'windows': {'five_hour': {'used': 25}, 'seven_day': {'used': 9}}}
-            gateway.remember_subscription(sample)
-            gateway.remember_subscription({**sample, 'sampled_at': 50, 'windows': {'five_hour': {'used': 100}}})
-            self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
-            self.registry.record(other, model, False, usage)
-            self.assertEqual(gateway.account_footer(digest, model, usage),
-                             ('Key 余额 $0.9200', '账户额度 · 5 h 75% · 7 d 91%'))
-            self.registry.record(digest, model, False, usage)
-            self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
-            self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
-            gateway.remember_subscription({'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
-            self.assertEqual(gateway.account_footer(digest, model, {})[1],
-                             '账户额度 · 5 h 暂无记录 · 7 d 暂无记录')
+        sample = {'source': 'cloudcli_plugin', 'sampled_at': 100, 'windows': {'five_hour': {'used': 25}, 'seven_day': {'used': 9}}}
+        gateway.remember_subscription(sample)
+        gateway.remember_subscription({**sample, 'sampled_at': 50, 'windows': {'five_hour': {'used': 100}}})
+        self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
+        self.registry.record(other, model, False, usage)
+        self.assertEqual(gateway.account_footer(digest, model, usage),
+                         ('Key 余额 $0.9200', '账户额度 · 5 h 75% · 7 d 91%'))
+        self.registry.record(digest, model, False, usage)
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
+        self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
+        gateway.remember_subscription({'source': 'cloudcli_plugin', 'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
+        self.assertEqual(gateway.account_footer(digest, model, {})[1],
+                         '账户额度 · 5 h 暂无记录 · 7 d 暂无记录')
 
     def test_turn_footer_subtracts_only_the_unbilled_part_of_realtime_usage(self):
         gateway = object.__new__(server.PublicServer)
@@ -386,7 +385,7 @@ class SafeCodeApiTest(unittest.TestCase):
         web_request = Mock(side_effect=plugin)
         gateway.catalog_backend = SimpleNamespace(web_request=web_request)
         with patch.dict(os.environ, {}, clear=True), patch.object(server, 'REPLY_SUBSCRIPTION_WAIT', .05), \
-                patch.object(server, 'read_subscription') as legacy, ThreadPoolExecutor(max_workers=2) as pool:
+                ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(gateway.subscription_after_reply)
             try:
                 self.assertTrue(entered.wait(2))
@@ -401,9 +400,8 @@ class SafeCodeApiTest(unittest.TestCase):
             gateway.subscription_after_reply()
             self.assertTrue(gateway.reply_subscription_done.wait(2))
             self.assertEqual(web_request.call_count, 4)
-            legacy.assert_not_called()
 
-    def test_automatic_reply_refresh_never_starts_the_legacy_cli(self):
+    def test_automatic_reply_refresh_reports_unsupported_login(self):
         gateway = object.__new__(server.PublicServer)
         gateway.config = {'cloudcli': {'desktopQuestions': {'fixture': True}}}
         gateway.lock = threading.Lock()
@@ -412,12 +410,10 @@ class SafeCodeApiTest(unittest.TestCase):
         gateway.subscription = {'state': 'unavailable', 'windows': {}}
         gateway.catalog_backend = SimpleNamespace(web_request=Mock())
         with patch.object(server, 'plugin_subscription', side_effect=PluginUsageUnavailable(
-                'claude_usage_login_unsupported', '当前登录方式无法查询额度。')) as plugin, \
-                patch.object(server, 'read_subscription') as legacy:
+                'claude_usage_login_unsupported', '当前登录方式无法查询额度。')) as plugin:
             result = gateway.subscription_after_reply()
         self.assertEqual(result['code'], 'claude_usage_login_unsupported')
         plugin.assert_called_once()
-        legacy.assert_not_called()
 
     def wait_for(self, predicate):
         start=time.monotonic()
@@ -748,84 +744,6 @@ class SafeCodeApiTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 server.open_public_server(self.root, saved)
             listen.assert_called_once()
-
-    def test_usage_trust_prompt_redraw_stays_with_the_probe_workspace(self):
-        workspace = str(self.root)
-        menu = '❯ No, exit\n  Yes, I trust this folder\n'
-        yes = '❯ Yes, I trust this folder\n'
-        header = 'Accessing workspace:\n' + workspace + '\n'
-        for case in ('redraw', 'no-path', 'different-folder', 'unexpected-dialog', 'third-confirmation'):
-            probe, screen = socket.socketpair()
-            with self.subTest(case=case), probe, screen:
-                screen.settimeout(2)
-                with ThreadPoolExecutor(1) as pool:
-                    result = pool.submit(query_usage, probe.fileno(), time.monotonic() + 4, workspace)
-
-                    def frame(text, expected):
-                        screen.sendall(text.encode())
-                        self.assertEqual(screen.recv(len(expected), socket.MSG_WAITALL), expected)
-
-                    try:
-                        if case != 'no-path':
-                            frame(header + menu, b'\x1b[B')
-                            frame(yes, b'\r')
-                        if case in ('redraw', 'third-confirmation'):
-                            frame(menu, b'\x1b[B')
-                            frame(yes, b'\r')
-                        if case == 'redraw':
-                            frame('❯ Try asking a question\n', b'/usage')
-                            frame('/usage  Show plan usage and limits\n', b'\r')
-                            screen.sendall(b'Current session\n42% used\nCurrent week\n81% remaining\n')
-                            self.assertEqual(result.result(), {'five_hour': {'used': 42}, 'seven_day': {'used': 19}})
-                        else:
-                            second = {'no-path': menu, 'third-confirmation': menu,
-                                      'different-folder': 'Accessing workspace:\n' + workspace + '-other\n' + menu,
-                                      'unexpected-dialog': 'Confirm another operation\n' + yes}[case]
-                            screen.sendall(second.encode())
-                            screen.shutdown(socket.SHUT_WR)
-                            with self.assertRaises(UsageUnavailable):
-                                result.result()
-                            screen.setblocking(False)
-                            with self.assertRaises(BlockingIOError):
-                                screen.recv(1)
-                    finally:
-                        screen.close()
-
-    def test_claude_usage_reads_interactive_slash_command_only(self):
-        cli = self.root/'.local/bin/claude'
-        cli.parent.mkdir(parents=True)
-        common = fr"""#!{sys.executable}
-import json, os, sys, tty
-if sys.argv[1:] == ['auth', 'status', '--json']:
-    print(json.dumps({{'loggedIn': True, 'authMethod': 'claude.ai'}}))
-    sys.exit(0)
-assert '--safe-mode' in sys.argv and '-p' not in sys.argv
-assert sys.stdin.isatty() and sys.stdout.isatty()
-tty.setraw(sys.stdin.fileno())
-print('Accessing workspace:', os.getcwd(), '\r\r\n❯\x1b[4GNo,\x1b[8Gexit\r\r\n\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder', flush=True)
-assert sys.stdin.buffer.read(3) == b'\x1b[B'
-print('\n❯\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder', flush=True)
-assert sys.stdin.buffer.read(1) == b'\r'
-print('\n❯ Try asking a question', flush=True)
-assert sys.stdin.buffer.read(6) == b'/usage'
-"""
-        cli.write_text(common+r"""
-print('\n/usage  Show plan usage and limits', flush=True)
-assert sys.stdin.buffer.read(1) == b'\r'
-print('\nCurrent session\n\x1b[32m42% used\x1b[0m\nCurrent week (all models)\n81% remaining\n', flush=True)
-""")
-        cli.chmod(0o700)
-        with patch.dict(os.environ, {'HOME':str(self.root)}, clear=True):
-            self.assertEqual(read_subscription(timeout=3),
-                             {'five_hour': {'used':42.0}, 'seven_day': {'used':19.0}})
-            cli.write_text(common+r"""
-print('\nUsage unavailable', flush=True)
-if sys.stdin.buffer.read(1) == b'\r':
-    open(os.path.expanduser('~/unexpected-enter'), 'w').close()
-""")
-            with self.assertRaisesRegex(UsageUnavailable, '内置 /usage'):
-                read_subscription(timeout=1.5)
-        self.assertFalse((self.root/'unexpected-enter').exists())
 
     def test_usage_plugin_maps_the_two_account_windows_and_keeps_measurement_time(self):
         sampled = int(time.time())
@@ -1530,13 +1448,21 @@ if sys.stdin.buffer.read(1) == b'\r':
                 backend = SimpleNamespace(web_request=web_request)
                 with patch.dict(public.config['cloudcli'], {'desktopQuestions': {'fixture': True}}), \
                         patch.object(public, 'cloudcli_management_backend', return_value=backend), \
-                        patch.object(server, 'read_subscription') as fallback, patch.dict(os.environ, {}, clear=True):
+                        patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(manage('list', details=True)['subscription'], runtime['subscription'])
                     web_request.assert_not_called()
-                    value = manage('refresh_subscription')
+                    refresh_headers = {**desktop_headers, 'X-SafeCode-Refresh-Subscription': '1'}
+                    self.assertEqual(request('GET','/v1/key/balance',extra_headers=refresh_headers)[0],401)
+                    web_request.assert_not_called()
+                    status, response = request('GET','/v1/key/balance',legacy_key,extra_headers=refresh_headers)
+                    self.assertEqual(status,200)
+                    value = json.loads(response)['subscription']
                     self.assertEqual(value['windows'], {'five_hour': {'used': 23.5}})
                     self.assertEqual(value['source'], 'cloudcli_plugin')
                     self.assertEqual(manage('public_status', runtime=True)['subscription'], value)
+                    cached = request('GET','/v1/key/balance',legacy_key,extra_headers=refresh_headers)
+                    self.assertEqual(json.loads(cached[1])['subscription'],value)
+                    self.assertEqual(web_request.call_count,2)
                     stale = manage('refresh_subscription')
                     self.assertEqual(stale['state'], 'stale')
                     self.assertEqual(stale['sampled_at'], value['sampled_at'])
@@ -1544,7 +1470,6 @@ if sys.stdin.buffer.read(1) == b'\r':
                     self.assertEqual(stale['code'], 'claude_usage_rate_limited')
                     missing = manage('refresh_subscription')
                     self.assertEqual((missing['code'], missing['windows']), ('claude_usage_plugin_missing', {}))
-                    fallback.assert_not_called()
                 saved = json.loads(public.subscription_path.read_text())
                 self.assertEqual(saved, value)
                 public.subscription = saved
@@ -1642,7 +1567,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(request('GET','/v1/key/balance',key)[0],403)
                 status, balance = request('GET','/v1/key/balance',key,extra_headers=desktop_headers)
                 self.assertEqual(status,200)
-                self.assertEqual(json.loads(balance),{'budget_nanos':None,'used_nanos':0,'remaining_nanos':None,'models':[]})
+                self.assertEqual(json.loads(balance),{'budget_nanos':None,'used_nanos':0,'remaining_nanos':None,
+                                                      'models':[],'subscription':saved})
                 self.assertEqual(request('GET','/v1/key/balance?id='+created['id'],legacy_key)[0],404)
                 self.assertNotIn(key,json.dumps(manage('list')))
                 self.assertEqual(post('/v1/cloudcli/messages',key)[0],403)

@@ -442,6 +442,9 @@ html.native-client .window.api-window{width:100%;height:100vh}
 .api-usage{flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid #e8e8e8;border-radius:7px;overflow:hidden}
 .api-usage-heading{padding:11px 14px}
 .api-usage-heading>div{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.api-usage-heading>div:last-child{justify-content:flex-end;min-width:0}
+#api-subscription{flex-wrap:wrap;line-height:1.35}
+#api-subscription[hidden]{display:none}
 .api-usage-heading h2{margin:0;font-size:var(--type-medium);font-weight:600}
 .api-usage-table{overflow:auto;scrollbar-width:thin!important;min-height:0}
 .api-usage-table table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:var(--type-small)}

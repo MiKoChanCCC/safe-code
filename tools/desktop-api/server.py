@@ -27,7 +27,7 @@ import uuid
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from claude_usage import PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription, read_subscription
+from claude_usage import PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
@@ -43,7 +43,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 103
+GATEWAY_REVISION = 104
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -249,6 +249,10 @@ class PublicHandler(Handler):
             balance = self.server.registry.balance(self.digest)
             if balance is None:
                 return self.device_error(401, '请提供有效的 SafeCode Key。')
+            if self.headers.get('X-SafeCode-Refresh-Subscription') == '1':
+                balance['subscription'] = self.server.refresh_subscription(minimum_interval=15)
+            else:
+                balance['subscription'] = self.server.subscription
             return self.reply(200, balance)
         if self.path.partition('?')[0] == '/v1/cloudcli/models':
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
@@ -760,6 +764,7 @@ class PublicServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.usage_lock = threading.Lock()
         self.reply_subscription_done = None
+        self.last_subscription_check = float('-inf')
         self.subscription = {'state': 'unavailable', 'windows': {}}
         self.subscription_path = root/'subscription-snapshot.json'
         try:
@@ -890,7 +895,8 @@ class PublicServer(ThreadingHTTPServer):
 
     @staticmethod
     def subscription_snapshot(sample):
-        if not isinstance(sample, dict) or type(sample.get('sampled_at')) is not int or not isinstance(sample.get('windows'), dict):
+        if (not isinstance(sample, dict) or sample.get('source') != PLUGIN_SOURCE
+                or type(sample.get('sampled_at')) is not int or not isinstance(sample.get('windows'), dict)):
             raise ValueError('无效的额度快照。')
         windows = {}
         for key in ('five_hour', 'seven_day'):
@@ -905,22 +911,18 @@ class PublicServer(ThreadingHTTPServer):
                 windows[key]['resets_at'] = window['resets_at']
         if not windows:
             raise ValueError('额度快照缺少有效窗口。')
-        value = {'state': 'available', 'windows': windows, 'sampled_at': sample['sampled_at']}
-        if sample.get('source') == PLUGIN_SOURCE:
-            value['source'] = PLUGIN_SOURCE
-        return value
+        return {'state': 'available', 'source': PLUGIN_SOURCE, 'windows': windows, 'sampled_at': sample['sampled_at']}
 
     def remember_subscription(self, sample):
         value = self.subscription_snapshot(sample)
         previous = self.subscription
-        old_source = previous.get('source')
-        new_source = value.get('source')
-        if old_source == PLUGIN_SOURCE and new_source != PLUGIN_SOURCE:
-            return previous
-        if old_source == new_source and value['sampled_at'] < previous.get('sampled_at', 0):
+        if value['sampled_at'] < previous.get('sampled_at', 0):
             return previous
         if any(previous.get(key) != value.get(key) for key in ('source', 'windows', 'sampled_at')) or not self.subscription_path.is_file():
-            atomic_write(self.subscription_path, json.dumps(value))
+            try:
+                atomic_write(self.subscription_path, json.dumps(value))
+            except OSError:
+                logging.getLogger(__name__).warning('Claude Usage 额度快照暂时无法写入磁盘。')
         self.subscription = value
         return value
 
@@ -932,25 +934,20 @@ class PublicServer(ThreadingHTTPServer):
                 self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
             return self.catalog_backend
 
-    def refresh_subscription(self, *, allow_legacy=True):
+    def refresh_subscription(self, *, minimum_interval=0):
         if not self.usage_lock.acquire(blocking=False):
             return {**self.subscription, 'state': 'loading'}
         try:
+            now = time.monotonic()
+            if minimum_interval and now - self.last_subscription_check < minimum_interval:
+                return self.subscription
+            self.last_subscription_check = now
             try:
                 if not (self.config['cloudcli'] or {}).get('desktopQuestions'):
                     raise PluginUsageUnavailable('claude_usage_web_authorization',
                                                  '请在网关设置中授权 CloudCLI 网页账户，再查询 Claude 用量。')
                 sample = plugin_subscription(self.cloudcli_management_backend().web_request)
             except PluginUsageUnavailable as error:
-                if allow_legacy and error.code == 'claude_usage_login_unsupported':
-                    # The plugin did not query upstream for this login method.
-                    try:
-                        windows = read_subscription(timeout=6)
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        windows = {}
-                    if windows:
-                        self.subscription = {'state': 'unavailable', 'windows': {}}
-                        return self.remember_subscription({'windows': windows, 'sampled_at': int(time.time())})
                 previous = self.subscription if self.subscription.get('source') == PLUGIN_SOURCE and error.keep_previous else {}
                 self.subscription = {**previous, 'state': 'stale' if previous.get('windows') else 'unavailable',
                                      'windows': previous.get('windows', {}), 'reason': str(error), 'code': error.code}
@@ -964,7 +961,7 @@ class PublicServer(ThreadingHTTPServer):
 
     def refresh_reply_subscription(self, done):
         try:
-            self.refresh_subscription(allow_legacy=False)
+            self.refresh_subscription()
         except (OSError, ValueError, sqlite3.Error):
             logging.getLogger(__name__).warning('对话完成后的 Claude 用量查询未能保存。')
         finally:
@@ -1139,9 +1136,6 @@ class PublicServer(ThreadingHTTPServer):
                 return {'models': backend.managed_models()}
             except CloudCliError as error:
                 raise ValueError(str(error)) from None
-        if operation == 'remember_subscription':
-            with self.usage_lock:
-                return self.remember_subscription(request.get('sample'))
         if operation == 'refresh_subscription':
             return self.refresh_subscription()
         if operation == 'set_concurrency':

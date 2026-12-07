@@ -1610,14 +1610,10 @@ def safe_code_api(options):
         status = safe_code_api_admin(command, {'action':'public_status'})
         if not status.get('enabled'):
             raise ValueError('请先启用 Safe Code API 公网服务。')
-        if status.get('gatewayRevision', 0) >= 95:
-            return safe_code_api_admin(command, {'action':'refresh_subscription'}, timeout=27)
-        source = Path(__file__).with_name('claude_usage.py').read_text()
-        output = run([*work_python, '-I', '-'], stdin=source, timeout=18)
-        sample = json.loads(output.stdout)
-        if status.get('gatewayRevision', 0) >= 19 and sample.get('state') == 'available':
-            return safe_code_api_admin(command, {'action':'remember_subscription', 'sample':sample})
-        return sample
+        if status.get('gatewayRevision', 0) < 104:
+            return {'state':'unavailable','windows':{},'code':'claude_usage_gateway_upgrade',
+                    'reason':'请更新网关后，通过 CloudCLI 的 Claude Usage 插件查询订阅额度。'}
+        return safe_code_api_admin(command, {'action':'refresh_subscription'}, timeout=27)
     if action in ('key_host_reuse','bind_ssh_device'):
         settings = safe_code_api_admin(command, {'action':'settings'})
         # CloudCLI's gateway requires a loopback bind and uses its own device routing.

@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.49"
+private let safeCodeVersion = "0.4.50"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -158,12 +158,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
             makeMenu(); makeWindow(); makeStatus()
+            languageAssist.loadSettingsCatalog(directory)
             languageAssist.setEnabled(hasLocalFile("client-language-assist.enabled"))
             if !isolated { notifications.configure { [weak self] in self?.showMain() } }
             if !isolated {
                 encryptionKey=try? keychainSecret(allowPrompt:false,allowCreate:!hasEncryptedData)
             }
             try startBackend()
+            if hasLocalFile("client-language-assist.enabled"),let resources=installedClaudeDesktop().flatMap({ Bundle(url:$0)?.resourceURL }) {
+                request("claudeDesktop.language",["action":"status","resources":resources.path]) { [weak self] _ in
+                    if let self { self.languageAssist.loadSettingsCatalog(self.directory) }
+                }
+            }
             web.loadFileURL(index,allowingReadAccessTo:resources.appendingPathComponent("Web",isDirectory:true))
             window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
         } catch { fail(error.localizedDescription); NSApp.terminate(nil) }
@@ -443,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             let resources = installedClaudeDesktop().flatMap { Bundle(url: $0)?.resourceURL }
             request(op, ["action": action, "running": running, "resources": resources?.path ?? ""]) { result in
                 if case let .success(value) = result, var state = value as? [String:Any], let enabled = state["assistEnabled"] as? Bool {
+                    if enabled { self.languageAssist.loadSettingsCatalog(self.directory) }
                     self.languageAssist.setEnabled(enabled)
                     if enabled && !AXIsProcessTrusted() {
                         state["assistIssue"]="辅助功能权限已关闭，中文标注已暂停。请在系统设置中重新允许 Safe Code，或在这里关闭标注。"

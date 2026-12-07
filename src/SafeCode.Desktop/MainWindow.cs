@@ -140,7 +140,12 @@ public sealed class MainWindow : Window
         clients.ResizePreferences=new RdpResizePreferences(dataDirectory);
         if (File.Exists(Path.Combine(dataDirectory,ClaudeDesktopLanguage.AssistMarker)))
         {
-            try { languageAssist.SetEnabled(true); } catch (InvalidOperationException) { /* The language dialog reports missing assets. */ }
+            try
+            {
+                languageAssist.LoadSettingsCatalog(dataDirectory);
+                languageAssist.SetEnabled(true);
+            }
+            catch (InvalidOperationException) { /* The language dialog reports missing assets. */ }
         }
         if(CanReportDiagnostics)clients.DisplayOperationCompleted=error=>
         {
@@ -668,7 +673,9 @@ public sealed class MainWindow : Window
                 return await AuthorizeKeyDeviceAsync(lifetime.Token);
             case "desktopKey.refreshModels": return await KeyAccess.RefreshModelsAsync(lifetime.Token);
             case "desktopKey.balance": return await KeyAccess.ReadBalanceAsync(lifetime.Token);
-            case "desktopKey.dashboardBalance": return await KeyAccess.DashboardBalanceAsync(lifetime.Token);
+            case "desktopKey.dashboardBalance":
+                return await KeyAccess.DashboardBalanceAsync(lifetime.Token,
+                    args.TryGetProperty("refreshSubscription",out var refreshSubscription) && refreshSubscription.ValueKind==JsonValueKind.True);
             case "desktopKey.clearUsageRows": return await KeyAccess.ClearDashboardRowsAsync(Read("snapshotId"),lifetime.Token);
             case "desktopKey.cancelDevice":
                 pendingKeyDevice=null;
@@ -752,6 +759,7 @@ public sealed class MainWindow : Window
                 var languageAction = Read("action","status");
                 if (languageAction == "assist-on") languageAssist.LoadLabels();
                 var language = await WindowsClaudeDesktop.LanguageAsync(KeyAccess,dataDirectory,languageAction,lifetime.Token);
+                if(language.AssistEnabled)languageAssist.LoadSettingsCatalog(dataDirectory);
                 languageAssist.SetEnabled(language.AssistEnabled);
                 return language;
             case "claudeDesktop.reopen": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,true,lifetime.Token);
