@@ -71,15 +71,16 @@ class Tests(unittest.TestCase):
         turn.parts = [{'type': 'text', 'text': 'Already visible, then finished with ORCHID'}]
         turn.detached_at = (0, len('Already visible'))
         turn.client_detached.set()
-        backend = object.__new__(g.CloudCliBackend)
-        backend.identity = 'test'
-        backend.path = Path(self.temp.name)/'steer-test.db'
-        with g.closing(sqlite3.connect(backend.path)) as db:
-            db.execute('CREATE TABLE requests (identity TEXT PRIMARY KEY, scope TEXT, reply TEXT, created REAL)')
-        backend.active_lock = threading.Lock()
-        backend.active_conversations = {'test:'+session: turn}
+        backend = g.CloudCliBackend(Path(self.temp.name), {
+            'apiKey': 'local-fixture',
+            'hostControl': None,
+            'models': [model],
+            'port': 3001,
+            'projectPath': self.temp.name,
+        })
+        self.addCleanup(backend.close)
+        backend.active_conversations[backend.identity+':'+session] = turn
         backend.resolve_model = Mock(return_value=(model, None))
-        backend.device = None
         native = Mock()
         backend.web_socket = Mock(return_value=native)
         backend.running_since = Mock(return_value=100)
