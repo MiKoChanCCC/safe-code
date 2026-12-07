@@ -14,6 +14,7 @@ import importlib.util
 from itertools import product
 import json
 from pathlib import Path
+import re
 import sqlite3
 import ssl
 import subprocess
@@ -237,6 +238,55 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_answer_translation_keeps_the_chinese_name_and_translates_the_surrounding_prose(self):
+        reviewer = object.__new__(review_module.PromptReviewer)
+        source = 'For 鲸鲸, check `/tickets/` and confirm.'
+        translated = '请 [[SC_LITERAL_0]] 检查 [[SC_LITERAL_1]] 并确认。'
+        with patch.object(reviewer, 'deepseek_response', return_value=json.dumps({'chinese':translated})) as provider:
+            self.assertEqual(reviewer.translate_answer('fixture', source), '请 鲸鲸 检查 `/tickets/` 并确认。')
+            self.assertEqual(provider.call_args.args[1], 'For [[SC_LITERAL_0]], check [[SC_LITERAL_1]] and confirm.')
+
+    def test_long_answer_keeps_valid_lines_when_other_translations_fail(self):
+        reviewer = object.__new__(review_module.PromptReviewer)
+        source = ('# What it does:\r\n'
+                  '- For 鲸鲸, check `/tickets/`.\r\n'
+                  '- Leave /ticket/status here.\r\n'
+                  '  Keep this continuation.  \r\n\r\n'
+                  '```sh\r\nprintf "not prose"\r\n```\r\n'
+                  + ''.join(f'- Case {i} with `item{i}`.\r\n' for i in range(8)))
+        batches = []
+
+        def provider(_key, payload, policy, **options):
+            batch = json.loads(payload)
+            batches.append(batch)
+            self.assertEqual(policy, review_module.ANSWER_LINES_TRANSLATION_POLICY)
+            self.assertEqual(options, {'translate':True, 'timeout':5})
+            self.assertNotIn('printf', payload)
+            self.assertNotIn('/ticket/status', payload)
+            if len(batches) > 1:
+                raise TimeoutError
+            lines = {}
+            for index, line in batch.items():
+                tokens = re.findall(r'\[\[SC_LITERAL_\d+\]\]', line)
+                if 'What it does' in line:
+                    lines[index] = tokens[0]+'功能'
+                elif 'For ' in line:
+                    bullets, name, path = tokens
+                    lines[index] = f'{bullets}请 {name} 检查 {path}。'
+                elif 'Leave' in line:
+                    lines[index] = '错误译文丢了路径。'
+                elif 'continuation' in line:
+                    lines[index] = '保留这段续行。'
+            return json.dumps({'lines':lines})
+
+        with patch.object(reviewer, 'deepseek_response', side_effect=provider):
+            translated = reviewer.translate_answer('fixture', source)
+        self.assertEqual(len(batches), 2)
+        expected = (source.replace('# What it does:', '# 功能')
+                          .replace('- For 鲸鲸, check `/tickets/`.', '- 请 鲸鲸 检查 `/tickets/`。')
+                          .replace('Keep this continuation.', '保留这段续行。'))
+        self.assertEqual(translated, expected)
+
     def test_question_translation_batches_visible_fields_and_preserves_literals(self):
         with tempfile.TemporaryDirectory() as folder:
             reviewer = review_module.PromptReviewer(Path(folder), None)
@@ -391,6 +441,9 @@ class CloudCLIStreamTests(unittest.TestCase):
                 progress.account_footer = Mock(return_value=(
                     'Key 余额 $98.8871', '账户额度 · 5 h 98% · 7 d 100%'))
                 progress.notice('正在执行工具操作')
+                progress.feed({'kind':'tool_use','toolName':'Read','toolId':'fixture'})
+                progress.feed({'kind':'tool_result','toolId':'fixture','isError':True,'content':'示例失败'})
+                progress.feed({'kind':'status','text':'token_budget','tokenBudget':{'used':125,'total':1000}})
                 progress.feed({'kind':'text','role':'assistant','content':'测试回答。'})
                 progress.account_footer.assert_not_called()
                 usage = {'input_tokens': 100}
@@ -398,7 +451,11 @@ class CloudCLIStreamTests(unittest.TestCase):
                 progress.account_footer.assert_called_once_with(None, usage, None)
                 footers = ('\n\n> **SafeCode** · Key 余额 $98.8871\n\n'
                            '> **SafeCode** · 账户额度 · 5 h 98% · 7 d 100%\n\n')
-                self.assertEqual(parts[-1], {'type':'text','text':'测试回答。'+footers})
+                self.assertEqual(parts[-1]['type'], 'text')
+                self.assertTrue(parts[-1]['text'].endswith('测试回答。'+footers))
+                self.assertIn('`Read` 失败', parts[-1]['text'])
+                self.assertNotIn('工具调用', shown(parts))
+                self.assertNotIn('上下文用量', shown(parts))
                 self.assertTrue(all('Key 余额' not in item.get('thinking', '') for item in parts))
                 if stream is not None:
                     stream.text.assert_called_with(footers)
@@ -913,11 +970,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
         visible = prefix + shown(event['delta'] for event in tail if event['type'] == 'content_block_delta')
         self.assertEqual(tail[-1]['type'], 'message_stop')
         self.assertEqual(visible.count('Fixture reply'), 1)
-        self.assertEqual(visible.count('工具调用 1 次'), 1)
-        self.assertIn(CLOUD_SESSION, visible)
+        self.assertNotIn('工具调用', visible)
+        self.assertNotIn(CLOUD_SESSION, visible)
         # Milestones and the answer survive replay with the original folded activity.
         replied = [{**event['content_block']} for event in decoded+tail if event['type'] == 'content_block_start']
-        self.assertEqual([block['type'] for block in replied], ['text', 'thinking', 'text', 'thinking'])
+        self.assertEqual([block['type'] for block in replied], ['text', 'thinking', 'text'])
         for event in decoded+tail:
             if event['type'] == 'content_block_delta':
                 kind = event['delta']['type'].removesuffix('_delta')
@@ -3539,7 +3596,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertIn('Windows SSH 连接超时', visible)
         self.assertEqual(visible.count('正在再次尝试连接 Windows'), 1)
         self.assertIn('Windows 的后续命令已返回结果', visible)
-        self.assertIn('2 项操作未成功', visible)
+        self.assertNotIn('项操作未成功', visible)
 
     def test_remote_outputs_render_only_text_once_and_stay_bounded(self):
         progress = gateway.CloudCliProgress(None, None)
@@ -3600,8 +3657,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('Read sample inputs'), 1)
         self.assertEqual(visible.count('后台任务已完成'), 1)
         for text in ('output 0', '`Read` 失败', 'Missing file', '`Write` 等待授权',
-                     '后台任务管理', '工具调用 11 次', '后台任务 1 项', 'Fixture answer'):
+                     '后台任务管理', 'Fixture answer'):
             self.assertIn(text, visible)
+        self.assertNotIn('工具调用 11 次', visible)
+        self.assertNotIn('后台任务 1 项', visible)
         self.assertNotIn('output 9', visible)
 
     def test_status_and_compact_activity_without_streaming(self):
@@ -3640,11 +3699,11 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertEqual(visible.count('正在执行工具操作'), 1)
         for expected in ('Earlier context was trimmed.', 'Provider setup complete', '/compact', 'Compaction started',
-                         'Command output', 'Sample workflow finished', '工具调用 2 次', '后台任务 1 项', '其中 1 项操作未成功', '125 / 1,000',
+                         'Command output', 'Sample workflow finished', '`Read` 失败',
                          'different_new_event', 'Sample file output', 'fixture agent'):
             self.assertIn(expected, visible)
         for detail in ('Sample subagent thought', 'sample.txt', 'Sample agent answer',
-                       'Another partial child reply',
+                       'Another partial child reply', '工具调用 2 次', '后台任务 1 项', '125 / 1,000',
                        'Fixture opaque payload', 'opaque-fixture-image'):
             self.assertNotIn(detail, visible)
         self.cloud.reply = (200, cloud_turn('Follow-up reply'))
@@ -4685,7 +4744,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(events[-1]['type'], 'message_stop', events[-1])
         visible = ''.join(event.get('delta', {}).get('text', '') for event in events)
-        self.assertIn('工具调用 1 次', shown(event.get('delta', {}) for event in events))
+        self.assertIn('命令已返回结果', visible)
+        self.assertNotIn('工具调用 1 次', visible)
         previous = [*first['messages'], {'role': 'assistant', 'content': visible}]
 
         def switch_context(model):

@@ -1826,7 +1826,6 @@ class CloudCliProgress:
         self.agent_labels = {}
         self.task_labels = {}
         self.task_page_shown = False
-        self.tool_failures = set()
         self.reported_results = set()
         self.announced_tools = set()
         self.previewed_results = set()
@@ -1842,7 +1841,6 @@ class CloudCliProgress:
         self.permissions = {}
         self.questions = {}
         self.unrecognized = set()
-        self.context_budget = None
         self.account_footer = None
         self.model = model
         self.reported_model = None
@@ -2134,20 +2132,6 @@ class CloudCliProgress:
         self.activity_detail_bytes += cost
         self.notice(title, output)
 
-    def summarize_activity(self):
-        if not self.activity_reported:
-            return
-        summary = []
-        if self.tools:
-            summary.append(f'工具调用 {len(self.tools)} 次')
-        if self.tasks:
-            summary.append(f'后台任务 {len(self.tasks)} 项')
-        failed = len(self.tool_failures) + sum(status == 'failed' for status in self.tasks.values())
-        if failed:
-            summary.append(f'其中 {failed} 项操作未成功')
-        summary.append(self.open_session()+'查看过程详情')
-        self.notice(' · '.join(summary), alert=bool(failed))
-
     def track_device_command(self, identifier, data):
         command = data.get('command') if isinstance(data, dict) else None
         if not self.device_command or not isinstance(command, str):
@@ -2213,8 +2197,6 @@ class CloudCliProgress:
             elif retry and self.device_failure and not failed and output.strip():
                 self.device_failure = self.device_retry_reported = False
                 self.notice(f'{self.device_name} 的后续命令已返回结果')
-        if failed:
-            self.tool_failures.add(identifier)
         if identifier in self.reported_results:
             return
         self.reported_results.add(identifier)
@@ -2357,9 +2339,7 @@ class CloudCliProgress:
             title = '已回到你编辑的位置，正在重新执行' if self.edit_anchor is not None else 'CloudCLI 调整了本轮上下文'
             self.notice(title, event.get('summary') or event.get('content'))
         elif kind == 'status':
-            if event.get('text') == 'token_budget':
-                self.context_budget = event.get('tokenBudget')
-            else:
+            if event.get('text') != 'token_budget':
                 self.notice('CloudCLI 状态', event.get('text') or event.get('content') or event.get('status'))
         elif isinstance(kind, str) and kind not in ('complete', 'session_created', 'stream_delta', 'stream_end'):
             if kind not in self.unrecognized:
@@ -2369,13 +2349,8 @@ class CloudCliProgress:
     def finish(self, usage=None):
         for data in self.deferred_questions:
             self.question(data, 'tool_use', action='可以在当前 Desktop 对话中回复。')
-        self.summarize_activity()
         if self.other_models:
             self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)), alert=True)
-        if isinstance(self.context_budget, dict):
-            used, total = self.context_budget.get('used'), self.context_budget.get('total')
-            if type(used) is int and type(total) is int and used >= 0 and total > 0:
-                self.notice(f'上下文用量 {used:,} / {total:,} tokens')
         if self.permissions:
             self.notice('CloudCLI 已结束本轮，仍有请求未报告处理结果',
                         action=self.open_session()+'查看状态。')
