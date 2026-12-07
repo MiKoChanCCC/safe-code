@@ -17,7 +17,6 @@ public sealed class MainWindow : Window
 {
     private readonly WebView2 browser = new();
     private readonly WindowsClients clients = new();
-    private readonly ClaudeLanguageAssist languageAssist = new();
     private readonly ClientServices services;
     private readonly ClientPreferences preferences;
     private DownloadedInstaller? downloadedUpdate;
@@ -138,15 +137,6 @@ public sealed class MainWindow : Window
         if(arguments.Length>=3&&arguments[0]=="--updates-acceptance"){dataDirectory=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SafeCode-Updates-Acceptance");LocalSecrets.DirectoryOverride=dataDirectory;}
         services=new ClientServices(dataDirectory);preferences=new ClientPreferences(dataDirectory);
         clients.ResizePreferences=new RdpResizePreferences(dataDirectory);
-        if (File.Exists(Path.Combine(dataDirectory,ClaudeDesktopLanguage.AssistMarker)))
-        {
-            try
-            {
-                languageAssist.LoadSettingsCatalog(dataDirectory);
-                languageAssist.SetEnabled(true);
-            }
-            catch (InvalidOperationException) { /* The language dialog reports missing assets. */ }
-        }
         if(CanReportDiagnostics)clients.DisplayOperationCompleted=error=>
         {
             var trace=services.BeginDiagnostic("desktop_display");
@@ -241,7 +231,7 @@ public sealed class MainWindow : Window
                 if(closingApproved)Close();
                 return;
             }
-            languageAssist.SetEnabled(false);claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
+            claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
         };
     }
     private async void LoadMainPage(object sender, RoutedEventArgs e)
@@ -755,13 +745,8 @@ public sealed class MainWindow : Window
                 gateway.Closed+=(_,_)=>gatewayWindow=null;
                 gateway.Show();
                 return true;
-            case "claudeDesktop.language":
-                var languageAction = Read("action","status");
-                if (languageAction == "assist-on") languageAssist.LoadLabels();
-                var language = await WindowsClaudeDesktop.LanguageAsync(KeyAccess,dataDirectory,languageAction,lifetime.Token);
-                if(language.AssistEnabled)languageAssist.LoadSettingsCatalog(dataDirectory);
-                languageAssist.SetEnabled(language.AssistEnabled);
-                return language;
+            case "claudeDesktop.language": return await WindowsClaudeDesktop.LanguageAsync(
+                KeyAccess,dataDirectory,Read("action","status"),lifetime.Token);
             case "claudeDesktop.reopen": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,true,lifetime.Token);
             case "claudeDesktop.open": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,false,lifetime.Token);
             case "codex.open": return WindowsClients.OpenCodex();
