@@ -260,11 +260,16 @@ class PublicHandler(Handler):
             return self.device_error(401, '请提供有效的 SafeCode Key。')
         if not self.safecode_client():
             return self.device_error(403, '请通过 Safe Code 客户端访问。', 'safecode_client_required')
-        if self.server.config['cloudcli'] is None:
+        if self.server.config['cloudcli'] is None and self.manager.faithful is None:
             return self.backend_required()
         try:
             allowed = self.server.registry.model_policy(self.digest)
             manager = self.manager
+            if manager.faithful is not None:
+                catalog = manager.faithful.catalog(allowed)
+                if self.path.partition('?')[2] == 'catalog=web':
+                    return self.reply(200, {**catalog, 'cloudcliWebAccountConfigured': False})
+                return self.reply(200, catalog)
             if self.path.partition('?')[2] == 'catalog=web':
                 if self.headers.get('X-SafeCode-Key-Check') == '1':
                     verify_cloudcli_agent(manager.cloudcli.config)
@@ -477,7 +482,8 @@ class PublicHandler(Handler):
             return self.reject_device_message(503, CLOUDCLI_REQUIRED)
         if self.headers.get('X-SafeCode-Diagnostics') == '1':
             active, waiting, slots = self.server.queue.snapshot()
-            diagnostic(backend='cloudcli' if self.server.config['cloudcli'] else 'claude_code',
+            diagnostic(backend='faithful' if self.server.config.get('desktop_backend') == 'faithful'
+                       else ('cloudcli' if self.server.config['cloudcli'] else 'claude_code'),
                        active=min(1000000, sum(active.values())), waiting=min(1000000, sum(waiting.values())),
                        slots=min(1000000, slots))
         if not self.safecode_client() or not device or not proof:
@@ -655,7 +661,7 @@ class PublicHandler(Handler):
             if self.server.registry.balance_exhausted(self.digest):
                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
-            if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
+            if manager is not None and manager.faithful is None and manager.cloudcli is not None and desktop_side_question(data) is None:
                 def authorize_resume(resolved_model):
                     self.verify_admitted_device()
                     self.check_model(resolved_model)

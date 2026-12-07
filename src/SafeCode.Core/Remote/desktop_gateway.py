@@ -6320,6 +6320,13 @@ class Manager:
         if require_cloudcli and settings is None:
             raise GatewayError(CLOUDCLI_REQUIRED, 503)
         self.cloudcli = CloudCliBackend(self.directory, settings, config.get('pairedDevice')) if settings is not None else None
+        self.faithful = None
+        if config.get('desktop_backend') == 'faithful':
+            # Faithful proxy: Desktop keeps orchestration; the CLI is a pure inference
+            # engine with its client tools bridged over MCP. See docs/FAITHFUL_DESKTOP.md.
+            import faithful_desktop
+            faithful_desktop.bind(sys.modules[__name__])
+            self.faithful = faithful_desktop.FaithfulBackend(self.directory, config)
         self.conversations = []
         self.history = DesktopHistory(self.directory/'desktop-history.sqlite3')
         self.lock = threading.Lock()
@@ -6335,6 +6342,8 @@ class Manager:
         self.models = None
 
     def catalog(self, *, web_desktop=False):
+        if self.faithful is not None:
+            return self.faithful.catalog()
         if self.cloudcli is not None:
             return self.cloudcli.catalog(web_desktop=web_desktop)
         with self.models_lock:
@@ -6364,7 +6373,8 @@ class Manager:
             for turn_id in self.turn_messages.keys()|self.completed_usage.keys():
                 parts=[self.completed_usage[turn_id]] if turn_id in self.completed_usage else [self.usage[i] for i in self.turn_messages[turn_id]]
                 for key in usage:usage[key]+=sum(v.get(key,0) for v in parts)
-        return {'ok': True, 'bridge': 'vps-claude-code', 'backend': 'cloudcli' if self.cloudcli else 'claude_code',
+        return {'ok': True, 'bridge': 'vps-claude-code',
+                'backend': 'faithful' if self.faithful is not None else ('cloudcli' if self.cloudcli else 'claude_code'),
                 'instance': self.config['instance'], 'pid': os.getpid(),
                 'turnsStarted': self.started, 'usageAvailable': bool(self.usage or self.completed_usage), 'usage': usage}
 
@@ -6381,6 +6391,9 @@ class Manager:
         ), None)
 
     def run(self, data, context_1m=False, session_header=None, stream=None, *, check_model=None, permission_mode=None):
+        if self.faithful is not None:
+            return self.faithful.run(self, data, context_1m, session_header, stream,
+                                     check_model=check_model, permission_mode=permission_mode)
         if self.cloudcli is not None:
             return self.cloudcli.run(self, data, context_1m, session_header, stream,
                                      check_model=check_model, permission_mode=permission_mode)
@@ -6449,6 +6462,8 @@ class Manager:
         return response
 
     def close(self):
+        if self.faithful is not None:
+            self.faithful.close()
         if self.cloudcli is not None:
             self.cloudcli.close()
         for c in list(self.conversations):c.close()
@@ -6662,7 +6677,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {'error': {'type': 'not_found_error', 'message': '找不到请求的 CLI 桥接接口。'}})
 
     def execute_message(self, data, **options):
-        if self.manager.cloudcli is not None and desktop_side_question(data) is None:
+        if self.manager.faithful is None and self.manager.cloudcli is not None and desktop_side_question(data) is None:
             response = self.manager.cloudcli.resume_active(data, **options)
             if response is not None:
                 return response
@@ -6678,7 +6693,7 @@ class Handler(BaseHTTPRequestHandler):
             self.manager.capacity.release()
 
     def do_POST(self):
-        backend = 'cloudcli' if self.manager.cloudcli is not None else 'claude_code'
+        backend = 'faithful' if self.manager.faithful is not None else ('cloudcli' if self.manager.cloudcli is not None else 'claude_code')
         with self.request_diagnostic(backend):
             self.handle_messages()
 
@@ -6686,7 +6701,9 @@ class Handler(BaseHTTPRequestHandler):
         turn_id = self.headers.get(DESKTOP_TURN_HEADER, '')
         if not re.fullmatch(r'[0-9a-f]{32}', turn_id):
             return self.message_error(None, 400, 'invalid_request_error', '桌面对话轮次标识无效。')
-        backend = manager.cloudcli if manager is not None else None
+        backend = None
+        if manager is not None:
+            backend = manager.faithful if manager.faithful is not None else manager.cloudcli
         return self.reply(200, {'stopping': bool(backend and backend.stop_desktop_turn(turn_id))})
 
     def handle_messages(self):
@@ -6717,9 +6734,13 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(data.get(field), list):
                         diagnostic(**{name: min(1000000, len(data[field]))})
             if path == COUNT_TOKENS_PATH:
+                if self.manager.faithful is not None:
+                    return self.reply(200, {'input_tokens': self.manager.faithful.count_tokens(data)})
                 return self.message_error(None, 404, 'not_found_error', '当前 CLI 桥接不支持 Token 计数。',
                                           error_code='token_count_unsupported')
-            if isinstance(data, dict) and self.manager.cloudcli is not None:
+            if isinstance(data, dict) and self.manager.faithful is not None:
+                stream = self.manager.faithful.make_stream(self, data)
+            elif isinstance(data, dict) and self.manager.cloudcli is not None:
                 stream = CloudCliMessagesStream(self, data.get('model'), send_events=bool(data.get('stream')))
             response = self.execute_message(data, stream=stream, session_header=self.headers.get('x-claude-code-session-id'),
                 context_1m='context-1m-2025-08-07' in {v.strip() for v in self.headers.get('anthropic-beta', '').split(',')})
@@ -6785,7 +6806,9 @@ def sse_tail(response):
 def serve(directory):
     directory = Path(directory)
     config = json.loads((directory/'config.json').read_text())
-    manager = Manager(directory, {**config, 'cloudcli': require_cloudcli_config()}, require_cloudcli=True)
+    faithful = config.get('desktop_backend') == 'faithful'
+    settings = None if faithful else require_cloudcli_config()
+    manager = Manager(directory, {**config, 'cloudcli': settings}, require_cloudcli=not faithful)
     server = Server(manager)
     (directory/'running.json').write_text(json.dumps({'managedBy': 'safe-code-desktop-vps', 'pid': os.getpid(), 'port': server.server_port, 'instance': config['instance']}))
     def shutdown(*args):threading.Thread(target=server.shutdown, daemon=True).start()
