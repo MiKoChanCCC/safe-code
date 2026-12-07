@@ -2156,6 +2156,80 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(self.request(broken)[0], 409)
         self.assertEqual(len(self.cloud.requests), 3)
 
+    def record_interruption_without_history(self):
+        self.enable_cloudcli_web_fixture()
+        self.manager.restore_desktop_history = True
+        self.cloud.track_history = True
+        first = conversation('First confirmed turn.')
+        status, reply = self.request(first)
+        self.assertEqual(status, 200)
+        broken = conversation('unused', stream=True, messages=[
+            *first['messages'], {'role': 'assistant', 'content': reply['content']},
+            {'role': 'user', 'content': 'Interrupted turn.'}])
+        self.cloud.reply = (200, [{'type': 'session-id', 'sessionId': CLOUD_SESSION},
+                                  {'kind': 'stream_delta', 'content': 'Partial reply.'}])
+        with patch.object(self.manager.cloudcli, 'history_users', side_effect=gateway.CloudCliError('CloudCLI 正在重启。')):
+            status, events = self.request(broken)
+        self.assertEqual(status, 200)
+        self.assertEqual(events[-1]['type'], 'error')
+        retry = conversation('unused', messages=[
+            *broken['messages'], {'role': 'assistant', 'content': 'Partial reply.'},
+            {'role': 'user', 'content': 'Continue after the interruption.'}])
+        return broken, retry
+
+    def test_retry_with_a_new_desktop_id_writes_to_the_interrupted_cloudcli_session(self):
+        broken, retry = self.record_interruption_without_history()
+        replacement = str(uuid.uuid4())
+        self.assertEqual(self.request(broken, session=replacement)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 2)
+        with patch.object(self.manager.cloudcli, 'running_sessions', return_value=[{'sessionId': CLOUD_SESSION}]):
+            self.assertEqual(self.request(retry, session=replacement)[0], 409)
+        self.assertEqual(len(self.cloud.requests), 2)
+
+        self.cloud.reply = (200, cloud_turn('Reply in the original session.'))
+        status, reply = self.request(retry, session=replacement)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.cloud.requests[-1][2]['message'], 'Continue after the interruption.')
+        self.assertEqual(self.cloud.history[-1]['sessionId'], CLOUD_SESSION)
+        self.assertEqual(self.request(retry, session=replacement), (200, reply))
+        self.assertEqual(self.request(retry), (200, reply))
+        second_replacement = str(uuid.uuid4())
+        self.assertEqual(self.request(retry, session=second_replacement), (200, reply))
+        self.assertEqual(len(self.cloud.requests), 3)
+        self.assertFalse(self.cloud.created_sessions)
+        later = conversation('unused', messages=[*retry['messages'], {'role':'assistant','content':reply['content']},
+                                                {'role':'user','content':'Follow up after that reply.'}])
+        self.assertEqual(self.request(later, session=second_replacement)[0], 200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
+
+    def test_retry_copies_context_only_after_the_original_session_is_missing(self):
+        _, retry = self.record_interruption_without_history()
+        replacement = str(uuid.uuid4())
+        backend = self.manager.cloudcli
+        web_request = backend.web_request
+        source_url = '/api/providers/sessions/'+CLOUD_SESSION
+        web_error = gateway.CloudCliError('CloudCLI 暂时无法查询历史。',503)
+
+        def lookup(method, path, *args, **kwargs):
+            if path == source_url or path.startswith(source_url+'/messages?'):
+                raise web_error
+            return web_request(method, path, *args, **kwargs)
+
+        with patch.object(backend, 'web_request', side_effect=lookup):
+            self.assertEqual(self.request(retry, session=replacement)[0], 503)
+            self.assertEqual(len(self.cloud.requests), 2)
+            web_error = gateway.CloudCliSessionMissing('此 CloudCLI 会话已不存在。',404)
+            new_session = str(uuid.uuid4())
+            self.cloud.reply = (200, cloud_turn('Reply after recovering the context.',session_id=new_session))
+            status, result = self.request(retry, session=replacement)
+        self.assertEqual(status, 200, result)
+        outgoing = self.cloud.requests[-1][2]
+        self.assertNotIn('sessionId', outgoing)
+        self.assertIn('Continue after the interruption.', outgoing['message'])
+        self.assertIn('Interrupted turn.', outgoing['message'])
+        self.assertEqual(len(self.cloud.requests), 3)
+
     def test_upstream_error_is_not_treated_as_assistant_text(self):
         events = cloud_turn('API Error: 400 private provider detail')
         next(event for event in events if event.get('role') == 'assistant')['isApiErrorMessage'] = True
