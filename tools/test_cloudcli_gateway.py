@@ -282,14 +282,15 @@ class CloudCLIStreamTests(unittest.TestCase):
             with self.subTest(streaming=stream is not None):
                 progress = gateway.CloudCliProgress(stream, None)
                 progress.account_footer = Mock(return_value=(
-                    'Key 余额 $0.9200', '账户额度（上次查询） · 5 小时剩余 75%'))
+                    'Key 余额 $98.8871', '账户额度 · 5 h 98% · 7 d 100%'))
                 progress.notice('已接收任务')
                 progress.feed({'kind':'text','role':'assistant','content':'测试回答。'})
                 progress.account_footer.assert_not_called()
                 usage = {'input_tokens': 100}
                 parts = progress.finish(usage)
                 progress.account_footer.assert_called_once_with(None, usage, None)
-                footers = '\n\n> **SafeCode** · Key 余额 $0.9200\n\n> **SafeCode** · 账户额度（上次查询） · 5 小时剩余 75%\n\n'
+                footers = ('\n\n> **SafeCode** · Key 余额 $98.8871\n\n'
+                           '> **SafeCode** · 账户额度 · 5 h 98% · 7 d 100%\n\n')
                 self.assertEqual(parts[-1], {'type':'text','text':'测试回答。'+footers})
                 self.assertTrue(all('Key 余额' not in item.get('thinking', '') for item in parts))
                 if stream is not None:
@@ -2651,7 +2652,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         text = shown(json.loads(line[6:]).get('delta', {})
                      for line in events.splitlines() if line.startswith(b'data: '))
         self.assertEqual(text.count('Key 余额 不限额'), 1)
-        self.assertEqual(text.count('账户额度（上次查询） · 暂无记录'), 1)
+        self.assertEqual(text.count('账户额度 · 暂无记录'), 1)
         self.assertEqual(len(self.cloud.requests), 1)
 
     def test_public_gateway_reviews_only_the_latest_user_prompt_before_dispatch(self):

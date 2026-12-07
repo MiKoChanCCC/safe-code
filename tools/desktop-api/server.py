@@ -43,7 +43,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 96
+GATEWAY_REVISION = 97
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -1006,16 +1006,16 @@ class PublicServer(ThreadingHTTPServer):
 
         windows = sample['windows']
         values = []
-        for key, label in (('five_hour', '5 小时'), ('seven_day', '7 天')):
+        for key, label in (('five_hour', '5 h'), ('seven_day', '7 d')):
             window = windows.get(key, {})
             used = window.get('used')
             reset = window.get('resets_at')
             if type(used) in (int, float) and 0 <= used <= 100 and (not reset or reset > time.time()):
-                values.append(f'{label}剩余 {int(100 - used + 0.5)}%')
+                values.append(f'{label} {int(100 - used + 0.5)}%')
             else:
-                values.append(f'{label}暂无记录')
+                values.append(f'{label} 暂无记录')
         quota = ' · '.join(values) if windows else '暂无记录'
-        return (f'Key 余额 {amount}', f'账户额度（上次查询） · {quota}')
+        return (f'Key 余额 {amount}', f'账户额度 · {quota}')
 
     def manage_bound_gateway(self, request, operation):
         target = request.get('gateway_target')

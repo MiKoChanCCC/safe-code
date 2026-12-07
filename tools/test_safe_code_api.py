@@ -335,12 +335,13 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
             self.registry.record(other, model, False, usage)
             self.assertEqual(gateway.account_footer(digest, model, usage),
-                             ('Key 余额 $0.9200', '账户额度（上次查询） · 5 小时剩余 75% · 7 天剩余 91%'))
+                             ('Key 余额 $0.9200', '账户额度 · 5 h 75% · 7 d 91%'))
             self.registry.record(digest, model, False, usage)
             self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
             self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
             gateway.remember_subscription({'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
-            self.assertIn('5 小时暂无记录 · 7 天暂无记录', gateway.account_footer(digest, model, {})[1])
+            self.assertEqual(gateway.account_footer(digest, model, {})[1],
+                             '账户额度 · 5 h 暂无记录 · 7 d 暂无记录')
 
     def test_turn_footer_subtracts_only_the_unbilled_part_of_realtime_usage(self):
         gateway = object.__new__(server.PublicServer)
