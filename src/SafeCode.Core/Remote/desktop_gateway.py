@@ -1519,6 +1519,7 @@ class CloudCliApproval:
     plan: Optional[str] = None
     upstream_tool: Optional[str] = None
     form: Optional[CloudCliForm] = None
+    source_questions: Optional[list] = None
 
     @property
     def tool_name(self):
@@ -1600,6 +1601,61 @@ class CloudCliApproval:
             return None
         return cls(session, request_id, original, block)
 
+    def localize_questions(self, translate):
+        if self.tool_name != 'AskUserQuestion':
+            return
+        original = self.block['input']['questions']
+        displayed = copy.deepcopy(original)
+        fields = []
+        for item in displayed:
+            fields.extend((item, role) for role in ('question', 'header'))
+            for option in item['options']:
+                fields.extend((option, role) for role in ('label', 'description'))
+        translated = translate([(role, owner[role]) for owner, role in fields])
+        if not isinstance(translated, list) or len(translated) != len(fields):
+            return
+        for (owner, role), value in zip(fields, translated):
+            if not isinstance(value, str):
+                return
+            if value != owner[role] and role in ('question', 'label'):
+                value = value.strip()
+                if not value or not value.isprintable() or '", "' in value or '"="' in value:
+                    return
+            owner[role] = value
+        if displayed == original or len({item['question'] for item in displayed}) != len(displayed):
+            return
+        for source, item in zip(original, displayed):
+            labels = [option['label'] for option in item['options']]
+            if len(set(labels)) != len(labels):
+                return
+            if item['multiSelect'] and any(', ' in label for label in labels):
+                if labels != [option['label'] for option in source['options']]:
+                    return
+        block = {**self.block, 'input': {'questions': displayed}}
+        try:
+            size = len(json.dumps(block, ensure_ascii=False).encode())
+        except UnicodeError:
+            return
+        if size <= 24000:
+            self.source_questions = original
+            self.block = block
+
+    def source_answers(self, answers):
+        # Rendered text can identify a choice in Desktop, but only the CloudCLI
+        # labels and question keys are sent in its permission response.
+        original = {}
+        for source, item in zip(self.source_questions, self.block['input']['questions']):
+            options = {shown['label']: real['label'] for shown, real in zip(item['options'], source['options'])}
+            answer = answers[item['question']]
+            if answer in options:
+                answer = options[answer]
+            elif item['multiSelect']:
+                choices = answer.split(', ')
+                if all(choice in options for choice in choices):
+                    answer = ', '.join(options[choice] for choice in choices)
+            original[source['question']] = answer
+        return original
+
     def decision(self, result, *, note='', review=None):
         decision = {'type': 'chat.permission-response', 'requestId': self.request_id, 'allow': False}
         if note and (self.tool_name != 'AskUserQuestion' or result.get('is_error') is True):
@@ -1634,6 +1690,9 @@ class CloudCliApproval:
             if selected == '拒绝':
                 return {**decision, 'message': 'The user denied this tool request in Claude Desktop.'}
             raise CloudCliError('请为此次工具请求选择「允许一次」或「拒绝」。', 400)
+        if self.source_questions is not None:
+            answers = self.source_answers(answers)
+            questions = list(answers)
         updated = {**self.original, 'answers': answers}
         if note:
             # The native tool returns annotations alongside the choices, in question order.
@@ -1720,7 +1779,8 @@ TOOL_RESULT_MILESTONES = {
 class CloudCliProgress:
     """Send assistant text and native thinking, with brief summaries for remote activity."""
 
-    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None, *, translate_answer=None):
+    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None, *,
+                 translate_answer=None, translate_question=None):
         self.stream = stream
         self.web_origin = web_origin
         self.native_tools = native_tools
@@ -1752,6 +1812,7 @@ class CloudCliProgress:
         self.pending = ''
         self.sent = 0
         self.translate_answer = translate_answer
+        self.translate_question = translate_question
         self.answer_parts = []
         self.answer_line = ''
         self.answer_fence = None
@@ -2496,6 +2557,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 if progress.output_closed:
                     continue
                 with response.keepalive() if isinstance(response, CloudCliSocketEvents) else nullcontext():
+                    if progress.translate_question is not None:
+                        question.localize_questions(progress.translate_question)
                     yield question
                 continue
         progress.feed(event)
@@ -5977,7 +6040,8 @@ class CloudCliBackend:
             progress = CloudCliProgress(stream, self.config.get('webOrigin'), native_tools, model,
                                         tool_approvals,
                                         None if existing_project else self.device,
-                                        translate_answer=manager.answer_translator() if manager.answer_translator else None)
+                                        translate_answer=manager.answer_translator() if manager.answer_translator else None,
+                                        translate_question=manager.question_translator() if manager.question_translator else None)
             progress.permission_mode = desktop_mode or ('auto' if existing_project or manager.default_cloudcli_auto else 'default')
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
@@ -6368,6 +6432,7 @@ class Manager:
         self.directory, self.config = Path(directory), config
         self.review_prompt = review_prompt
         self.answer_translator = None
+        self.question_translator = None
         settings = config['cloudcli'] if 'cloudcli' in config else load_cloudcli_config()
         if settings is not None:
             settings = cloudcli_config(settings)

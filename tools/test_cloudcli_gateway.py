@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
 import base64
+import copy
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -236,6 +237,58 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_question_translation_batches_visible_fields_and_preserves_literals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reviewer = review_module.PromptReviewer(Path(folder), None)
+            self.assertIsNone(reviewer.question_translator())
+            reviewer.settings.update(answer_translation=True, deepseek_key='fixture-test-key')
+            translate = reviewer.question_translator()
+            fields = [
+                ('question', 'Which environment should we use?'),
+                ('header', 'Environment'),
+                ('label', 'Stage and confirm'),
+                ('description', 'Open /tickets/ and run `npm test`.'),
+                ('label', '已准备好'),
+                ('label', 'HTTPS'),
+            ]
+            translated = {'0':'要用哪个环境？', '1':'环境', '2':'先试运行再确认',
+                          '3':'打开 [[SC_LITERAL_0]] 并运行 [[SC_LITERAL_1]]。', '5':'HTTPS'}
+            with patch.object(reviewer, 'deepseek_response', return_value=json.dumps({'fields':translated})) as provider:
+                self.assertEqual(translate(fields), ['要用哪个环境？', '环境', '先试运行再确认',
+                                                     '打开 /tickets/ 并运行 `npm test`。', '已准备好', 'HTTPS'])
+                provider.assert_called_once()
+                _, prompt, policy = provider.call_args.args
+                sent = json.loads(prompt)
+                self.assertEqual(set(sent), set(translated))
+                self.assertEqual(sent['3']['text'], 'Open [[SC_LITERAL_0]] and run [[SC_LITERAL_1]].')
+                self.assertEqual(policy, review_module.QUESTION_TRANSLATION_POLICY)
+                self.assertEqual(provider.call_args.kwargs, {'translate':True, 'timeout':6})
+
+                provider.return_value = json.dumps({'fields':{**translated, '3':'已省略路径和命令。'}})
+                self.assertIsNone(translate(fields))
+                provider.return_value = json.dumps({'fields':{'0':translated['0']}})
+                self.assertIsNone(translate(fields))
+                provider.side_effect = TimeoutError
+                self.assertIsNone(translate(fields))
+                provider.reset_mock()
+                self.assertIsNone(translate([('question', '要用哪个环境？')]))
+                provider.assert_not_called()
+
+    def test_question_card_falls_back_when_translated_choices_are_ambiguous_or_invalid(self):
+        event = {'sessionId':CLOUD_SESSION, 'requestId':'fixture-card', 'toolName':'AskUserQuestion',
+                 'input':{'questions':[{'question':'Which color?', 'header':'Color', 'multiSelect':True,
+                                        'options':[{'label':'Blue', 'description':'Ocean blue'},
+                                                   {'label':'Green', 'description':'Leaf green'}]}]}}
+        for values in (['选颜色？','颜色','蓝','海蓝','蓝','叶绿'],
+                       ['选颜色？','颜色','蓝, 绿','海蓝','绿','叶绿'],
+                       ['选颜色？','颜色','蓝','海蓝\ud800','绿','叶绿']):
+            with self.subTest(values=values):
+                approval = gateway.CloudCliApproval.read(event, CLOUD_SESSION, {'AskUserQuestion'}, None)
+                original = approval.block
+                approval.localize_questions(lambda _: values)
+                self.assertIs(approval.block, original)
+                self.assertIsNone(approval.source_questions)
+
     def test_answer_translation_collects_native_text_without_changing_permission_notices(self):
         from unittest.mock import Mock
 
@@ -3258,7 +3311,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def test_desktop_question_with_an_accompanying_follow_up(self):
         self.assert_desktop_question_flow(new_format=True, note='Keep the Sample ID.\nCheck the case.')
 
-    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None):
+    def test_translated_question_uses_the_original_cloudcli_choices_and_keeps_custom_answer(self):
+        self.assert_desktop_question_flow(new_format=True, note='Keep the Sample ID.', localize=True)
+
+    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None, localize=False):
         credentials = {'username': 'fixture-user', 'password': 'fixture-password'}
         second_model = 'claude-sonnet-5-5'
         self.config['models'].append(second_model)
@@ -3280,6 +3336,26 @@ class CloudCLIGatewayTests(unittest.TestCase):
             for label in ('Size', 'Texture'):
                 questions['questions'].append({**questions['questions'][1], 'header': label, 'question': label + '?'})
                 choices[label + '?'] = 'Formal'
+        displayed = questions
+        display_choices = choices
+        if localize:
+            from unittest.mock import Mock
+
+            translations = {question:'选测试颜色。', second:'选示例样式。', 'Colors':'颜色', 'Styles':'样式',
+                            'Blue':'蓝色', 'Ocean blue':'海蓝色', 'Green':'绿色', 'Leaf green':'叶绿色',
+                            'Formal':'正式', 'Formal look':'正式外观', 'Casual':'休闲', 'Casual look':'休闲外观',
+                            'Size':'尺寸', 'Size?':'尺寸？', 'Texture':'纹理', 'Texture?':'纹理？'}
+            translator = Mock(side_effect=lambda fields: [translations[text] for _, text in fields])
+            self.manager.question_translator = lambda: translator
+            displayed = {'questions':[copy.deepcopy(item) for item in questions['questions']]}
+            for item in displayed['questions']:
+                item['question'] = translations[item['question']]
+                item['header'] = translations[item['header']]
+                for option in item['options']:
+                    option['label'] = translations[option['label']]
+                    option['description'] = translations[option['description']]
+            display_choices = {'选测试颜色。':'蓝色, 绿色', '选示例样式。':choices[second],
+                               '尺寸？':'正式', '纹理？':'正式'}
         native_input = questions.copy()
         if note:
             native_input['annotations'] = {question: {'preview': 'Original preview'}, 'Texture?': {'notes': 'Original note'}}
@@ -3335,16 +3411,18 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 parsed.feed(event)
             content = parsed.partial()
             card = content[-1]
-            self.assertEqual((card['type'], card['name'], card['input']), ('tool_use', 'AskUserQuestion', questions))
+            self.assertEqual((card['type'], card['name'], card['input']), ('tool_use', 'AskUserQuestion', displayed))
             self.assertNotIn('打开 CloudCLI', json.dumps(content, ensure_ascii=False))
             self.assertFalse(accepted.is_set())
             self.assertTrue(heartbeat.wait(1), 'The upstream socket must stay alive while Desktop waits')
             self.assertEqual(self.request(first), (200, events))
+            if localize:
+                translator.assert_called_once()
             self.assertEqual(self.cloud.logins, [credentials])
             dispatch, = actions
             self.assertEqual(dispatch['type'], 'chat.send')
             self.assertEqual(dispatch['sessionId'], CLOUD_SESSION)
-            pairs = ', '.join(f'"{name}"="{choice}"' for name, choice in choices.items())
+            pairs = ', '.join(f'"{name}"="{choice}"' for name, choice in display_choices.items())
             if new_format:
                 rendered = ('The user answered: ' + pairs + '. Read the answers carefully — they may request '
                             'clarification, changes, or that you not proceed — and follow what they actually say.')
@@ -3362,11 +3440,12 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 follow_messages[-1]['content'].append({'type': 'text', 'text': '<system-reminder>fixture</system-reminder>'})
             second_request = conversation('unused', model=second_model, messages=follow_messages, tools=tools)
             if new_format:
+                last_question = displayed['questions'][-1]['question']
                 result['content'] = rendered.replace('follow what they actually say.', 'continue.')
                 self.assertEqual(self.request(second_request)[0], 400)
-                result['content'] = rendered.replace('"Texture?"=', '"Unexpected?"=')
+                result['content'] = rendered.replace(f'"{last_question}"=', '"Unexpected?"=')
                 self.assertEqual(self.request(second_request)[0], 400)
-                result['content'] = rendered.replace('"Texture?"=', '"Extra?"="Formal", "Texture?"=')
+                result['content'] = rendered.replace(f'"{last_question}"=', f'"Extra?"="Formal", "{last_question}"=')
                 self.assertEqual(self.request(second_request)[0], 400)
                 result['content'] = rendered
             self.assertEqual(self.request(second_request, session=str(uuid.uuid4()))[0], 409)

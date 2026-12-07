@@ -43,7 +43,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 98
+GATEWAY_REVISION = 99
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -850,6 +850,7 @@ class PublicServer(ThreadingHTTPServer):
                 m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
                                            'pairedDevice':device}, review_prompt=self.review_prompt)
                 m.answer_translator = self.review_prompt.answer_translator
+                m.question_translator = self.review_prompt.question_translator
                 m.account_footer = lambda model, usage, meter: self.account_footer(digest, model, usage, meter)
                 if m.cloudcli:
                     m.cloudcli.parallel = True
