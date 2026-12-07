@@ -253,12 +253,43 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
         self.assertIn('printf hello', content['text'])
 
+    def test_answer_translation_streams_complete_paragraphs_before_the_full_text_event(self):
+        from unittest.mock import Mock, call
+
+        stream = Mock()
+        translator = Mock(side_effect=['第一段。', '第二段。'])
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        progress.feed({'kind': 'stream_delta', 'content': 'First paragraph.\r\n'})
+        stream.text.assert_not_called()
+        progress.feed({'kind': 'stream_delta', 'content': '\r\nSecond paragraph.'})
+        stream.text.assert_called_once_with('第一段。\r\n\r\n')
+        progress.feed({'kind': 'text', 'role': 'assistant',
+                       'content': 'First paragraph.\r\n\r\nSecond paragraph.'})
+        content, = progress.finish()
+        self.assertEqual(translator.call_args_list, [call('First paragraph.'), call('Second paragraph.')])
+        self.assertEqual(content['text'], '第一段。\r\n\r\n第二段。')
+
+    def test_streamed_answer_keeps_fenced_code_together_across_blank_lines(self):
+        from unittest.mock import Mock, call
+
+        stream = Mock()
+        translator = Mock(side_effect=lambda text: text)
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        opening = '```python\nfirst()\n\n'
+        ending = 'last()\n```'
+        progress.feed({'kind': 'stream_delta', 'content': 'Here is the sample.\n\n'+opening})
+        stream.text.assert_called_once_with('Here is the sample.\n\n')
+        progress.feed({'kind': 'stream_delta', 'content': ending+'\n\n'})
+        stream.text.assert_called_with(opening+ending+'\n\n')
+        self.assertEqual(translator.call_args_list, [call('Here is the sample.'), call(opening+ending)])
+
     def test_routine_notices_fold_as_thinking_while_alerts_and_actions_stay_in_the_answer(self):
         from unittest.mock import Mock
 
         stream = Mock()
         progress = gateway.CloudCliProgress(stream, None)
-        progress.notice('已接收任务')
+        progress.milestone('已接收任务')
+        progress.milestone('已接收任务')
         progress.notice('正在运行 `Bash`', 'line one\nline two')
         progress.notice('CloudCLI 的后台阶段返回了错误', 'boom', alert=True)
         progress.show_tool_approval(Mock(tool_name='Bash', original={'command': 'printf hello'}))
@@ -266,14 +297,37 @@ class CloudCLIStreamTests(unittest.TestCase):
         parts = progress.finish()
         thinking = ''.join(part['thinking'] for part in parts if part['type'] == 'thinking')
         text = ''.join(part['text'] for part in parts if part['type'] == 'text')
-        self.assertIn('[SafeCode] 已接收任务', thinking)
+        self.assertNotIn('已接收任务', thinking)
+        self.assertEqual(text.count('> **SafeCode** · 已接收任务'), 1)
         self.assertIn('[SafeCode] 正在运行 `Bash`\n  line one\n  line two', thinking)
         self.assertNotIn('boom', thinking)
         self.assertIn('> **SafeCode** · CloudCLI 的后台阶段返回了错误\n>\n>     boom', text)
         self.assertIn('CloudCLI 等待授权 `Bash`', text)
         self.assertIn('Done.', text)
-        self.assertNotIn('已接收任务', text)
-        stream.thinking.assert_any_call('\n\n[SafeCode] 已接收任务\n\n')
+        stream.text.assert_any_call('\n\n> **SafeCode** · 已接收任务\n\n')
+
+    def test_streamed_results_surface_only_one_milestone_per_kind(self):
+        from unittest.mock import Mock
+
+        progress = gateway.CloudCliProgress(Mock(), None)
+        tools = ('Read', 'Bash', 'Bash', 'Edit', 'Write')
+        for number, tool in enumerate(tools):
+            event = {'toolId': str(number), 'toolName': tool}
+            progress.feed({'kind': 'tool_use', **event})
+            progress.feed({'kind': 'tool_result', 'toolId': str(number), 'content': f'Private result {number}'})
+        for task in ('first', 'second'):
+            progress.feed({'kind': 'task_notification', 'status': 'completed', 'taskId': task,
+                           'summary': 'Private task summary'})
+        parts = progress.take_content()
+        answer = ''.join(block['text'] for block in parts if block['type'] == 'text')
+        self.assertEqual([line for line in answer.splitlines() if line], [
+            '> **SafeCode** · 命令已返回结果',
+            '> **SafeCode** · 文件修改操作已返回',
+            '> **SafeCode** · 后台任务已完成',
+        ])
+        thoughts = ''.join(block['thinking'] for block in parts if block['type'] == 'thinking')
+        self.assertIn('Private result 0', thoughts)
+        self.assertIn('Private task summary', thoughts)
 
     def test_footer_is_visible_after_the_answer_in_streaming_and_buffered_replies(self):
         from unittest.mock import Mock
@@ -283,7 +337,7 @@ class CloudCLIStreamTests(unittest.TestCase):
                 progress = gateway.CloudCliProgress(stream, None)
                 progress.account_footer = Mock(return_value=(
                     'Key 余额 $98.8871', '账户额度 · 5 h 98% · 7 d 100%'))
-                progress.notice('已接收任务')
+                progress.notice('正在执行工具操作')
                 progress.feed({'kind':'text','role':'assistant','content':'测试回答。'})
                 progress.account_footer.assert_not_called()
                 usage = {'input_tokens': 100}
@@ -737,8 +791,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
         deltas = [frame['delta'] for frame in frames if frame['type'] == 'content_block_delta']
         visible = ''.join(delta.get('text', '') for delta in deltas)
         folded = ''.join(delta.get('thinking', '') for delta in deltas)
-        self.assertIn('[SafeCode] 已接收任务', folded)
-        self.assertNotIn('SafeCode', visible)
+        self.assertNotIn('已接收任务', folded)
+        self.assertEqual(visible.count('> **SafeCode** · 已接收任务'), 1)
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertNotIn('User event', visible)
         self.assertEqual(len(self.cloud.requests), 1)
@@ -788,14 +842,15 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 answer = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
                 prefix = shown(event['delta'] for event in decoded if event['type'] == 'content_block_delta')
                 self.assertIn('正在执行工具操作', prefix)
-                self.assertNotIn('SafeCode', answer)
+                self.assertEqual(answer.count('> **SafeCode** · 已接收任务'), 1)
+                self.assertEqual(answer.count('> **SafeCode** · 命令已返回结果'), 1)
                 self.assertIn('正在运行 `Bash`', prefix)
                 self.assertLess(prefix.index('`Bash` 已返回'), prefix.index('Fixture '))
                 self.assertNotIn('fixture command', prefix)
                 self.assertNotIn('bash_code_execution', json.dumps(decoded))
                 self.assertNotIn('Reasoning excerpt from the fixture', answer)
                 self.assertEqual([(event['index'], event['content_block']['type']) for event in decoded
-                                  if event['type'] == 'content_block_start'], [(0, 'thinking'), (1, 'text')])
+                                  if event['type'] == 'content_block_start'], [(0, 'text'), (1, 'thinking'), (2, 'text')])
                 thoughts = ''.join(event['delta']['thinking'] for event in decoded
                                    if event.get('delta', {}).get('type') == 'thinking_delta')
                 self.assertIn('Reasoning excerpt from the fixture', thoughts)
@@ -807,15 +862,15 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(visible.count('Fixture reply'), 1)
         self.assertEqual(visible.count('工具调用 1 次'), 1)
         self.assertIn(CLOUD_SESSION, visible)
-        # Activity before the answer and the usage footer after it both fold away as thinking.
+        # Milestones and the answer survive replay with the original folded activity.
         replied = [{**event['content_block']} for event in decoded+tail if event['type'] == 'content_block_start']
-        self.assertEqual([block['type'] for block in replied], ['thinking', 'text', 'thinking'])
+        self.assertEqual([block['type'] for block in replied], ['text', 'thinking', 'text', 'thinking'])
         for event in decoded+tail:
             if event['type'] == 'content_block_delta':
                 kind = event['delta']['type'].removesuffix('_delta')
                 replied[event['index']][kind] += event['delta'][kind]
-        self.assertNotIn('SafeCode', replied[1]['text'])
-        self.assertIn('Fixture reply', replied[1]['text'])
+        self.assertIn('已接收任务', replied[0]['text'])
+        self.assertIn('Fixture reply', replied[2]['text'])
         self.assertEqual(self.request(conversation('unused', messages=[
             {'role': 'user', 'content': first_prompt}, {'role': 'assistant', 'content': replied},
             {'role': 'user', 'content': 'Follow up.'},
@@ -2822,13 +2877,24 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertNotIn('git status', sent['messages'][1]['content'])
             self.assertNotIn('echo hello', sent['messages'][1]['content'])
             self.assertNotIn('请用普通模式回答', sent['messages'][1]['content'])
-            status, events = stream_request(conversation('请用流式模式回答。', stream=True))
-            self.assertEqual(status, 200)
-            text = ''.join(json.loads(line[6:]).get('delta', {}).get('text', '')
-                           for line in events.splitlines() if line.startswith('data: '))
-            self.assertIn(expected, text)
-            self.assertEqual(text.count(expected), 1)
-            self.assertIn('event: message_stop', events)
+            first_paragraph, separator, _ = source.partition('\n\n')
+            upstream.read.return_value = translation_response('运行 [[SC_LITERAL_0]] 后继续。')
+            for insert_at, early_ack in ((2, True), (1, False)):
+                with self.subTest(early_ack=early_ack):
+                    messages = cloud_turn(source)
+                    messages.insert(insert_at, {'kind': 'stream_delta', 'content': first_paragraph+separator})
+                    self.cloud.reply = (200, messages)
+                    calls_before_stream = review.call_count
+                    status, events = stream_request(conversation(f'请用流式模式回答第 {insert_at} 题。', stream=True))
+                    self.assertEqual(status, 200)
+                    self.assertEqual(review.call_count, calls_before_stream+1)
+                    self.assertEqual(json.loads(review.call_args.args[2])['messages'][1]['content'],
+                                     'Run [[SC_LITERAL_0]] to continue.')
+                    text = ''.join(json.loads(line[6:]).get('delta', {}).get('text', '')
+                                   for line in events.splitlines() if line.startswith('data: '))
+                    self.assertEqual(text.count(expected), 1)
+                    self.assertEqual(text.count('> **SafeCode** · 已接收任务'), int(early_ack))
+                    self.assertIn('event: message_stop', events)
 
             upstream.read.return_value = translation_response('缺少保留内容，应显示原文。')
             status, answer = request(conversation('请测试无效翻译。'))

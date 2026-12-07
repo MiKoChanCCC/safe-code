@@ -1707,6 +1707,14 @@ SSH_TRANSPORT_ERROR = re.compile(
     r'|kex_exchange_identification: read: Connection reset by peer\b'
     r'|Connection (?:reset|closed) by [^\n]+ port \d+\b'
     r'|client_loop: send disconnect: Broken pipe\b)', re.M)
+ANSWER_FENCE = re.compile(r'[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)')
+TOOL_RESULT_MILESTONES = {
+    'Bash': '命令已返回结果',
+    'Edit': '文件修改操作已返回',
+    'MultiEdit': '文件修改操作已返回',
+    'NotebookEdit': '文件修改操作已返回',
+    'Write': '文件修改操作已返回',
+}
 
 
 class CloudCliProgress:
@@ -1745,8 +1753,11 @@ class CloudCliProgress:
         self.sent = 0
         self.translate_answer = translate_answer
         self.answer_parts = []
+        self.answer_line = ''
+        self.answer_fence = None
         self.has_assistant_text = False
         self.notice_chars = {'activity': 0, 'action': 0, 'alert': 0}
+        self.milestones = set()
         self.last_todo_list = None
         self.thinking_chars = 0
         self.tools = {}
@@ -1783,19 +1794,51 @@ class CloudCliProgress:
         self.flush_answer()
         self.write_part(text, kind)
 
-    def write_answer(self, text):
+    def write_answer(self, text, *, complete=False):
+        if not text or self.output_closed:
+            return
         if self.translate_answer is None:
             self.write_part(text)
-        elif text and not self.output_closed:
-            self.answer_parts.append(text)
+            return
+        if complete or self.stream is None or not getattr(self.stream, 'send_events', True):
+            self.answer_parts.append(self.answer_line+text)
+            self.answer_line = ''
+            return
+
+        # A paragraph may span several deltas, including its blank separator.
+        lines = (self.answer_line + text).split('\n')
+        self.answer_line = lines.pop()
+        ready = 0
+        for line in lines:
+            self.answer_parts.append(line+'\n')
+            fence = ANSWER_FENCE.fullmatch(line.rstrip('\r'))
+            if fence:
+                marker, info = fence.groups()
+                if self.answer_fence is None:
+                    self.answer_fence = marker
+                elif marker.startswith(self.answer_fence) and not info.strip():
+                    self.answer_fence = None
+            if self.answer_fence is None and not line.strip():
+                ready = len(self.answer_parts)
+        if ready:
+            paragraphs = ''.join(self.answer_parts[:ready])
+            del self.answer_parts[:ready]
+            self.write_translated_answer(paragraphs)
 
     def flush_answer(self):
-        if not self.answer_parts:
+        if not (self.answer_parts or self.answer_line):
             return
-        text = ''.join(self.answer_parts)
+        text = ''.join(self.answer_parts)+self.answer_line
         self.answer_parts.clear()
+        self.answer_line = ''
+        self.answer_fence = None
+        self.write_translated_answer(text)
+
+    def write_translated_answer(self, text):
         if not self.output_closed:
-            self.write_part(self.translate_answer(text))
+            body = text.rstrip(' \t\r\n')
+            translated = self.translate_answer(body) if body else ''
+            self.write_part(translated+text[len(body):])
 
     def write_part(self, text, kind='text'):
         if not text or self.output_closed:
@@ -1858,6 +1901,12 @@ class CloudCliProgress:
             return
         self.notice_chars[bucket] += len(body)
         self.write(body+'\n\n', kind)
+
+    def milestone(self, title):
+        if self.stream is None or not getattr(self.stream, 'send_events', True) or title in self.milestones:
+            return
+        self.milestones.add(title)
+        self.write(f'\n\n> **SafeCode** · {title}\n\n')
 
     @staticmethod
     def fields(data, keys):
@@ -1961,6 +2010,8 @@ class CloudCliProgress:
         summary = event.get('summary')
         summary = summary.strip() if isinstance(summary, str) else ''
         has_new_summary = bool(summary and summary not in (description, self.task_labels[task]))
+        if status == 'completed':
+            self.milestone('后台任务已完成')
         if status == 'completed' and previous == 'running':
             detail = '任务 ID  '+self.preview(task, 100)
             if has_new_summary:
@@ -2124,6 +2175,8 @@ class CloudCliProgress:
         else:
             detail = None if tool == 'Bash' else self.result_preview(output)
             self.activity_detail(f'`{tool}` {state}', detail, alert=failed)
+            if not failed and tool in TOOL_RESULT_MILESTONES:
+                self.milestone(TOOL_RESULT_MILESTONES[tool])
 
     def incomplete(self, message, status=502):
         if self.device_failure:
@@ -2164,12 +2217,12 @@ class CloudCliProgress:
                 '本地命令输出' if event.get('isLocalCommandStdout') else '上下文压缩')
             self.notice(title, value)
         elif self.pending.startswith(value):
-            self.write_answer(value[self.sent:])
+            self.write_answer(value[self.sent:], complete=True)
             self.pending = self.pending[len(value):]
             self.sent = max(0, self.sent-len(value))
             self.has_assistant_text |= bool(value.strip())
         else:
-            self.write_answer(value[self.sent:] if value.startswith(self.pending) else value)
+            self.write_answer(value[self.sent:] if value.startswith(self.pending) else value, complete=True)
             self.pending = ''
             self.sent = 0
             self.has_assistant_text |= bool(value.strip())
@@ -2369,8 +2422,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
             if opened:
                 if progress.on_session:
                     progress.on_session(candidate)
-                if progress.stream is not None and getattr(progress.stream, 'send_events', True):
-                    progress.notice('已接收任务')
+                if not any(part['type'] == 'text' for part in progress.parts):
+                    progress.milestone('已接收任务')
         if kind == 'text' and event.get('role') == 'assistant' and not event.get('parentToolUseId'):
             content = event.get('content')
             if event.get('isApiErrorMessage') is True or event.get('is_api_error_message') is True:
