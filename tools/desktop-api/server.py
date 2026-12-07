@@ -260,7 +260,7 @@ class PublicHandler(Handler):
             return self.device_error(401, '请提供有效的 SafeCode Key。')
         if not self.safecode_client():
             return self.device_error(403, '请通过 Safe Code 客户端访问。', 'safecode_client_required')
-        if self.server.config['cloudcli'] is None and self.manager.faithful is None:
+        if self.server.config['cloudcli'] is None and not self.server.faithful_default:
             return self.backend_required()
         try:
             allowed = self.server.registry.model_policy(self.digest)
