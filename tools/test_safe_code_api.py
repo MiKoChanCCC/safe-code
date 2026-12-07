@@ -877,7 +877,7 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
             self.assertEqual(cloud_unit.read_text(), stock)
             managed.assert_called_once()
-            runner.assert_any_call(['systemctl','daemon-reload'], timeout=15)
+            runner.assert_any_call(['systemctl','daemon-reload'], timeout=120)
             self.assertFalse(any(c.args[0] == ['systemctl','restart',cloud_unit.name] for c in runner.call_args_list))
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
             self.assertEqual((app/'server.py').read_bytes(), versioned)
