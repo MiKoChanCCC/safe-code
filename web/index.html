@@ -38,20 +38,31 @@
       <button class="text-button" id="api-server-mode" type="button">服务器模式</button>
     </header>
     <p id="api-web-account-warning" class="config-description" role="status" hidden>此网关尚未配置 CloudCLI 网页授权，Auto、提问卡片、截图和附件、计划模式及停止远端任务会受影响。请让签发 Key 的管理员在「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」。</p>
-    <dl class="api-metrics">
-      <div><dt>本次接入时长</dt><dd id="api-duration">—</dd></div>
-      <div><dt>钱包余额</dt><dd id="api-balance">—</dd></div>
-      <div><dt>累计费用</dt><dd id="api-spend">—</dd></div>
-    </dl>
+    <div class="api-summary">
+      <dl class="api-metrics">
+        <div><dt>本次接入时长</dt><dd id="api-duration">—</dd></div>
+        <div><dt>钱包余额</dt><dd id="api-balance">—</dd></div>
+        <div><dt>累计费用</dt><dd id="api-spend">—</dd></div>
+      </dl>
+      <div id="api-subscription" class="gateway-quota" role="group" aria-label="Claude 订阅用量" hidden>
+        <span class="quota-heading">Claude 用量<small class="quota-timezone" hidden>重置 · 北京时间</small></span>
+        <span class="quota-note" role="status" hidden></span>
+        <span class="quota-window" hidden><span>5 小时剩余</span><strong data-limit="five_hour"></strong><small class="quota-reset" data-reset="five_hour"></small></span>
+        <span class="quota-window" hidden><span>7 天剩余</span><strong data-limit="seven_day"></strong><small class="quota-reset" data-reset="seven_day"></small></span>
+      </div>
+    </div>
     <section class="api-usage" aria-labelledby="api-usage-title">
-      <header class="api-usage-heading"><div><button type="button" class="text-button" id="api-usage-clear" title="隐藏当前列表，模型再次产生用量时显示累计值" disabled>清空</button><h2 id="api-usage-title">模型用量</h2><p>当前 Key 累计</p></div><button class="text-button" type="button" id="api-usage-refresh">刷新用量</button></header>
+      <header class="api-usage-heading">
+        <div><button type="button" class="text-button" id="api-usage-clear" title="隐藏当前列表，模型再次产生用量时显示累计值" disabled>清空</button><h2 id="api-usage-title">模型用量</h2><p>当前 Key 累计</p></div>
+        <button class="text-button" type="button" id="api-usage-refresh">刷新用量</button>
+      </header>
       <div class="api-usage-table" id="api-usage-content">
         <table id="api-model-table" hidden><thead><tr><th scope="col">模型</th><th scope="col">用量（Token）</th><th scope="col">费用（USD）</th></tr></thead><tbody id="api-models"></tbody></table>
         <p id="api-usage-message" role="status">正在查询用量…</p>
       </div>
     </section>
     <footer class="api-actions">
-      <div><button class="text-button" type="button" id="api-manage-key">接入设置</button><button class="text-button" type="button" data-open-services>更新与反馈</button><button class="text-button" type="button" id="api-client-language">客户端汉化</button></div>
+      <div><button class="text-button" type="button" id="api-manage-key">接入设置</button><button class="text-button" type="button" data-open-services>更新与反馈</button><button class="text-button" type="button" id="api-client-language">客户端汉化</button><button class="text-button" type="button" id="api-manage-gateway" disabled>管理网关</button></div>
       <div><button class="key-secondary" type="button" id="api-switch-key">更换 Key</button><button class="primary" type="button" id="api-open-claude">打开 Claude Desktop</button></div>
     </footer>
   </section>
@@ -60,6 +71,7 @@
       <span class="connection-spinner" aria-hidden="true"></span>
       <span id="connection-progress-text" role="status" aria-live="polite" tabindex="-1">正在连接服务器…</span>
       <button type="button" id="cancel-connect" class="text-button">取消连接</button>
+      <button type="button" id="disable-key-mode" class="text-button" title="停用会中断本机正在使用此 Key 的会话" hidden>一键停用 API Key 模式</button>
       <button type="button" id="retry-connect" class="text-button" hidden>重试</button>
       <button type="button" id="edit-connection" class="text-button" hidden>返回登录</button>
     </div>
@@ -133,7 +145,7 @@
         <div id="public-gateway-footer" hidden>
           <button type="button" id="public-gateway-runtime" class="gateway-status">公网网关 · 正在读取</button>
           <div id="footer-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量" hidden>
-            <span>Claude 用量</span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
+            <span>Claude 用量</span><span class="quota-note" role="status" hidden></span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
           </div>
         </div>
       </div>

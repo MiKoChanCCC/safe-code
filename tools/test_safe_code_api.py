@@ -23,12 +23,12 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tools/desktop-api'), str(ROOT/'src/SafeCode.Core/Remote')]
-from claude_usage import UsageUnavailable, query_usage, read_subscription
-from desktop_gateway import GatewayError
+from claude_usage import PluginUsageUnavailable, plugin_subscription
+from desktop_gateway import CloudCliError, CloudCliWebAuthorizationError, GatewayError
 import gateway_directory as directory
 from management import KeyRegistry, RequestQueue, send_admin
 from pricing import estimate
@@ -318,28 +318,102 @@ class SafeCodeApiTest(unittest.TestCase):
         self.assertEqual(self.registry.project_bindings(updated['id']), [{**entry, **windows}])
         self.assertEqual(self.registry.project_bindings(issued['id']), [{**entry, **binding}])
 
-    def test_turn_footer_uses_key_ledger_and_cached_windows_only(self):
+    def test_turn_footer_uses_key_ledger_and_ignores_expired_windows(self):
         gateway = object.__new__(server.PublicServer)
         gateway.registry = self.registry
+        gateway.config = {'cloudcli': None}
         gateway.subscription = {'windows': {}}
         gateway.subscription_path = self.root/'snapshot'
         digest, other = self.digests[:2]
         self.registry.update(digest, '', 0, budget_nanos=1_000_000_000)
         model = 'claude-sonnet-5-5'
         usage = {'input_tokens': 40_000}
-        with patch.object(server, 'read_subscription', side_effect=AssertionError('Unexpected quota probe')):
-            sample = {'sampled_at': 100, 'windows': {'five_hour': {'used': 25}, 'seven_day': {'used': 9}}}
-            gateway.remember_subscription(sample)
-            gateway.remember_subscription({**sample, 'sampled_at': 50, 'windows': {'five_hour': {'used': 100}}})
-            self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
-            self.registry.record(other, model, False, usage)
-            self.assertEqual(gateway.account_footer(digest, model, usage),
-                             ('Key 余额 $0.9200', '账户额度（上次查询） · 5 小时剩余 75% · 7 天剩余 91%'))
-            self.registry.record(digest, model, False, usage)
-            self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
-            self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
-            gateway.remember_subscription({'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
-            self.assertIn('5 小时暂无记录 · 7 天暂无记录', gateway.account_footer(digest, model, {})[1])
+        sample = {'source': 'cloudcli_plugin', 'sampled_at': 100, 'windows': {'five_hour': {'used': 25}, 'seven_day': {'used': 9}}}
+        gateway.remember_subscription(sample)
+        gateway.remember_subscription({**sample, 'sampled_at': 50, 'windows': {'five_hour': {'used': 100}}})
+        self.assertEqual(json.loads(gateway.subscription_path.read_text()), gateway.subscription)
+        self.registry.record(other, model, False, usage)
+        self.assertEqual(gateway.account_footer(digest, model, usage),
+                         ('Key 余额 $0.9200', '账户额度 · 5 h 75% · 7 d 91%'))
+        self.registry.record(digest, model, False, usage)
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
+        self.assertEqual(gateway.account_footer(other, model, usage)[0], 'Key 余额 不限额')
+        gateway.remember_subscription({'source': 'cloudcli_plugin', 'sampled_at': 101, 'windows': {'five_hour': {'used': 0, 'resets_at': 1}}})
+        self.assertEqual(gateway.account_footer(digest, model, {})[1],
+                         '账户额度 · 5 h 暂无记录 · 7 d 暂无记录')
+
+    def test_turn_footer_subtracts_only_the_unbilled_part_of_realtime_usage(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.registry = self.registry
+        gateway.config = {'cloudcli': None}
+        gateway.subscription = {'windows': {}}
+        digest = self.digests[0]
+        self.registry.update(digest, '', 0, budget_nanos=1_000_000_000)
+        model = 'claude-sonnet-5-5'
+        summary = {'input_tokens': 40_000}
+        meter = server.RealtimeUsage(self.registry, digest, self.root)
+        receipt = {('native-message', model): {**dict.fromkeys(server.USAGE_FIELDS, 0), 'input_tokens': 10_000}}
+        meter.unlogged = self.registry.record_live_usage(digest, 'native-session', receipt)
+        meter.samples = receipt
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 980_000_000)
+        self.assertEqual(gateway.account_footer(digest, model, summary, meter)[0], 'Key 余额 $0.9200')
+        metered_tokens, covered = meter.take_settlement()
+        self.assertEqual(metered_tokens, 10_000)
+        self.registry.record(digest, model, False, server.unmetered_usage(summary, covered))
+        self.assertEqual(self.registry.balance(digest)['remaining_nanos'], 920_000_000)
+
+    def test_concurrent_replies_share_a_bounded_plugin_refresh_and_retry_on_the_next_completion(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.config = {'cloudcli': {'desktopQuestions': {'fixture': True}}}
+        gateway.lock = threading.Lock()
+        gateway.usage_lock = threading.Lock()
+        gateway.reply_subscription_done = None
+        gateway.subscription_path = self.root/'snapshot'
+        sampled = int(time.time())
+        gateway.subscription = {'state':'available','source':'cloudcli_plugin','sampled_at':sampled-10,
+                                'windows':{'five_hour':{'used':30}}}
+        entered, release = threading.Event(), threading.Event()
+        def plugin(method, path, **options):
+            if path == '/api/plugins':
+                return {'plugins':[{'name':'claude-usage','enabled':True}]}
+            self.assertEqual((method,path), ('GET','/api/plugins/claude-usage/rpc/live'))
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('fixture never released')
+            return {'fetchedAt':sampled*1000,'limits':[{'kind':'session','percent':40}]}
+
+        web_request = Mock(side_effect=plugin)
+        gateway.catalog_backend = SimpleNamespace(web_request=web_request)
+        with patch.dict(os.environ, {}, clear=True), patch.object(server, 'REPLY_SUBSCRIPTION_WAIT', .05), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(gateway.subscription_after_reply)
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(gateway.subscription_after_reply)
+                self.assertEqual(first.result(timeout=1)['windows']['five_hour']['used'], 30)
+                self.assertEqual(second.result(timeout=1)['windows']['five_hour']['used'], 30)
+                self.assertEqual(web_request.call_count, 2)
+            finally:
+                release.set()
+                self.assertTrue(gateway.reply_subscription_done.wait(2))
+            self.assertEqual(gateway.subscription['windows']['five_hour']['used'], 40)
+            gateway.subscription_after_reply()
+            self.assertTrue(gateway.reply_subscription_done.wait(2))
+            self.assertEqual(web_request.call_count, 4)
+
+    def test_automatic_reply_refresh_reports_unsupported_login(self):
+        gateway = object.__new__(server.PublicServer)
+        gateway.config = {'cloudcli': {'desktopQuestions': {'fixture': True}}}
+        gateway.lock = threading.Lock()
+        gateway.usage_lock = threading.Lock()
+        gateway.reply_subscription_done = None
+        gateway.subscription = {'state': 'unavailable', 'windows': {}}
+        gateway.catalog_backend = SimpleNamespace(web_request=Mock())
+        with patch.object(server, 'plugin_subscription', side_effect=PluginUsageUnavailable(
+                'claude_usage_login_unsupported', '当前登录方式无法查询额度。')) as plugin:
+            result = gateway.subscription_after_reply()
+        self.assertEqual(result['code'], 'claude_usage_login_unsupported')
+        plugin.assert_called_once()
 
     def wait_for(self, predicate):
         start=time.monotonic()
@@ -671,83 +745,56 @@ class SafeCodeApiTest(unittest.TestCase):
                 server.open_public_server(self.root, saved)
             listen.assert_called_once()
 
-    def test_usage_trust_prompt_redraw_stays_with_the_probe_workspace(self):
-        workspace = str(self.root)
-        menu = '❯ No, exit\n  Yes, I trust this folder\n'
-        yes = '❯ Yes, I trust this folder\n'
-        header = 'Accessing workspace:\n' + workspace + '\n'
-        for case in ('redraw', 'no-path', 'different-folder', 'unexpected-dialog', 'third-confirmation'):
-            probe, screen = socket.socketpair()
-            with self.subTest(case=case), probe, screen:
-                screen.settimeout(2)
-                with ThreadPoolExecutor(1) as pool:
-                    result = pool.submit(query_usage, probe.fileno(), time.monotonic() + 4, workspace)
+    def test_usage_plugin_maps_the_two_account_windows_and_keeps_measurement_time(self):
+        sampled = int(time.time())
+        registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+        read = Mock(side_effect=[registry, {
+            'fetchedAt': sampled * 1000 + 500, 'stale': True, 'error': 'untrusted upstream message',
+            'limits': [
+                {'kind': 'session', 'percent': 36, 'resetsAt': '2030-01-01T18:40:00+08:00'},
+                {'kind': 'weekly_all', 'percent': 10.5, 'resetsAt': '2030-01-01T10:40:00Z'},
+                {'kind': 'weekly_scoped', 'percent': 71}, {'kind': {}, 'percent': 12},
+            ],
+        }])
+        with patch.dict(os.environ, {}, clear=True):
+            value = plugin_subscription(read)
+        self.assertEqual(value['state'], 'stale')
+        self.assertEqual(value['sampled_at'], sampled)
+        self.assertEqual(value['windows'], {
+            'five_hour': {'used': 36, 'resets_at': 1893494400},
+            'seven_day': {'used': 10.5, 'resets_at': 1893494400},
+        })
+        self.assertNotIn('upstream', value['reason'])
+        self.assertEqual(read.call_args_list, [
+            call('GET', '/api/plugins', timeout=4),
+            call('GET', '/api/plugins/claude-usage/rpc/live', timeout=12, response_limit=65536),
+        ])
 
-                    def frame(text, expected):
-                        screen.sendall(text.encode())
-                        self.assertEqual(screen.recv(len(expected), socket.MSG_WAITALL), expected)
+    def test_usage_plugin_missing_or_disabled_never_calls_plugin_backend(self):
+        for plugins, code, wording in (
+            ([], 'claude_usage_plugin_missing', '安装'),
+            ([{'name':'claude-usage','enabled':False}], 'claude_usage_plugin_disabled', '启用'),
+        ):
+            with self.subTest(code=code), patch.dict(os.environ, {}, clear=True):
+                read = Mock(return_value={'plugins': plugins})
+                with self.assertRaises(PluginUsageUnavailable) as caught:
+                    plugin_subscription(read)
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(wording + ' Claude Usage 插件', str(caught.exception))
+                read.assert_called_once_with('GET', '/api/plugins', timeout=4)
 
-                    try:
-                        if case != 'no-path':
-                            frame(header + menu, b'\x1b[B')
-                            frame(yes, b'\r')
-                        if case in ('redraw', 'third-confirmation'):
-                            frame(menu, b'\x1b[B')
-                            frame(yes, b'\r')
-                        if case == 'redraw':
-                            frame('❯ Try asking a question\n', b'/usage')
-                            frame('/usage  Show plan usage and limits\n', b'\r')
-                            screen.sendall(b'Current session\n42% used\nCurrent week\n81% remaining\n')
-                            self.assertEqual(result.result(), {'five_hour': {'used': 42}, 'seven_day': {'used': 19}})
-                        else:
-                            second = {'no-path': menu, 'third-confirmation': menu,
-                                      'different-folder': 'Accessing workspace:\n' + workspace + '-other\n' + menu,
-                                      'unexpected-dialog': 'Confirm another operation\n' + yes}[case]
-                            screen.sendall(second.encode())
-                            screen.shutdown(socket.SHUT_WR)
-                            with self.assertRaises(UsageUnavailable):
-                                result.result()
-                            screen.setblocking(False)
-                            with self.assertRaises(BlockingIOError):
-                                screen.recv(1)
-                    finally:
-                        screen.close()
-
-    def test_claude_usage_reads_interactive_slash_command_only(self):
-        cli = self.root/'.local/bin/claude'
-        cli.parent.mkdir(parents=True)
-        common = fr"""#!{sys.executable}
-import json, os, sys, tty
-if sys.argv[1:] == ['auth', 'status', '--json']:
-    print(json.dumps({{'loggedIn': True, 'authMethod': 'claude.ai'}}))
-    sys.exit(0)
-assert '--safe-mode' in sys.argv and '-p' not in sys.argv
-assert sys.stdin.isatty() and sys.stdout.isatty()
-tty.setraw(sys.stdin.fileno())
-print('Accessing workspace:', os.getcwd(), '\r\r\n❯\x1b[4GNo,\x1b[8Gexit\r\r\n\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder', flush=True)
-assert sys.stdin.buffer.read(3) == b'\x1b[B'
-print('\n❯\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder', flush=True)
-assert sys.stdin.buffer.read(1) == b'\r'
-print('\n❯ Try asking a question', flush=True)
-assert sys.stdin.buffer.read(6) == b'/usage'
-"""
-        cli.write_text(common+r"""
-print('\n/usage  Show plan usage and limits', flush=True)
-assert sys.stdin.buffer.read(1) == b'\r'
-print('\nCurrent session\n\x1b[32m42% used\x1b[0m\nCurrent week (all models)\n81% remaining\n', flush=True)
-""")
-        cli.chmod(0o700)
-        with patch.dict(os.environ, {'HOME':str(self.root)}, clear=True):
-            self.assertEqual(read_subscription(timeout=3),
-                             {'five_hour': {'used':42.0}, 'seven_day': {'used':19.0}})
-            cli.write_text(common+r"""
-print('\nUsage unavailable', flush=True)
-if sys.stdin.buffer.read(1) == b'\r':
-    open(os.path.expanduser('~/unexpected-enter'), 'w').close()
-""")
-            with self.assertRaisesRegex(UsageUnavailable, '内置 /usage'):
-                read_subscription(timeout=1.5)
-        self.assertFalse((self.root/'unexpected-enter').exists())
+    def test_usage_plugin_distinguishes_claude_login_from_cloudcli_web_authorization(self):
+        error = CloudCliWebAuthorizationError('untrusted upstream authorization error')
+        registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+        for replies, code, wording in (
+            ([error], 'claude_usage_web_authorization', '授权 CloudCLI 网页账户'),
+            ([registry, error], 'claude_usage_claude_authorization', 'Claude Code 中重新登录'),
+        ):
+            with self.subTest(code=code), patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(PluginUsageUnavailable) as caught:
+                    plugin_subscription(Mock(side_effect=replies))
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(wording, str(caught.exception))
 
     def test_install_checks_cloudcli_and_upgrades_existing_service_without_enabling_public(self):
         app = self.root/'desktop-api'
@@ -798,6 +845,7 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent, 'account', return_value={'username': 'fixture'}),
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
+              patch.object(agent, 'managed_service') as managed,
               patch.object(agent, 'protect_gateway_programs'),
               patch.object(agent.os, 'access', return_value=True),
               patch.object(agent.os, 'chown'),
@@ -822,11 +870,50 @@ if sys.stdin.buffer.read(1) == b'\r':
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
             (self.root/'legacy-key-data').write_text('fixture')
-            cloud_unit.touch()
+            stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+            self.assertNotIn('MemoryMax=', stock)
+            cloud_unit.write_text(stock.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n'))
+            runner.reset_mock()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
+            self.assertEqual(cloud_unit.read_text(), stock)
+            managed.assert_called_once()
+            runner.assert_any_call(['systemctl','daemon-reload'], timeout=120)
+            self.assertFalse(any(c.args[0] == ['systemctl','restart',cloud_unit.name] for c in runner.call_args_list))
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
             self.assertEqual((app/'server.py').read_bytes(), versioned)
             self.assertTrue(unit.is_file())
+
+    def test_cloudcli_memory_migration_preserves_custom_limits_and_rolls_back_on_reload_failure(self):
+        with (patch.object(agent, 'CLOUD_UNIT', self.root/'safe-code-cloudcli.service'),
+              patch.object(agent, 'managed_service'), patch.object(agent, 'run') as runner):
+            unit = agent.CLOUD_UNIT
+            entry = SimpleNamespace(pw_name='fixture', pw_dir='/home/fixture')
+            stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+            public = stock.replace('Environment=HOST=127.0.0.1\n', 'Environment=HOST=0.0.0.0\n')
+            legacy = public.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n')
+            custom = legacy.replace('MemoryMax=1G', 'MemoryMax=2G')
+            override = unit.with_name(unit.name+'.d')/'50-admin-memory.conf'
+            override.parent.mkdir()
+            override.write_text('[Service]\nMemoryMax=2G\n')
+            unit.write_text(custom)
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), custom)
+            runner.assert_not_called()
+
+            unit.write_text(legacy)
+            runner.side_effect = [RuntimeError('reload failed'), SimpleNamespace(returncode=0)]
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), legacy)
+            self.assertEqual(runner.call_args_list, [call(['systemctl','daemon-reload'], timeout=120),
+                                                    call(['systemctl','daemon-reload'], check=False, timeout=120)])
+
+            runner.side_effect = None
+            runner.reset_mock()
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            self.assertEqual(unit.read_text(), public)
+            self.assertEqual(override.read_text(), '[Service]\nMemoryMax=2G\n')
+            agent.migrate_default_cloudcli_memory_limit(entry)
+            runner.assert_called_once_with(['systemctl','daemon-reload'], timeout=120)
 
     def test_repair_uses_ssh_agent_instead_of_gateway_admin_socket(self):
         app = self.root/'desktop-api'
@@ -1355,13 +1442,37 @@ if sys.stdin.buffer.read(1) == b'\r':
                 runtime = manage('public_status', runtime=True)
                 self.assertEqual((runtime['enabled'], runtime['active'], runtime['waiting']), (True, 0, 0))
                 self.assertEqual(runtime['subscription'], {'state': 'unavailable', 'windows': {}})
-                with patch.object(server, 'read_subscription', return_value={'five_hour': {'used': 23.5}}) as lookup:
+                registry = {'plugins': [{'name': 'claude-usage', 'enabled': True}]}
+                sample = {'fetchedAt': int(time.time()) * 1000, 'limits': [{'kind': 'session', 'percent': 23.5}]}
+                web_request = Mock(side_effect=[registry, sample, registry, CloudCliError('fixture limit', 429), {'plugins': []}])
+                backend = SimpleNamespace(web_request=web_request)
+                with patch.dict(public.config['cloudcli'], {'desktopQuestions': {'fixture': True}}), \
+                        patch.object(public, 'cloudcli_management_backend', return_value=backend), \
+                        patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(manage('list', details=True)['subscription'], runtime['subscription'])
-                    lookup.assert_not_called()
-                    value = manage('refresh_subscription')
+                    web_request.assert_not_called()
+                    refresh_headers = {**desktop_headers, 'X-SafeCode-Refresh-Subscription': '1'}
+                    self.assertEqual(request('GET','/v1/key/balance',extra_headers=refresh_headers)[0],401)
+                    web_request.assert_not_called()
+                    status, response = request('GET','/v1/key/balance',legacy_key,extra_headers=refresh_headers)
+                    self.assertEqual(status,200)
+                    value = json.loads(response)['subscription']
                     self.assertEqual(value['windows'], {'five_hour': {'used': 23.5}})
+                    self.assertEqual(value['source'], 'cloudcli_plugin')
                     self.assertEqual(manage('public_status', runtime=True)['subscription'], value)
-                    lookup.assert_called_once()
+                    cached = request('GET','/v1/key/balance',legacy_key,extra_headers=refresh_headers)
+                    self.assertEqual(json.loads(cached[1])['subscription'],value)
+                    self.assertEqual(web_request.call_count,2)
+                    stale = manage('refresh_subscription')
+                    self.assertEqual(stale['state'], 'stale')
+                    self.assertEqual(stale['sampled_at'], value['sampled_at'])
+                    self.assertEqual(stale['windows'], value['windows'])
+                    self.assertEqual(stale['code'], 'claude_usage_rate_limited')
+                    missing = manage('refresh_subscription')
+                    self.assertEqual((missing['code'], missing['windows']), ('claude_usage_plugin_missing', {}))
+                saved = json.loads(public.subscription_path.read_text())
+                self.assertEqual(saved, value)
+                public.subscription = saved
                 self.assertEqual(runtime['concurrency'], 0)
                 self.assertFalse(manage('list')['key_queue']['enabled'])
                 self.assertIn('error', admin_request('set_key_queue', enabled='true'))
@@ -1456,7 +1567,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(request('GET','/v1/key/balance',key)[0],403)
                 status, balance = request('GET','/v1/key/balance',key,extra_headers=desktop_headers)
                 self.assertEqual(status,200)
-                self.assertEqual(json.loads(balance),{'budget_nanos':None,'used_nanos':0,'remaining_nanos':None,'models':[]})
+                self.assertEqual(json.loads(balance),{'budget_nanos':None,'used_nanos':0,'remaining_nanos':None,
+                                                      'models':[],'subscription':saved})
                 self.assertEqual(request('GET','/v1/key/balance?id='+created['id'],legacy_key)[0],404)
                 self.assertNotIn(key,json.dumps(manage('list')))
                 self.assertEqual(post('/v1/cloudcli/messages',key)[0],403)

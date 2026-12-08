@@ -17,64 +17,53 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
     private readonly string config = Path.Combine(profile, "config.json");
     private readonly string receiptFile = Path.Combine(stateDirectory, "client-language.json");
-    internal const string AssistMarker = "client-language-assist.enabled";
-    private readonly string assistFile = Path.Combine(stateDirectory, AssistMarker);
     private readonly string backupFile = Path.Combine(stateDirectory, "client-language-catalog.bak");
 
-    internal sealed record Status(bool Managed, bool ChineseMenus, bool MenuAvailable, bool CatalogAvailable, int Translated, bool NeedsRecovery, string? UnavailableReason = null, bool AssistAvailable = false, bool AssistEnabled = false);
+    internal sealed record Status(bool Managed, bool NativeSelected, bool NativeAvailable, bool CatalogAvailable,
+        int Translated, bool NeedsRecovery, string? UnavailableReason = null);
     private sealed record Receipt(string Profile, bool SetMenu, bool HadLocale, string? PreviousLocale,
-        string? Catalog, string? OriginalHash, string? InstalledHash, int Translated, bool Complete);
+        string? Catalog, string? OriginalHash, string? InstalledHash, int Translated, bool Complete, string? InstalledLocale = null);
 
     internal Status Run(string action, Func<bool> isRunning)
     {
         lock (Gate)
         {
-            bool shellMenus = resources != null && HasNativeChinese(resources);
-            bool frontChinese = resources != null && HasFrontendChinese(resources);
-            bool menus = shellMenus && (!windowsMenus || frontChinese);
-            string? catalog = LooseCatalog();
-            bool assistAvailable = resources != null && !frontChinese &&
-                ArchiveHasCatalog(Path.Combine(resources, "ion-dist.asar"), ["i18n"], "en-US");
-            if (action is "assist-on" or "assist-off" || (assistAvailable && action == "status" && !File.Exists(receiptFile)))
-            {
-                if (action == "assist-on")
-                {
-                    if (!assistAvailable) throw new InvalidOperationException("当前安装未识别到可标注的英文 Code 界面，请重新打开客户端汉化。");
-                    DesktopKeyAccess.WriteProfileFile(assistFile, "1"u8.ToArray());
-                }
-                else if (action == "assist-off" && File.Exists(assistFile)) File.Delete(assistFile);
-                return new(File.Exists(receiptFile), false, menus, catalog != null, 0, false, null, assistAvailable, File.Exists(assistFile));
-            }
+            var nativeLocale = resources == null ? null : FindNativeLocale(resources);
+            var looseCatalog = LooseCatalog();
+            var catalog = nativeLocale == null ? looseCatalog : null;
             var receipt = File.Exists(receiptFile)
                 ? JsonSerializer.Deserialize<Receipt>(File.ReadAllBytes(receiptFile))
                     ?? throw new IOException("汉化恢复记录无法读取。")
                 : null;
             if (receipt != null && !SamePath(profile, receipt.Profile))
                 throw new IOException("当前 Claude Desktop 配置目录与汉化时不同，请切回原来的安装后恢复。");
-            var assistEnabled = File.Exists(assistFile);
             var original = File.Exists(config) ? File.ReadAllBytes(config) : null;
             var settings = original == null ? new JsonObject() : ReadObject(original, "Claude Desktop 的语言配置");
             string? locale = settings["locale"]?.GetValue<string>();
-            bool chinese = string.Equals(locale, Chinese, StringComparison.OrdinalIgnoreCase);
-            string? reason = windowsMenus && shellMenus && !menus && catalog == null
-                ? "此安装的 Claude Desktop 缺少 Windows 菜单使用的简体中文词库。当前版本暂不支持菜单汉化。"
+            bool NativeSelected() => nativeLocale != null && string.Equals(locale,nativeLocale,StringComparison.OrdinalIgnoreCase);
+            string? reason = nativeLocale == null && catalog == null
+                ? resources == null ? "请先安装 Claude Desktop，再回来检查简体中文支持。"
+                    : "当前 Claude Desktop 版本缺少 Code 主界面的原生简体中文语言包。可在客户端更新后重新检查。"
                 : null;
-            Status StatusNow() => new(receipt != null, menus && chinese, menus, catalog != null, receipt?.Translated ?? 0,
-                receipt is {Complete:false}, reason, assistAvailable, assistEnabled);
+            Status StatusNow() => new(receipt != null, NativeSelected(), nativeLocale != null, catalog != null,
+                receipt?.Translated ?? 0, receipt is {Complete:false}, reason);
             if (action == "status") return StatusNow();
             if (action != "install" && action != "restore") throw new ArgumentException("未知的汉化操作。");
-            if (action == "install" && assistAvailable) throw new InvalidOperationException("此版本的 Code 主界面使用独立词库，请在客户端汉化中启用中文标注。");
             if (action == "install" && receipt is {Complete:false}) throw new IOException("上次汉化尚未完成，请先恢复原语言。");
             if ((action == "restore" && receipt == null) || (action == "install" && receipt != null)) return StatusNow();
             if (isRunning()) throw new InvalidOperationException("请先完全退出 Claude Desktop，再回来重试。");
             if (action == "restore")
             {
-                Restore(receipt!, catalog);
-                return new(false, menus && string.Equals(ReadLocale(), Chinese, StringComparison.OrdinalIgnoreCase), menus, catalog != null, 0, false, reason, assistAvailable, assistEnabled);
+                Restore(receipt!, looseCatalog);
+                receipt = null;
+                locale = ReadLocale();
+                return StatusNow();
             }
-            if (!menus && catalog == null) throw new InvalidOperationException(reason ?? "此版本没有可用的简体中文资源。请更新 Claude Desktop 后重试。");
+            if (reason != null) throw new InvalidOperationException(reason);
             if (original == null) throw new InvalidOperationException("请先通过 SafeCode 打开一次 Claude Desktop，完全退出后再来安装。");
-            if (chinese && catalog == null) return StatusNow();
+            if (NativeSelected()) return StatusNow();
+            var requestedLocale = nativeLocale ??
+                (catalog != null && !windowsMenus && resources != null && HasShellCatalog(resources,Chinese) ? Chinese : null);
 
             byte[]? source = null, translated = null;
             int count = 0;
@@ -82,25 +71,21 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
             {
                 source = File.ReadAllBytes(catalog);
                 translated = Translate(source, out count);
-                if (count == 0)
-                {
-                    if (!menus || chinese) throw new InvalidOperationException("社区词库与此版本的界面不匹配，未安装。");
-                    catalog = null;
-                    source = translated = null;
-                }
-                else DesktopKeyAccess.WriteProfileFile(backupFile, source);
+                if (count == 0) throw new InvalidOperationException("社区词库与此版本的界面不匹配，未安装。");
+                DesktopKeyAccess.WriteProfileFile(backupFile, source);
             }
-            receipt = new(profile, menus && !chinese, settings.ContainsKey("locale"), locale, catalog,
-                source == null ? null : Hash(source), translated == null ? null : Hash(translated), count, false);
+            var setLocale = requestedLocale != null && !string.Equals(locale,requestedLocale,StringComparison.OrdinalIgnoreCase);
+            receipt = new(profile, setLocale, settings.ContainsKey("locale"), locale, catalog,
+                source == null ? null : Hash(source), translated == null ? null : Hash(translated), count, false, requestedLocale);
             DesktopKeyAccess.WriteProfileFile(receiptFile, JsonSerializer.SerializeToUtf8Bytes(receipt));
             try
             {
                 if (catalog != null) ReplaceIfUnchanged(catalog, source!, translated!);
                 if (receipt.SetMenu)
                 {
-                    settings["locale"] = Chinese;
+                    settings["locale"] = requestedLocale;
                     ReplaceIfUnchanged(config, original, JsonSerializer.SerializeToUtf8Bytes(settings, Pretty));
-                    chinese = true;
+                    locale = requestedLocale;
                 }
                 receipt = receipt with { Complete = true };
                 DesktopKeyAccess.WriteProfileFile(receiptFile, JsonSerializer.SerializeToUtf8Bytes(receipt));
@@ -132,7 +117,7 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
         {
             var current = File.ReadAllBytes(config);
             var settings = ReadObject(current, "Claude Desktop 的语言配置");
-            if (settings["locale"]?.GetValue<string>() == Chinese)
+            if (string.Equals(settings["locale"]?.GetValue<string>(),receipt.InstalledLocale ?? Chinese,StringComparison.OrdinalIgnoreCase))
             {
                 if (receipt.HadLocale) settings["locale"] = receipt.PreviousLocale;
                 else settings.Remove("locale");
@@ -160,18 +145,23 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
         return File.Exists(path) ? path : null;
     }
 
-    private static bool HasNativeChinese(string directory)
+    private static string? FindNativeLocale(string directory)
     {
-        if (File.Exists(Path.Combine(directory, Chinese + ".json"))) return true;
-        return ArchiveHasCatalog(Path.Combine(directory, "app.asar"), ["resources", "i18n"], Chinese);
+        foreach (var locale in new[] { Chinese, "zh-CN" })
+            if (HasFrontendCatalog(directory,locale) && HasShellCatalog(directory,locale)) return locale;
+        return null;
     }
 
-    private static bool HasFrontendChinese(string directory)
+    private static bool HasShellCatalog(string directory,string locale) =>
+        File.Exists(Path.Combine(directory, locale + ".json")) ||
+        ArchiveHasCatalog(Path.Combine(directory, "app.asar"), ["resources", "i18n"], locale);
+
+    private static bool HasFrontendCatalog(string directory,string locale)
     {
         string archive = Path.Combine(directory, "ion-dist.asar");
         return File.Exists(archive)
-            ? ArchiveHasCatalog(archive, ["i18n"], Chinese)
-            : File.Exists(Path.Combine(directory, "ion-dist", "i18n", Chinese + ".json"));
+            ? ArchiveHasCatalog(archive, ["i18n"], locale)
+            : File.Exists(Path.Combine(directory, "ion-dist", "i18n", locale + ".json"));
     }
 
     private static bool ArchiveHasCatalog(string path, string[] folders, string locale)
@@ -194,18 +184,23 @@ internal sealed class ClaudeDesktopLanguage(string profile, string stateDirector
                     files.ValueKind != JsonValueKind.Object || !files.TryGetProperty(name, out item)) return false;
             }
             return item.ValueKind == JsonValueKind.Object && item.TryGetProperty("size", out var size) &&
-                   size.ValueKind == JsonValueKind.Number && size.TryGetInt32(out int length) && length > 0;
+                size.ValueKind == JsonValueKind.Number && size.TryGetInt32(out int length) && length > 0;
         }
         catch (JsonException) { return false; }
+    }
+
+    private static Dictionary<string,string> LoadTranslations()
+    {
+        using var stream = typeof(DeploymentCatalog).Assembly.GetManifestResourceStream("SafeCode.ClientLanguage.zh-Hans.gz")
+            ?? throw new IOException("SafeCode 缺少随包的简体中文词库。");
+        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
+        return JsonSerializer.Deserialize<Dictionary<string,string>>(gzip) ?? throw new IOException("简体中文词库无法读取。");
     }
 
     private static byte[] Translate(byte[] source, out int count)
     {
         var catalog = ReadObject(source, "客户端界面词库");
-        using var stream = typeof(DeploymentCatalog).Assembly.GetManifestResourceStream("SafeCode.ClientLanguage.zh-Hans.gz")
-            ?? throw new IOException("SafeCode 缺少随包的简体中文词库。");
-        using var gzip = new GZipStream(stream, CompressionMode.Decompress);
-        var translations = JsonSerializer.Deserialize<Dictionary<string, string>>(gzip) ?? throw new IOException("简体中文词库无法读取。");
+        var translations = LoadTranslations();
         count = 0;
         foreach (var entry in catalog.ToArray())
         {

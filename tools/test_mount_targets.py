@@ -67,12 +67,12 @@ class Targets(unittest.TestCase):
             return value
         mounts=[];secrets=self.base/'secrets'
         def mount(args,**kwargs):
-            mounts.append(args);return subprocess.CompletedProcess(args,1,'','mount failed: fixture')
-        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',self.base),patch.object(agent,'SECRETS_PATH',secrets),patch.object(agent,'user_files',return_value=subprocess.CompletedProcess([],0,'','')),patch.object(agent,'remove_mounts',side_effect=remove),patch.object(agent,'mounted_paths',return_value=set()),patch.object(agent,'secure_root_directory'),patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:12345','')),patch.object(agent.subprocess,'run',side_effect=mount),patch.object(agent.pwd,'getpwnam',return_value=type('Entry',(),{'pw_uid':1000,'pw_gid':1000})()):
+            mounts.append(args);return subprocess.CompletedProcess(args,1,'','Could not connect to the WebDAV server')
+        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',self.base),patch.object(agent,'SECRETS_PATH',secrets),patch.object(agent,'user_files',return_value=subprocess.CompletedProcess([],0,'','')),patch.object(agent,'remove_mounts',side_effect=remove),patch.object(agent,'mounted_paths',return_value=set()),patch.object(agent,'secure_root_directory'),patch.object(agent,'check_mount_channel'),patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:12345','')),patch.object(agent.subprocess,'run',side_effect=mount),patch.object(agent.pwd,'getpwnam',return_value=type('Entry',(),{'pw_uid':1000,'pw_gid':1000})()):
             with self.assertRaises(agent.OperationError) as raised:agent.apply_mounts({'clientId':'a'*20,'port':12345,'username':'safecode','password':'b'*48,'mappings':[{'remote':str(target)}]})
             self.assertEqual(raised.exception.code,'mount_failed')
-            self.assertIn('mount failed: fixture',str(raised.exception))
-            self.assertIn('cleanup busy',str(raised.exception))
+            self.assertIn('连接本机文件服务失败',str(raised.exception))
+            self.assertIn('清理未完成',str(raised.exception))
             self.assertEqual(len(mounts),1)
 
     def test_failed_new_mount_restores_previous_record_and_credentials(self):
@@ -95,7 +95,7 @@ class Targets(unittest.TestCase):
         def mount(target,url,config,uid,gid):
             calls.append((str(target),url))
             if '42000' in url:raise agent.OperationError('mount_failed','new mount failed')
-        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',state),patch.object(agent,'SECRETS_PATH',secrets),patch.object(agent,'user_files',return_value=subprocess.CompletedProcess([],0,'','')),patch.object(agent,'remove_mounts',side_effect=remove),patch.object(agent,'mounted_paths',return_value=set()),patch.object(agent,'secure_root_directory'),patch.object(agent,'mount_davfs',side_effect=mount),patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:42000','')),patch.object(agent.pwd,'getpwnam',return_value=type('Entry',(),{'pw_uid':1000,'pw_gid':1000})()):
+        with patch.object(agent,'account',return_value={'username':'fixture'}),patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),patch.object(agent,'log'),patch.object(agent,'STATE',state),patch.object(agent,'SECRETS_PATH',secrets),patch.object(agent,'user_files',return_value=subprocess.CompletedProcess([],0,'','')),patch.object(agent,'remove_mounts',side_effect=remove),patch.object(agent,'mounted_paths',return_value=set()),patch.object(agent,'secure_root_directory'),patch.object(agent,'check_mount_channel'),patch.object(agent,'mount_davfs',side_effect=mount),patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:42000','')),patch.object(agent.pwd,'getpwnam',return_value=type('Entry',(),{'pw_uid':1000,'pw_gid':1000})()):
             with self.assertRaises(agent.OperationError) as raised:agent.apply_mounts({'clientId':client,'port':42000,'username':'safecode','password':'d'*48,'mappings':[{'remote':str(target)}]})
             self.assertEqual(raised.exception.code,'mount_failed')
         restored=json.loads(record.read_text())
@@ -103,6 +103,23 @@ class Targets(unittest.TestCase):
         self.assertEqual(restored['paths'],[str(old_target)])
         self.assertIn('41000',secrets.read_text())
         self.assertIn((str(old_target),'http://127.0.0.1:41000/m0/'),calls)
+
+    def test_disconnected_webdav_leaves_previous_mounts_untouched(self):
+        mapping=self.home/'shared'
+        with (patch.object(agent,'account',return_value={'username':'fixture'}),
+              patch.object(agent,'home',return_value=self.home),patch.object(agent,'package_installed',return_value=True),
+              patch.object(agent,'log'),patch.object(agent,'STATE',self.base),patch.object(agent,'SECRETS_PATH',self.base/'secrets'),
+              patch.object(agent,'user_files',side_effect=self.helper),patch.object(agent,'remove_mounts') as remove,
+              patch.object(agent,'mounted_paths',return_value=set()),patch.object(agent,'HTTPConnection') as http,
+              patch.object(agent,'run',return_value=subprocess.CompletedProcess([],0,'127.0.0.1:42000',''))):
+            http.return_value.getresponse.side_effect=ConnectionResetError('fixture credential must not be shown')
+            with self.assertRaises(agent.OperationError) as raised:
+                agent.apply_mounts({'clientId':'a'*20,'port':42000,'username':'safecode','password':'b'*48,
+                                    'mappings':[{'remote':str(mapping)}]})
+            self.assertIn('无法连接本机文件服务',agent.deployment_error_text(raised.exception))
+            self.assertEqual(raised.exception.code,'mount_failed')
+            remove.assert_not_called()
+            http.return_value.close.assert_called_once()
 
     def test_busy_unmount_restores_only_removed_paths_with_their_original_urls(self):
         from types import SimpleNamespace

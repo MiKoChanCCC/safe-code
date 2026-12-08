@@ -42,9 +42,18 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var nextPage: GatewayButton!
     private var pagination: NSView!
     private static let keysPerPage = 15
+    private static let quotaTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
     private var toolbarButtons: [NSButton] = []
     private var reviewButton: NSButton!
     private var quotaButton: NSButton!
+    private let quotaTimeCaption = GatewayStyle.label("重置 · 北京时间", color: GatewayStyle.muted, size: 11)
+    private var quotaReadings: [(key: String, column: NSView, remaining: NSTextField, reset: NSTextField)] = []
     private var snapshot: [String: Any] = [:]
     private var visibleRows: [[String: Any]] = []
     private var keyHistory: [String: Any]?
@@ -106,10 +115,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let refresh = button("刷新", #selector(refresh(_:)))
         reviewButton = button("前置审查", #selector(editPromptReview))
         let slots = button("处理槽位", #selector(editSlots))
-        quotaButton = button("Claude 用量", #selector(queryQuota), kind: .quota)
-        quotaButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        quotaButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        quotaButton.setAccessibilityLabel("查询 Claude 用量")
         let update = button("更新旧 Key", #selector(updateTicket))
         let create = button("＋ 创建密钥", #selector(createKey), kind: .primary)
         toolbarButtons = [refresh, slots, update, create]
@@ -127,7 +132,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         header.setCustomSpacing(16, after: title)
         append(header, to: root)
         append(GatewayStyle.rule(), to: root)
-        let policies = row([reviewButton, slots, NSView(), quotaButton])
+        let policies = row([reviewButton, slots, NSView(), makeQuotaReadout()])
         append(policies, to: root)
 
         let totals = NSView()
@@ -289,6 +294,45 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         return stack
     }
 
+    private func makeQuotaReadout() -> NSView {
+        func lines(_ title: NSView, _ detail: NSTextField) -> NSStackView {
+            let stack = NSStackView(views: [title, detail])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 1
+            return stack
+        }
+
+        quotaButton = button("", #selector(queryQuota), kind: .icon)
+        quotaButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        quotaButton.setAccessibilityLabel("查询 Claude 用量")
+        quotaButton.toolTip = "查询 Claude 用量"
+        let title = GatewayStyle.label("Claude 用量", size: SafeCodeType.small, weight: .semibold)
+        let heading = lines(title, quotaTimeCaption)
+        quotaTimeCaption.isHidden = true
+
+        quotaReadings = [("five_hour", "5 小时剩余"), ("seven_day", "7 天剩余")].map { key, text in
+            let caption = GatewayStyle.label(text, color: GatewayStyle.muted, size: SafeCodeType.small)
+            caption.widthAnchor.constraint(equalToConstant: 64).isActive = true
+            let remaining = GatewayStyle.label("", color: GatewayStyle.accent, size: SafeCodeType.small, weight: .semibold)
+            remaining.font = .monospacedDigitSystemFont(ofSize: SafeCodeType.small, weight: .semibold)
+            let reset = GatewayStyle.label("", color: GatewayStyle.muted, size: 11)
+            reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            let reading = lines(row([caption, remaining], spacing: 4), reset)
+            reading.widthAnchor.constraint(equalToConstant: 106).isActive = true
+            let divider = NSView()
+            divider.wantsLayer = true
+            divider.layer?.backgroundColor = GatewayStyle.line.cgColor
+            divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            divider.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            let column = row([divider, reading], spacing: 8)
+            column.isHidden = true
+            return (key, column, remaining, reset)
+        }
+        let content = row([heading] + quotaReadings.map(\.column) + [quotaButton], spacing: 8)
+        return GatewayStyle.surface(content, inset: NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 5), radius: 7)
+    }
+
     func start() {
         refresh(nil)
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
@@ -386,15 +430,39 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
 
     private func displayQuota(_ value: [String: Any], showError: Bool) {
         let windows = value["windows"] as? [String: [String: Any]] ?? [:]
-        let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
-            guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
-            let remaining = max(0, min(100, 100-used))
-            return label + "剩余 " + Display.percent(remaining)
+        let now = Date().timeIntervalSince1970
+        let reason = (value["reason"] as? String).map(userErrorText)
+        let state = value["state"] as? String
+        var details: [String] = []
+        if state == "stale", let sampled = (value["sampled_at"] as? NSNumber)?.doubleValue, sampled.isFinite {
+            details.append("上次查询 北京时间 " + Self.quotaTime.string(from: Date(timeIntervalSince1970: sampled)))
         }
-        quotaAvailable = value["state"] as? String == "available"
-        quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-        quotaButton.toolTip = (value["reason"] as? String).map(userErrorText) ?? quotaButton.title
-        if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
+        var hasReading = false
+        for reading in quotaReadings {
+            let usage = windows[reading.key]
+            let reset = ((usage?["resets_at"] as? NSNumber)?.doubleValue).flatMap {
+                $0.isFinite && $0 != 0 ? $0 : nil
+            }
+            guard let used = (usage?["used"] as? NSNumber)?.doubleValue, used.isFinite,
+                  reset.map({ $0 > now }) ?? true else {
+                reading.column.isHidden = true
+                continue
+            }
+            let remaining = max(0, min(100, 100 - used))
+            reading.remaining.stringValue = Display.percent(remaining)
+            reading.remaining.textColor = state == "stale" ? GatewayStyle.muted
+                : remaining <= 15 ? GatewayStyle.danger : GatewayStyle.accent
+            reading.reset.stringValue = reset.map {
+                Self.quotaTime.string(from: Date(timeIntervalSince1970: $0))
+            } ?? "暂无重置时间"
+            reading.column.isHidden = false
+            hasReading = true
+        }
+        if let reason { details.append(reason) }
+        quotaAvailable = state == "available" && hasReading
+        quotaTimeCaption.isHidden = !hasReading
+        quotaButton.toolTip = details.isEmpty ? "查询 Claude 用量" : details.joined(separator: "\n")
+        if showError && !quotaAvailable { showNotice(reason ?? "用量暂不可用，请稍后重试。") }
     }
 
     @objc private func queryQuota() {
@@ -404,7 +472,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         initialQuotaHandled = true
         checkingQuota = true
         quotaButton.isEnabled = false
-        quotaButton.title = "查询中…"
+        quotaButton.toolTip = "正在查询 Claude 用量…"
         manage("refresh_subscription", [:]) { [weak self] response in
             guard let self else { return }
             self.checkingQuota = false
@@ -413,9 +481,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 let value = result as? [String: Any] ?? [:]
                 self.displayQuota(value, showError: true)
             case .failure(let error):
-                self.quotaButton.title = "Claude 用量"
-                self.quotaButton.toolTip = userErrorText(error.localizedDescription)
-                self.showNotice(userErrorText(error.localizedDescription))
+                self.displayQuota(["state": "unavailable", "reason": error.localizedDescription], showError: true)
             }
             self.updateButtons()
         }

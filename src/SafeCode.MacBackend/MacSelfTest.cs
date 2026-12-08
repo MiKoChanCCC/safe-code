@@ -48,7 +48,32 @@ internal static class MacSelfTest
             SetAccount(profile,first);
             if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != native)
                 throw new Exception("未从同账户的原生会话目录读取计划模式。");
+            var coworkSession = Guid.NewGuid();
+            var cowork = Path.Combine(native,"local-agent-mode-sessions",first.ToString("D")[..8]);
+            var coworkRoot = Directory.CreateDirectory(Path.Combine(cowork,organization[..8])).FullName;
+            var coworkId = "local_"+Guid.NewGuid().ToString("D");
+            File.WriteAllText(Path.Combine(coworkRoot,coworkId+".json"),
+                JsonSerializer.Serialize(new {sessionId=coworkId,cliSessionId=coworkSession}));
+            var origin = Path.Combine(cowork,organization[..8]+".profile-origin.json");
+            File.WriteAllText(origin,JsonSerializer.Serialize(new {mode="local",org=Guid.NewGuid()}));
+            if (modes.Read(coworkSession) != null)
+                throw new Exception("Chat 权限模式跨越了当前组织。");
+            File.WriteAllText(origin,JsonSerializer.Serialize(new {mode="local",org=organization}));
+            if (modes.Read(coworkSession) != "cowork" || modes.Read(Guid.NewGuid()) != null)
+                throw new Exception("未区分已确认的 Chat 会话和缺失权限模式的 Code 会话。");
             var preferred = Record(profile,first,organization);
+            File.WriteAllText(preferred,JsonSerializer.Serialize(new {cliSessionId=session}));
+            if (modes.Read(session) != "plan")
+                throw new Exception("未从同账户的原生记录补读已保存的计划模式。");
+            var uiId = "local_"+session.ToString("D");
+            File.WriteAllText(preferred,JsonSerializer.Serialize(new {
+                sessionId=uiId,cliSessionId=Guid.NewGuid(),permissionMode="plan",cwd=profile
+            }));
+            if (modes.Read(session) != "plan" || modes.PlanWorkspace(session) != profile)
+                throw new Exception("桌面 UI 会话和 CLI 的标识不同时，丢失了用户选择的计划模式。");
+            File.WriteAllText(preferred,JsonSerializer.Serialize(new {sessionId=uiId,permissionMode="auto"}));
+            if (modes.Read(session) != "auto")
+                throw new Exception("新会话保存的 Auto 模式被旧 CLI 记录覆盖。");
             SetMode(preferred,"manual");
             if (modes.Read(session) != "default")
                 throw new Exception("缓存的备用会话记录覆盖了首选目录中的手动模式。");
@@ -347,8 +372,10 @@ internal static class MacSelfTest
         await CheckDeviceRecoveryAsync();
         await CheckDeviceReturnPathAsync();
         await CheckDeviceReturnPathAcrossNetworkChangeAsync();
+        await CheckConcurrentReturnFailureAsync();
         await CheckHistoryPrefetchAsync();
         await CheckPartialHistoryAsync();
+        await CheckScopedMirrorCleanupAsync();
         await CheckKeyHistoryAsync();
         var desktop = new MacClients.DesktopEndpoint("203.0.113.24", 3389, "workspace", new('A', 64));
         var dynamic = MacClients.DesktopSettings(desktop, new(2560,1600), RdpResizeMode.Dynamic, true);
@@ -659,6 +686,37 @@ internal static class MacSelfTest
             };
     }
 
+    private static async Task CheckConcurrentReturnFailureAsync()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int leases=0, checks=0;
+        var path=new DeviceReturnPath(_ =>
+        {
+            leases++;
+            return Task.FromResult(JsonSerializer.SerializeToElement(new {ready=true}));
+        }, async _ =>
+        {
+            if (++checks != 1) return "recovered";
+            await release.Task;
+            throw new IOException("Synthetic SSH failure");
+        },() => true,() => false,CancellationToken.None);
+
+        var requests=Enumerable.Range(0,4).Select(_ => path.EnsureAsync(true,CancellationToken.None)).ToArray();
+        release.SetResult();
+        try
+        {
+            await Task.WhenAll(requests);
+            throw new Exception("回连失败的请求继续执行。");
+        }
+        catch (InvalidOperationException) when (requests.All(request => request.IsFaulted)) { }
+        if (leases!=1 || checks!=1)
+            throw new Exception("并发请求没有共用同一次失败的回连验证。");
+        await path.EnsureAsync(true,CancellationToken.None);
+        if (leases!=2 || checks!=2 || path.Command!="recovered" || path.Problem!=null)
+            throw new Exception("后续请求无法重新验证已恢复的回连。");
+        Console.WriteLine("DEVICE_RETURN_CONCURRENT_FAILURE_IS_SHARED_AND_LATER_RETRY_RECOVERS_OK");
+    }
+
     private static async Task CheckHistoryPrefetchAsync()
     {
         using var directory = new TempMirrorDirectory();
@@ -821,6 +879,75 @@ internal static class MacSelfTest
                 if(Phase==1 && index==2) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
                 body=new {scope=Scopes[index],messages=new[]{new {role="assistant",kind="text",content="Stored fixture"}}};
             }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {Content=new StringContent(JsonSerializer.Serialize(body))});
+        }
+    }
+
+    private static async Task CheckScopedMirrorCleanupAsync()
+    {
+        using var directory=new TempMirrorDirectory();
+        var userData=Path.Combine(directory.Path,"Claude");
+        var data=Path.Combine(directory.Path,"SafeCode");
+        var account=Guid.NewGuid().ToString("D");
+        var org=Guid.NewGuid().ToString("D");
+        var source=Guid.NewGuid().ToString("D");
+        var nextSource=Guid.NewGuid().ToString("D");
+        var root=Directory.CreateDirectory(Path.Combine(userData,"claude-code-sessions",account,org)).FullName;
+        var actual=Directory.CreateDirectory(Path.Combine(directory.Path,"Actual")).FullName;
+        var fixture=new ScopedMirrorFixture(actual);
+        using var client=new HttpClient(fixture){BaseAddress=new Uri("https://history.invalid")};
+        string Record(string scope) => Path.Combine(root,"local_"+scope+".json");
+        var original=Record(Guid.NewGuid().ToString("D"));
+        var native=JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=fixture.NativeCli});
+        File.WriteAllBytes(original,native);
+        File.WriteAllText(Path.Combine(root,"deleted_"+fixture.Deleted),"1796660000000");
+        File.WriteAllText(Path.Combine(userData,"config.json"),JsonSerializer.Serialize(new {lastKnownAccountUuid=account}));
+        Task Sync(string key) => DesktopWebHistory.SyncAsync(client,userData,data,org,"claude-fixture",
+            CancellationToken.None,source:key);
+        await Sync(source);
+        if (!File.Exists(Record(fixture.Mirror)) || File.Exists(Record(fixture.Duplicate)) ||
+            File.Exists(Record(fixture.Deleted)) || Directory.Exists(Path.Combine(data,"CloudCLI Projects")))
+            throw new Exception("镜像重复导入、恢复了删除的会话，或为真实目录创建了占位项目。");
+        fixture.Next=true;
+        fixture.Partial=true;
+        await Sync(nextSource);
+        if (!File.Exists(Record(fixture.Mirror)))
+            throw new Exception("部分索引移除了旧来源的历史。");
+        fixture.Partial=false;
+        await Sync(nextSource);
+        var staging=Path.Combine(root,"imported-staging");
+        if (File.Exists(Record(fixture.Mirror)) || !File.Exists(Path.Combine(staging,fixture.Mirror+".jsonl")) ||
+            !File.Exists(Path.Combine(staging,"safecode-inactive-"+fixture.Mirror+".json")) ||
+            !File.Exists(Record(fixture.NextMirror)) || !File.ReadAllBytes(original).SequenceEqual(native))
+            throw new Exception("切换历史来源后未正确隐藏镜像，或原生记录发生了变化。");
+        fixture.Enabled=false;
+        await Sync(nextSource);
+        if (File.Exists(Record(fixture.NextMirror)) || !Directory.Exists(actual))
+            throw new Exception("关闭历史同步后未隐藏镜像，或真实目录被清理。");
+        Console.WriteLine("SCOPED_HISTORY_DEDUP_DELETE_AND_SOURCE_SWITCH_OK");
+    }
+
+    private sealed class ScopedMirrorFixture(string actual) : HttpMessageHandler
+    {
+        internal string NativeCli {get;}=Guid.NewGuid().ToString("D");
+        internal string Duplicate {get;}=Guid.NewGuid().ToString("D");
+        internal string Deleted {get;}=Guid.NewGuid().ToString("D");
+        internal string Mirror {get;}=Guid.NewGuid().ToString("D");
+        internal string NextMirror {get;}=Guid.NewGuid().ToString("D");
+        private readonly string project=Guid.NewGuid().ToString("D");
+        internal bool Next, Partial, Enabled=true;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            var path=request.RequestUri!.AbsolutePath;
+            object Row(string scope,string[] localScopes) =>
+                new {id=scope,scope,localScopes,title="Fixture",updated=1700000000000,count=1};
+            object body=path=="/v1/desktop-history"
+                ? new {developer=Enabled,partial=Partial,projects=new[] {new {id=project,name="Fixture",
+                    directory=actual,sessions=Next ? [Row(NextMirror,[])] :
+                        new[] {Row(Duplicate,[NativeCli]),Row(Deleted,[]),Row(Mirror,[])}}}}
+                : new {scope=path.Split('/')[^1],messages=new[]{new {role="assistant",kind="text",content="Stored fixture"}}};
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {Content=new StringContent(JsonSerializer.Serialize(body))});
         }

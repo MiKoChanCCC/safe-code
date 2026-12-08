@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.49"
+private let safeCodeVersion = "0.5.1"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -93,7 +93,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var trayPage: URL { resources.appendingPathComponent("Web/web/tray.html") }
     private var quitting = false, shutdownPending = false, ready = false
     private let notifications = DesktopNotifications()
-    private let languageAssist = ClaudeLanguageAssist()
     private var directory = URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent("Library/Application Support/Safe Code", isDirectory:true)
     private var resources: URL { Bundle.main.resourceURL! }
     private var index: URL { resources.appendingPathComponent("Web/web/index.html") }
@@ -158,7 +157,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
             makeMenu(); makeWindow(); makeStatus()
-            languageAssist.setEnabled(hasLocalFile("client-language-assist.enabled"))
             if !isolated { notifications.configure { [weak self] in self?.showMain() } }
             if !isolated {
                 encryptionKey=try? keychainSecret(allowPrompt:false,allowCreate:!hasEncryptedData)
@@ -186,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         NSApp.mainMenu=main
     }
     private var shim: String { """
-        window.__safeCodeDesktop=true;window.__safeCodePlatform='macos';window.__safeCodeLanguageAcceptance=\(smokeOutput != nil ? "true":"false");
+        window.__safeCodeDesktop=true;window.__safeCodePlatform='macos';
         window.chrome={webview:{postMessage:m=>window.webkit.messageHandlers.native.postMessage(m)}};
         if(!crypto.randomUUID)crypto.randomUUID=()=>{const b=new Uint8Array(16);crypto.getRandomValues(b);b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20)};
         document.addEventListener('click',e=>{if(!window.safeCodeNativeReady&&!e.target.closest?.('[data-safe-code-startup-close]')){e.preventDefault();e.stopImmediatePropagation();}},true);
@@ -438,17 +436,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }else{send(body)}
         case "claudeDesktop.language":
             let action = args["action"] as? String ?? "status"
-            if action == "assist-on", let error = languageAssist.enableError() { answer(id,error:error); return }
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").contains { !$0.isTerminated }
             let resources = installedClaudeDesktop().flatMap { Bundle(url: $0)?.resourceURL }
-            request(op, ["action": action, "running": running, "resources": resources?.path ?? ""]) { result in
-                if case let .success(value) = result, var state = value as? [String:Any], let enabled = state["assistEnabled"] as? Bool {
-                    self.languageAssist.setEnabled(enabled)
-                    if enabled && !AXIsProcessTrusted() {
-                        state["assistIssue"]="辅助功能权限已关闭，中文标注已暂停。请在系统设置中重新允许 Safe Code，或在这里关闭标注。"
-                    }
-                    self.answer(id,state)
-                } else { self.answer(id, with: result) }
+            request(op, ["action": action, "running": running, "resources": resources?.path ?? ""]) {
+                self.answer(id, with: $0)
             }
         case "claudeDesktop.open","claudeDesktop.reopen":
             openClaudeDesktop(replyID:id,restart:op=="claudeDesktop.reopen")
@@ -510,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "copy":NSPasteboard.general.clearContents();NSPasteboard.general.setString(args["text"] as? String ?? "",forType:.string);answer(id,true)
         case "pickFolder":let picker=NSOpenPanel();picker.title="选择要挂载到 VPS 的本机目录";picker.canChooseFiles=false;picker.canChooseDirectories=true;picker.allowsMultipleSelection=false;picker.beginSheetModal(for:dialogHost){[weak self] result in self?.answer(id,result == .OK ? picker.url?.path ?? "":NSNull())}
         case "services.open":openServices();answer(id,true)
-        case "window.gateway.open":openGateway(id)
+        case "window.gateway.open":openGateway(id,fromApiAccess:args["fromApiAccess"] as? Bool == true)
         case "connect","preview.begin","connection.disconnect":
             guard !gatewayMutationPending && !gatewayOpening else{answer(id,error:"请等待当前网关操作完成。");return}
             if op == "connection.disconnect" && args["switching"] as? Bool == true {
@@ -717,18 +708,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }
         }
     }
-    private func openGateway(_ id:String) {
-        if let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil);answer(id,true);return}
+    private func openGateway(_ id:String,fromApiAccess:Bool) {
+        if !fromApiAccess,let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil);answer(id,true);return}
         guard !gatewayOpening else{answer(id,error:"网关管理正在打开，请稍候。");return}
-        if smokeOutput != nil {presentGateway(context:nil);answer(id,true);return}
+        if smokeOutput != nil {
+            if let panel=gatewayWindow {panel.makeKeyAndOrderFront(nil)}
+            else {presentGateway(context:nil)}
+            answer(id,true);return
+        }
         gatewayOpening=true
-        request("safeCodeApi.context",deadline:(33,"打开网关管理超时。")){[weak self] result in
+        request("safeCodeApi.context",["fromApiAccess":fromApiAccess],deadline:(33,"打开网关管理超时。")){[weak self] result in
             guard let self=self else{return}
             self.gatewayOpening=false
             switch result {
             case .success(let value):
                 guard let context=value as? String else{self.answer(id,error:"无法绑定当前 SSH 会话。");return}
-                self.presentGateway(context:context)
+                if let panel=self.gatewayWindow {
+                    self.gatewayContext=context
+                    panel.makeKeyAndOrderFront(nil)
+                } else {self.presentGateway(context:context)}
                 self.answer(id,true)
             case .failure(let error):self.answer(id,error:error.localizedDescription)
             }
@@ -1087,18 +1085,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     private func runSmoke() {
-        let args=CommandLine.arguments
-        if let output=smokeOutput, let i=args.firstIndex(of:"--smoke-language-assist"), i+1 < args.count {
-            let enable=args[i+1]=="on"
-            web.callAsyncJavaScript("return await window.safeCodeCheckLanguage(enable)",arguments:["enable":enable],in:nil,in:.page) { result in
-                switch result {
-                case let .success(value): try? Data(json(value ?? NSNull()).utf8).write(to:output)
-                case let .failure(error): self.fail(String(describing:error))
-                }
-                DispatchQueue.main.asyncAfter(deadline:.now() + (enable ? 35 : 0)) { self.quit() }
-            }
-            return
-        }
         let languageProfile=directory.appendingPathComponent("Claude-3p",isDirectory:true)
         let languageConfig=languageProfile.appendingPathComponent("config.json")
         let seedLanguage = !FileManager.default.fileExists(atPath:languageConfig.path)
@@ -1188,9 +1174,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await rpc('window.smoke.closeDialog');await waitPanel('',0);
         if((await rpc('claudeDesktop.language',{action:'status'})).managed!==scope.managed)
           throw Error('Closing the language dialog changed the profile');
-        const testLanguage=seedLanguage&&scope.menuAvailable&&!scope.assistAvailable&&!scope.managed;
+        if(!scope.nativeAvailable&&!scope.catalogAvailable&&!scope.managed){
+          await waitFor(()=>!language.disabled,'language button');
+          await languageDialog();
+          if(!document.querySelector('#app-message-body').textContent.includes(scope.unavailableReason) ||
+             !document.querySelector('#app-message-cancel').hidden)
+            throw Error('Unsupported locale presented an installation action');
+          await rpc('window.smoke.closeDialog');await waitPanel('',0);
+        }
+        const testLanguage=seedLanguage&&scope.nativeAvailable&&!scope.managed;
         if(testLanguage){
-          for(const [button,success,managed] of [['启用中文菜单','已设置',true],['恢复原语言','已撤销',false]]){
+          for(const [button,success,managed] of [['启用简体中文','已选择',true],['恢复原语言','已撤销',false]]){
             await waitFor(()=>!language.disabled,'language button');
             await languageDialog();
             const confirm=document.querySelector('#app-message-confirm');
@@ -1200,7 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             await waitFor(()=>document.querySelector('#app-message-body').textContent.includes(success),'language result');
             confirm.click();await waitPanel('',0);
             const current=await rpc('claudeDesktop.language',{action:'status'});
-            if(current.managed!==managed||current.chineseMenus!==managed)throw Error('Language state was not applied');
+            if(current.managed!==managed||current.nativeSelected!==managed)throw Error('Language state was not applied');
           }
         }
         showScreen('login');
@@ -1391,6 +1385,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.smoke.closeDialog');
         await waitPanel('',0);
+        showScreen('api');
+        const apiGateway=document.querySelector('#api-manage-gateway');
+        apiGateway.disabled=false;
+        await apiGateway.onclick();
+        await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.ready&&state.visible;},'API gateway shortcut');
+        if(document.querySelector('#api-screen').hidden)throw Error('Gateway shortcut replaced the API screen');
+        if(!await rpc('window.smoke.gateway',{close:true}))throw Error('API gateway window did not close');
         showScreen('login');document.querySelector('#ip').value='127.0.0.1';document.querySelector('#ip').dispatchEvent(new Event('input'));document.querySelector('#username').value='';document.querySelector('#password').value='';await document.querySelector('#login-form').onsubmit({preventDefault(){}});switchMode('maintenance');
         if(!document.querySelector('#developer-preview'))throw Error('Preview was not explicitly labeled');
         if(!document.querySelector('#codex-launch').disabled||!document.querySelector('#bridge-start').disabled)throw Error('Windows adapter enabled on Mac');
@@ -1400,7 +1401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,languageInstallRestore:testLanguage,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,apiGatewayShortcut:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
         web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots,"seedLanguage":seedLanguage],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}

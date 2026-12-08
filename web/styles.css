@@ -361,6 +361,7 @@ html.native-dialog-window dialog.native-dialog-front:not(#client-window){
 #public-gateway-runtime:disabled{cursor:default;opacity:1}
 .gateway-quota{display:inline-flex;align-items:center;gap:7px;padding:4px 7px;border:1px solid #e8e8e8;border-radius:5px;background:#f6f6f6;color:#5f5f5f;font-size:var(--type-small);line-height:12px;letter-spacing:0;white-space:nowrap;font-variant-numeric:tabular-nums}
 .gateway-quota strong{color:var(--green)}
+.gateway-quota .quota-note{white-space:normal;line-height:1.35}
 .quota-refresh{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;min-height:0;background:transparent;border:0;color:inherit;border-radius:4px;cursor:pointer}
 .quota-refresh:disabled{opacity:.45;cursor:wait}
 .quota-refresh:hover{background:#e8e8e8}
@@ -432,16 +433,39 @@ html.native-client .window.api-window{width:100%;height:100vh}
 .api-access .text-button{color:#737373;font-size:var(--type-small)}
 .api-access .text-button:hover:not(:disabled){color:var(--green)}
 .api-access .text-button:disabled{color:var(--muted)}
-.api-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0}
+.api-summary{--summary-gap:10px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;flex-shrink:0}
+.api-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--summary-gap);margin:0}
 .api-metrics>div{min-width:0;padding:13px 14px;background:#f9f9f9;border:1px solid #e8e8e8;border-radius:7px}
 .api-metrics>div:nth-child(2){background:#f6f6f6;border-color:#e8e8e8}
 .api-metrics dt,.api-usage-heading p{margin:0;color:#737373;font-size:var(--type-small)}
 .api-metrics dd{margin:6px 0 0;font-size:var(--type-large);font-weight:600;letter-spacing:-.35px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .api-metrics>div:nth-child(2) dd{color:var(--green)}
+#api-subscription {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 var(--summary-gap);
+  padding:0;border-color:var(--border);border-radius:7px;
+  background:#f9f9f9;color:#5f5f5f;line-height:16px;white-space:normal;
+}
+#api-subscription > span{padding:5px 14px}
+#api-subscription .quota-heading{font-weight:600;color:#4c4c4c;white-space:nowrap}
+#api-subscription .quota-window {
+  position:relative;display:grid;grid-template-columns:5em 5ch;justify-content:start;
+  align-items:baseline;gap:2px 5px;white-space:nowrap;
+}
+#api-subscription .quota-window::before {
+  content:"";position:absolute;inset-block:7px;inset-inline-start:calc(-.5 * var(--summary-gap));
+  width:1px;background:var(--border);
+}
+#api-subscription .quota-timezone:not([hidden]){display:block;margin-top:2px}
+#api-subscription :is(.quota-timezone,.quota-reset){color:#656565;font-size:11px;font-weight:400;line-height:14px}
+#api-subscription .quota-reset{grid-column:1/-1}
+#api-subscription .quota-note{grid-column:2/-1;overflow-wrap:anywhere}
+#api-subscription[data-state="stale"] strong{color:#656565}
+#api-subscription [hidden],#api-subscription[hidden]{display:none}
 .api-usage{flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid #e8e8e8;border-radius:7px;overflow:hidden}
-.api-usage-heading{padding:11px 14px}
+.api-usage-heading{padding:5px 14px}
 .api-usage-heading>div{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .api-usage-heading h2{margin:0;font-size:var(--type-medium);font-weight:600}
+#api-usage-refresh{white-space:nowrap}
 .api-usage-table{overflow:auto;scrollbar-width:thin!important;min-height:0}
 .api-usage-table table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:var(--type-small)}
 .api-usage-table tr>*{text-align:right;padding:9px 14px;border-top:1px solid #e8e8e8;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
@@ -455,17 +479,27 @@ html.native-client .window.api-window{width:100%;height:100vh}
 .api-actions .text-button{white-space:nowrap}
 .api-actions .primary{width:auto;margin:0;height:36px;padding:0 16px;font-size:var(--type-small);white-space:nowrap}
 @media(min-width:491px){
- .native-client:not(.macos-client) .api-access{padding-top:20px;gap:14px}
+ .native-client:not(.macos-client) .api-access{padding-top:20px;gap:12px}
  .native-client:not(.macos-client) .api-usage-table tr>*{padding-block:7px}
 }
 @media(max-width:490px){
  .api-access{padding:17px 14px 13px;gap:12px;overflow:auto}
- .api-metrics{gap:6px}
+ .api-summary{--summary-gap:6px}
+ #api-subscription > span{padding-inline:8px}
  .api-metrics>div{padding:9px 7px}
  .api-metrics dd{font-size:var(--type-medium)}
  .api-usage{flex-basis:120px;flex-shrink:0}
  .api-usage-table tr>*{padding:7px}
  .api-actions>div{gap:9px}
+}
+@media(max-width:415px){
+ #api-subscription{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #api-subscription .quota-heading{grid-column:1/-1;display:flex;justify-content:space-between;align-items:baseline}
+ #api-subscription:has(.quota-window:not([hidden])) .quota-heading{border-bottom:1px solid var(--border)}
+ #api-subscription .quota-timezone{margin-top:0}
+ #api-subscription .quota-note{grid-column:1/-1;padding-top:0}
+ #api-subscription .quota-window::before{content:none}
+ #api-subscription .quota-window:not([hidden]) + .quota-window::before{content:""}
 }
 
 
@@ -568,6 +602,7 @@ html.macos-client .window:has(.workspace:not([hidden]):is([data-phase="connectin
 #connection-progress.failed { flex-wrap: wrap; align-content: center; justify-content: flex-end; gap: 3px 14px; }
 #connection-progress.failed #connection-progress-text { flex: 1 0 100%; max-height: 73px; overflow: auto; color: #833b31; }
 #connection-progress.failed .connection-spinner { display: none; }
+#connection-progress #disable-key-mode { margin-inline-end: auto; }
 
 .workspace-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0 14px; }
 .workspace-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }

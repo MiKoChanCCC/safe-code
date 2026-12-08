@@ -1,5 +1,6 @@
 """Workspace phases, reduced motion and saved SSH profile switching through the normal UI."""
 import argparse
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 
@@ -34,16 +35,20 @@ window.chrome = {webview:{postMessage({id,op,args}) {
     result = window.saved;
     if(window.holdList) { window.finishList = reply; return; }
   }
-  if(op === 'connection.disconnect' && window.failDisconnect) error = '请先安全卸载目录，再切换服务器。';
+  if(op === 'connection.disconnect') {
+    if(window.failDisconnect) error = '请先安全卸载目录，再切换服务器。';
+    else window.adminHost = null;
+  }
   if(op === 'connect') {
     window.finishConnect = issue => {
       if(issue) {error = issue; reply();return;}
       const server = {hostname:args.port === 2222 ? 'atlas-build' : args.username === 'ops' ? 'studio-dev' : 'atlas-dev',
         osId:'ubuntu',osVersion:'24.04',username:args.username,assignedIps:[args.host],observedEgressIp:args.host,
         systemLocale:'en_US.UTF-8',timezone:'America/New_York',statuses:{account:true,localization:true}};
+      window.adminHost=args.host;
       result={server};reply();
     };
-    if(!window.holdConnect)window.finishConnect();
+    if(!window.holdConnect)window.finishConnect(window.connectError);
     return;
   }
   if(op==='deployment.settings.get')result={accountSaved:true,localeRegion:'us_ny'};
@@ -53,11 +58,124 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   if(op==='safeCodeApi.publicStatus')result=window.gatewayFixture??null;
   if(op==='ip.info')result={location:'美国 · 洛杉矶',city:'Los Angeles',regionCode:'us',score:86,geoSource:'fixture'};
   if(op==='environment.assess')result={riskScore:18,level:'low',message:'低风险'};
-  if(op==='desktopKey.status')result={configured:false,running:false};
+  if(op==='desktopKey.enable') window.apiKey={configured:true,running:true,gatewayConnected:true,
+    deviceAlias:window.__safeCodePlatform+'-fixture',startedAt:Date.now()-433000};
+  if(op==='desktopKey.disable') {
+    window.apiKey = window.unbindBlocked
+      ? {configured:true,running:false,unbindPending:true,error:'解绑未确认，请重试。'}
+      : {configured:false,running:false};
+    result=window.apiKey;
+  }
+  if(op==='desktopKey.status'||op==='desktopKey.enable')result=window.apiKey??{configured:false,running:false};
+  if(op==='desktopKey.dashboardBalance')result={remainingNanos:98900000000,usedNanos:1100000000,
+    snapshotId:'usage-fixture',subscription:window.apiSubscription,models:[{model:'claude-sonnet',input:18500,output:1300,cacheRead:6200,cacheWrite:0,costNanos:1100000000,unpricedTokens:0}]};
+  if(op==='window.gateway.open'&&args.fromApiAccess) {
+    if(!window.adminHost)error='请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。';
+    else if(window.adminHost!==window.issuer)error='当前服务器与正在使用的 Key 不匹配。';
+    else result=true;
+  }
   if(op==='bridge.status')result={connected:false,running:false,configuration:''};
   queueMicrotask(reply);
 }}};
 """
+
+
+def check_api_shortcuts(page, platform, capture):
+    page.locator('#disconnect-server').click()
+    page.clock.set_fixed_time(datetime(2026, 12, 8, 16, tzinfo=timezone.utc))
+    page.evaluate("""window.apiSubscription = {
+      state: 'available', source: 'cloudcli_plugin',
+      windows: {five_hour: {used: 2, resets_at: Date.parse('2026-12-08T09:30:00-08:00')/1000},
+                seven_day: {used: 0, resets_at: Date.parse('2026-12-13T22:00:00+09:00')/1000}}
+    }""")
+    page.locator('#desktop-key-login').click()
+    page.locator('#desktop-key-input').fill('sc1.isolated-fixture')
+    page.locator('#desktop-key-enable').click()
+    manage = page.locator('#api-manage-gateway')
+    expect(manage).to_be_enabled()
+    assert manage.evaluate("button=>button.previousElementSibling.id==='api-client-language'")
+    manage.click()
+    expect(page.locator('#app-message-body')).to_contain_text('登录签发当前 Key 的服务器')
+    page.locator('#app-message-confirm').click()
+
+    page.locator('#api-server-mode').click()
+    page.locator('#ip').fill('192.0.2.18')
+    page.locator('#username').fill('dev')
+    page.locator('#password').fill('isolated-fixture')
+    page.locator('#connect').click()
+    page.locator('#desktop-key-workspace').click()
+    expect(manage).to_be_enabled()
+    expect(page.locator('#api-state-label')).to_have_text('连通成功')
+    page.wait_for_function("calls.filter(m=>m.op==='desktopKey.mode'&&m.args.enabled===true).length===2")
+    page.evaluate("window.apiShortcutStart=calls.length;window.issuer='192.0.2.7'")
+    manage.click()
+    expect(page.locator('#app-message-body')).to_contain_text('不匹配')
+    page.locator('#app-message-confirm').click()
+    page.evaluate("window.issuer='192.0.2.18'")
+    manage.click()
+    expect(manage).to_be_enabled()
+    expect(page.locator('#api-open-claude')).to_be_enabled()
+    expect(page.locator('#api-screen')).to_be_visible()
+    assert page.evaluate("""() => {
+      const ops=calls.slice(apiShortcutStart);
+      return ops.filter(m=>m.op==='window.gateway.open').length===2
+        && !ops.some(m=>['desktopKey.disable','desktopKey.mode','connection.disconnect','connect','claudeDesktop.reopen'].includes(m.op));
+    }""")
+    page.set_viewport_size({'width':660,'height':495})
+    quota = page.locator('#api-subscription')
+    expect(quota.locator('.quota-timezone')).to_have_text('重置 · 北京时间')
+    expect(quota.locator('.quota-timezone')).to_be_visible()
+    for window, displayed in [('five_hour', '12/09 01:30'), ('seven_day', '12/13 21:00')]:
+        reset = quota.locator(f'[data-reset="{window}"]')
+        expect(reset).to_have_text(displayed)
+        expect(reset).to_be_visible()
+    expect(quota).to_have_attribute('title', '')
+    assert quota.evaluate("""rail => {
+        const [first, second] = rail.querySelectorAll('.quota-window');
+        return rail.parentElement.classList.contains('api-summary')
+          && first.getBoundingClientRect().top === second.getBoundingClientRect().top;
+    }""")
+    assert page.locator('.api-actions').evaluate('footer=>footer.scrollWidth===footer.clientWidth')
+    capture('api-manage-gateway')
+    page.set_viewport_size({'width':360,'height':560})
+    assert page.locator('.api-usage-heading').evaluate('header=>header.scrollWidth===header.clientWidth')
+    assert quota.evaluate("""rail => {
+        const [first, second] = rail.querySelectorAll('.quota-window');
+        return rail.scrollWidth === rail.clientWidth
+          && first.getBoundingClientRect().top === second.getBoundingClientRect().top;
+    }""")
+    expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
+    page.set_viewport_size({'width':660,'height':495})
+    page.evaluate('window.apiSubscription.windows.five_hour.used = 3')
+    page.locator('#api-usage-refresh').click()
+    expect(quota.locator('[data-limit="five_hour"]')).to_have_text('97%')
+    assert page.evaluate("calls.some(call=>call.op==='desktopKey.dashboardBalance'&&call.args.refreshSubscription===true)")
+
+    page.locator('#api-server-mode').click()
+    page.locator('#disconnect-server').click()
+    page.locator('#ip').fill('198.51.100.24')
+    page.locator('#username').fill('ops')
+    page.locator('#password').fill('isolated-fixture')
+    page.evaluate("window.connectError='请先完成任务、停用本机控制，并安全卸载目录，再更换连接。';window.unbindBlocked=true")
+    page.locator('#connect').click()
+    stop = page.locator('#disable-key-mode')
+    expect(stop).to_have_text('一键停用 API Key 模式')
+    expect(stop).to_be_visible()
+    page.set_viewport_size({'width':535,'height':128 if platform=='macos' else 173})
+    assert stop.evaluate('button=>button.getBoundingClientRect().bottom<=innerHeight')
+    capture('one-click-disable-key')
+    stop.click()
+    expect(page.locator('#connection-progress-text')).to_have_text('解绑未确认，请重试。')
+    expect(stop).to_have_text('重试停用 API Key 模式')
+    page.evaluate('window.unbindBlocked=false;window.connectError=null')
+    stop.click()
+    expect(page.locator('#connection-progress-text')).to_contain_text('已停用 API Key 模式')
+    expect(stop).to_be_hidden()
+    assert page.evaluate("calls.filter(m=>m.op==='desktopKey.disable').length")==2
+    expect(page.locator('#workspace-screen')).to_have_attribute('data-phase','failed')
+    page.set_viewport_size({'width':820,'height':700})
+    page.locator('#retry-connect').click()
+    expect(page.locator('#workspace-hostname')).to_have_text('studio-dev')
 
 
 def check_workspace_layout(page, platform, widths):
@@ -116,6 +234,7 @@ def run(evidence=None):
                                      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'))
         for platform in ('windows', 'macos'):
             page = browser.new_page(viewport={'width': 820, 'height': 700}, device_scale_factor=1.5,
+                                    timezone_id='America/Los_Angeles',
                                     reduced_motion='no-preference' if platform == 'windows' else 'reduce')
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
@@ -278,6 +397,7 @@ def run(evidence=None):
             page.evaluate('window.holdConnect=false')
             page.locator('#back').click()
             expect(page.locator('#workspace-hostname')).to_have_text('studio-dev')
+            check_api_shortcuts(page, platform, capture)
             assert not errors, errors
             page.close()
         browser.close()
@@ -287,4 +407,4 @@ if __name__ == '__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--evidence',type=Path)
     run(parser.parse_args().evidence)
-    print('Compact connection, entrance motion, saved profile selection, cancellation and retry passed on both UI paths.')
+    print('Workspace switching, API gateway shortcut and one-click disable passed on both UI paths.')

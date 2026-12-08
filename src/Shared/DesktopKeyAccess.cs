@@ -146,6 +146,28 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal long? StartedAt=>relay?.StartedAt;
     internal bool ReusesHostControl=>relay?.HostReady!=null;
     internal bool Configured=>File.Exists(StatePath);
+    internal const string ManagementLoginRequired = "请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。";
+
+    internal async Task RequireManagementGatewayAsync(SshSession target, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(28));
+        Relay active;
+        Ticket ticket;
+        await gate.WaitAsync(timeout.Token);
+        try
+        {
+            active = relay ?? throw new InvalidOperationException("请先启用 API Key 接入，再打开网关管理。");
+            ticket = Load().Remote;
+        }
+        finally { gate.Release(); }
+
+        await target.RequirePublicGatewayAsync(timeout.Token);
+        await target.RequireIssuedGatewayKeyAsync(ticket, timeout.Token);
+        if (!ReferenceEquals(active, Volatile.Read(ref relay)))
+            throw new InvalidOperationException("API Key 接入已变更，请重新打开网关管理。");
+    }
+
     internal async Task<KeyBalance> ReadBalanceAsync(CancellationToken ct)
     {
         Ticket remote;
@@ -162,7 +184,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     private sealed record UsageSnapshot(string Id, string EntryId, IReadOnlyList<KeyModelUsage> Rows);
     private UsageSnapshot? dashboardSnapshot;
 
-    internal async Task<KeyBalance> DashboardBalanceAsync(CancellationToken ct)
+    internal async Task<KeyBalance> DashboardBalanceAsync(CancellationToken ct,bool refreshSubscription=false)
     {
         Ticket ticket;
         await gate.WaitAsync(ct);
@@ -173,7 +195,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         }
         finally { gate.Release(); }
 
-        var balance = await FetchBalanceAsync(ticket, ct);
+        var balance = await FetchBalanceAsync(ticket,ct,refreshSubscription);
         await gate.WaitAsync(ct);
         try
         {
@@ -217,12 +239,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         finally { gate.Release(); }
     }
 
-    private static async Task<KeyBalance> FetchBalanceAsync(Ticket remote,CancellationToken ct)
+    private static async Task<KeyBalance> FetchBalanceAsync(Ticket remote,CancellationToken ct,bool refreshSubscription=false)
     {
         using var client=Remote(remote);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(8));
-        using var response=await client.GetAsync("/v1/key/balance",deadline.Token).ConfigureAwait(false);
+        deadline.CancelAfter(TimeSpan.FromSeconds(refreshSubscription ? 22 : 8));
+        using var request=new HttpRequestMessage(HttpMethod.Get,"/v1/key/balance");
+        if (refreshSubscription) request.Headers.Add("X-SafeCode-Refresh-Subscription","1");
+        using var response=await client.SendAsync(request,deadline.Token).ConfigureAwait(false);
         if (response.StatusCode==HttpStatusCode.NotFound)
             throw new InvalidOperationException("请升级 VPS 网关后再查看 Key 余额。");
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
@@ -238,8 +262,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                 row.GetProperty("input").GetInt64(),row.GetProperty("output").GetInt64(),
                 row.GetProperty("cache_read").GetInt64(),row.GetProperty("cache_write").GetInt64(),
                 row.GetProperty("cost_nanos").GetInt64(),row.GetProperty("unpriced_tokens").GetInt64())).ToArray();
+        var subscription=value.TryGetProperty("subscription",out var plan) && plan.ValueKind==JsonValueKind.Object
+            ? plan.Clone() : (JsonElement?)null;
         return new KeyBalance(value.GetProperty("used_nanos").GetInt64(),
-                              remaining.ValueKind==JsonValueKind.Null?null:remaining.GetInt64(),models);
+                              remaining.ValueKind==JsonValueKind.Null?null:remaining.GetInt64(),models)
+            { Subscription=subscription };
     }
 
     internal sealed record KeyModelUsage(string Model,long Input,long Output,long CacheRead,long CacheWrite,
@@ -251,6 +278,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
     internal sealed record KeyBalance(long UsedNanos,long? RemainingNanos,IReadOnlyList<KeyModelUsage>? Models)
     {
         public string? SnapshotId { get; init; }
+        public JsonElement? Subscription { get; init; }
         private static string Usd(long nanos)=>"$"+(nanos/1_000_000_000m).ToString("0.00##",System.Globalization.CultureInfo.InvariantCulture);
         public string Used=>"已用 "+Usd(UsedNanos);
         public string Remaining=>RemainingNanos is long amount?"余额 "+Usd(amount):"不限额";
@@ -488,7 +516,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     "暂时读不到这条桌面会话的权限模式，请确认当前模式后重试。");
                 return;
             }
-            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk"))
+            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk" or "cowork"))
             {
                 await RelayError(ctx,400,"invalid_request_error","unsupported_permission_mode",
                     "网关不支持当前权限模式，请在这条会话中选择受支持的权限模式。");

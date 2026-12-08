@@ -65,7 +65,9 @@ public sealed partial class SshSession
     {
         var result = await RequestGatewayAsync(new { action = "refresh_subscription" }, ct);
         var value = JsonNode.Parse(result.GetRawText())!.AsObject();
-        if ((string?)value["state"] != "available" && gatewaySubscription?["sampled_at"] != null)
+        // A rev95 gateway already supplies the authoritative plugin state and any stale value.
+        if ((string?)value["state"] != "available" && value["code"] == null && value["source"] == null &&
+            gatewaySubscription?["sampled_at"] != null)
         {
             value["state"] = "stale";
             value["windows"] = gatewaySubscription["windows"]?.DeepClone();
@@ -133,6 +135,19 @@ public sealed partial class SshSession
         }, ct, timeout: TimeSpan.FromSeconds(15));
     }
 
+    public async Task RequireIssuedGatewayKeyAsync(PublicGatewayTicket ticket, CancellationToken ct)
+    {
+        var endpoint = await ReadTicketEndpointAsync(ticket, await GatewayOriginHintsAsync(ct), ct);
+        if (!endpoint.TryGetProperty("pin", out var pin) || pin.ValueKind != JsonValueKind.String || pin.GetString() != ticket.Pin)
+            throw new InvalidOperationException("当前服务器与正在使用的 Key 不匹配。请登录签发这把 Key 的服务器。");
+    }
+
+    private Task<JsonElement> ReadTicketEndpointAsync(PublicGatewayTicket ticket, object hints, CancellationToken ct)
+    {
+        string keyId = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ticket.Key)));
+        return RequestGatewayAsync(new { action = "ticket_endpoint", keyId, hints }, ct);
+    }
+
     public async Task<JsonElement> ManagePublicGatewayAsync(Dictionary<string, JsonElement> request, CancellationToken ct)
     {
         request.Remove("background", out var background);
@@ -157,6 +172,28 @@ public sealed partial class SshSession
                 : result;
         }
 
+        var hints = await GatewayOriginHintsAsync(ct);
+        if (action == "refresh_ticket")
+        {
+            var saved = PublicGatewayTicket.Parse(request["ticket"].GetString()?.Trim() ?? "");
+            var endpoint = await ReadTicketEndpointAsync(saved, hints, ct);
+            var updated = saved with { Url = endpoint.GetProperty("origin").GetString()!, Pin = endpoint.GetProperty("pin").GetString()! };
+            bool changed = !new Uri(updated.Url).Equals(new Uri(saved.Url)) || updated.Pin != saved.Pin;
+            return JsonSerializer.SerializeToElement(new { ticket = changed ? updated.Encode() : null, origin = updated.Url, changed });
+        }
+        request["hints"] = JsonSerializer.SerializeToElement(hints);
+        var issued = await RequestGatewayAsync(request, ct);
+        string ticket = issued.GetProperty("ticket").GetString()!;
+        return JsonSerializer.SerializeToElement(new
+        {
+            id = issued.GetProperty("id"),
+            ticket,
+            origin = PublicGatewayTicket.Parse(ticket).Url
+        });
+    }
+
+    private async Task<object> GatewayOriginHintsAsync(CancellationToken ct)
+    {
         string sshHost = Host;
         string[] resolved = [];
         if (!IPAddress.TryParse(sshHost, out _) && Uri.CheckHostName(sshHost) == UriHostNameType.Dns)
@@ -171,25 +208,7 @@ public sealed partial class SshSession
             catch (SocketException) { }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         }
-        var hints = new { sshHost, resolved, assignedIps = Server?.AssignedIps, egressIp = Server?.ObservedEgressIp };
-        if (action == "refresh_ticket")
-        {
-            var saved = PublicGatewayTicket.Parse(request["ticket"].GetString()?.Trim() ?? "");
-            string keyId = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(saved.Key)));
-            var endpoint = await RequestGatewayAsync(new { action = "ticket_endpoint", keyId, hints }, ct);
-            var updated = saved with { Url = endpoint.GetProperty("origin").GetString()!, Pin = endpoint.GetProperty("pin").GetString()! };
-            bool changed = !new Uri(updated.Url).Equals(new Uri(saved.Url)) || updated.Pin != saved.Pin;
-            return JsonSerializer.SerializeToElement(new { ticket = changed ? updated.Encode() : null, origin = updated.Url, changed });
-        }
-        request["hints"] = JsonSerializer.SerializeToElement(hints);
-        var issued = await RequestGatewayAsync(request, ct);
-        string ticket = issued.GetProperty("ticket").GetString()!;
-        return JsonSerializer.SerializeToElement(new
-        {
-            id = issued.GetProperty("id"),
-            ticket,
-            origin = PublicGatewayTicket.Parse(ticket).Url
-        });
+        return new { sshHost, resolved, assignedIps = Server?.AssignedIps, egressIp = Server?.ObservedEgressIp };
     }
 
     public async Task<JsonElement> InstallPublicGatewayAsync(CancellationToken ct, JsonElement? cloudcli = null, bool authorizeExisting = false, bool useBundled = false)

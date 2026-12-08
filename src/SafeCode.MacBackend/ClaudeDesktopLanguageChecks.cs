@@ -30,7 +30,7 @@ internal static class ClaudeDesktopLanguageChecks
             catch (InvalidOperationException) { }
             Check(File.ReadAllBytes(path).AsSpan().SequenceEqual(original));
             var installed = language.Run("install", () => false);
-            Check(installed.Managed && installed.Translated == 1 && installed.ChineseMenus);
+            Check(installed.Managed && installed.Translated == 1 && (string?)Settings()["locale"] == "zh-Hans");
             Check(language.Run("install", () => false) == installed);
             var translated = JsonNode.Parse(File.ReadAllBytes(path))!.AsObject();
             Check((string?)translated["D3idYvSLF9"] == "设置" && (string?)translated["47FYwba+bI"] == "Cancel {item}");
@@ -46,48 +46,53 @@ internal static class ClaudeDesktopLanguageChecks
             language.Run("restore", () => false);
             Check((string?)Settings()["locale"] == "ja-JP" && File.ReadAllText(path).Contains("fromUpdate"));
 
-            var menuOnly = language.Run("install", () => false);
-            Check(menuOnly.ChineseMenus && menuOnly.Translated == 0 && File.ReadAllText(path).Contains("fromUpdate"));
-            language.Run("restore", () => false);
-            Check((string?)Settings()["locale"] == "ja-JP");
+            try { language.Run("install", () => false); throw new Exception("不匹配的词库被安装为简体中文。"); }
+            catch (InvalidOperationException) { }
+            Check((string?)Settings()["locale"] == "ja-JP" && File.ReadAllText(path).Contains("fromUpdate"));
 
-            File.WriteAllBytes(Path.Combine(resources, "ion-dist.asar"), [1]);
-            File.WriteAllText(config, """{"other":1}""");
+            string archive = Path.Combine(resources, "ion-dist.asar");
+            void WriteArchive(string locale)
+            {
+                byte[] content = """{"D3idYvSLF9":"Settings"}"""u8.ToArray();
+                var index = new { files = new { i18n = new { files = new Dictionary<string,object>{
+                    [locale+".json"] = new { offset = "0", size = content.Length }
+                } } } };
+                byte[] header = JsonSerializer.SerializeToUtf8Bytes(index);
+                using var writer = new BinaryWriter(File.Create(archive));
+                writer.Write(4); writer.Write(header.Length + 8); writer.Write(header.Length + 4);
+                writer.Write(header.Length); writer.Write(header); writer.Write(content);
+            }
+            WriteArchive("en-US");
+            var untouched = File.ReadAllBytes(archive);
+            File.WriteAllText(config, """{"locale":"zh-Hans","other":1}""");
             var registered = new ClaudeDesktopLanguage(profile, state, resources, allowLooseCatalog:false, windowsMenus:true);
             var before = File.ReadAllBytes(config);
-            var unsupported = registered.Run("status", () => false);
-            Check(!unsupported.MenuAvailable && !unsupported.ChineseMenus && unsupported.UnavailableReason != null);
-            try { registered.Run("install", () => false); throw new Exception("缺少 Windows 菜单词库却允许安装。"); }
-            catch (InvalidOperationException) { }
-            Check(File.ReadAllBytes(config).AsSpan().SequenceEqual(before) && !registered.Run("status", () => false).Managed);
-            var protectedState = language.Run("install", () => false);
-            Check(protectedState.Translated == 0 && !protectedState.CatalogAvailable && protectedState.ChineseMenus);
-            registered.Run("restore", () => false);
-            Check(!Settings().ContainsKey("locale") && (int?)Settings()["other"] == 1);
-            File.WriteAllText(config, """{"locale":"zh-Hans"}""");
-            Check(!language.Run("install", () => false).Managed);
-            File.WriteAllText(config, "invalid");
-            try { language.Run("install", () => false); throw new Exception("损坏的语言配置被覆盖。"); }
-            catch (Exception e) when (e is IOException or JsonException) { }
-            Check(File.ReadAllText(config) == "invalid");
-
-            // A sealed Code UI can have an English-only catalog alongside translated native menus.
-            string archive = Path.Combine(resources, "ion-dist.asar");
-            byte[] header = Encoding.UTF8.GetBytes("""{"files":{"i18n":{"files":{"en-US.json":{"size":2}}}}}""");
-            using (var writer = new BinaryWriter(File.Create(archive)))
-            {
-                writer.Write(4); writer.Write(header.Length + 8); writer.Write(header.Length + 4);
-                writer.Write(header.Length); writer.Write(header); writer.Write("{}"u8);
-            }
-            var untouched = File.ReadAllBytes(archive);
             foreach (var host in new[] {language, registered})
             {
-                Check(host.Run("status", () => true) is { AssistAvailable: true, AssistEnabled: false, Managed: false });
-                Check(host.Run("assist-on", () => true).AssistEnabled);
-                Check(host.Run("status", () => true).AssistEnabled && File.ReadAllText(config) == "invalid");
-                Check(!host.Run("assist-off", () => true).AssistEnabled);
+                var status = host.Run("status", () => true);
+                Check(status is { NativeAvailable:false, NativeSelected:false, CatalogAvailable:false, Managed:false } &&
+                    status.UnavailableReason?.Contains("Code 主界面") == true);
+                try { host.Run("install", () => false); throw new Exception("只找到菜单词库仍然允许安装。"); }
+                catch (InvalidOperationException) { }
+                Check(File.ReadAllBytes(config).AsSpan().SequenceEqual(before));
             }
+            // Recover a prior release's menu-only receipt even on a newer signed install.
+            File.WriteAllBytes(Path.Combine(state,"client-language.json"),JsonSerializer.SerializeToUtf8Bytes(
+                new { Profile = profile, SetMenu = true, HadLocale = true, PreviousLocale = "fr-FR", Complete = true }));
+            Check(!registered.Run("restore", () => false).Managed);
+            Check((string?)Settings()["locale"] == "fr-FR" && (int?)Settings()["other"] == 1);
             Check(File.ReadAllBytes(archive).AsSpan().SequenceEqual(untouched));
+
+            WriteArchive("zh-CN");
+            File.WriteAllText(Path.Combine(resources,"zh-CN.json"), "{}");
+            var official = registered.Run("install", () => false);
+            Check(official is { NativeAvailable:true, NativeSelected:true, Managed:true, CatalogAvailable:false } &&
+                (string?)Settings()["locale"] == "zh-CN");
+            Check(!registered.Run("restore", () => false).Managed && (string?)Settings()["locale"] == "fr-FR");
+            File.WriteAllText(config, "invalid");
+            try { registered.Run("install", () => false); throw new Exception("损坏的语言配置被覆盖。"); }
+            catch (IOException) { }
+            Check(File.ReadAllText(config) == "invalid");
         }
         finally { root.Delete(recursive:true); }
     }

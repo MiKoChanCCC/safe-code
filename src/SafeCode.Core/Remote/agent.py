@@ -40,6 +40,11 @@ def deployment_error_text(error):
     return '服务器未完成此操作。请检查当前部署步骤，在「更新与反馈」中提交问题。'
 
 LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
+CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git'
+CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
+CLOUDCLI_ENTRYPOINT=Path('node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+CLOUDCLI_LEGACY_MEMORY_LIMIT='\nMemoryMax=1G\n'
+CLOUDCLI_MEMORY_RELOAD_TIMEOUT=120
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
@@ -172,6 +177,57 @@ if operation=='cloud_onboarding':
         connection.commit();print(json.dumps({'configuredUsers':len(previous)}))
     finally:connection.close()
     sys.exit(0)
+if operation=='cloud_usage_plugin':
+    import re,subprocess,tempfile
+    if relative!=pathlib.Path('.claude-code-ui/plugins/claude-usage') or not re.fullmatch('[0-9a-f]{40}',request['commit']):
+        raise ValueError('Claude Usage 插件安装参数无效。')
+    plugins=target.parent
+    plugins.mkdir(mode=0o700,parents=True,exist_ok=True)
+
+    def registered():
+        for directory in plugins.iterdir():
+            try:
+                manifest=json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
+            except (OSError,ValueError):
+                continue
+            if isinstance(manifest,dict) and manifest.get('name')=='claude-usage':
+                return True
+        return False
+
+    if registered():
+        print('existing');sys.exit(0)
+    if target.exists() or target.is_symlink():
+        raise ValueError('CloudCLI 已有同名插件目录，请在插件设置中检查。')
+    tools=pathlib.Path(request['node'])/'bin'
+    environment={**os.environ,'PATH':str(tools)+':/usr/bin:/bin','GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1'}
+    with tempfile.TemporaryDirectory(prefix='safe-code-claude-usage-',dir=plugins.parent) as folder:
+        stage=pathlib.Path(folder)/'plugin'
+        stage.mkdir()
+
+        def command(*args,timeout=15):
+            return subprocess.run(args,cwd=stage,env=environment,check=True,capture_output=True,
+                                  text=True,timeout=timeout).stdout.strip()
+
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','init','-q','-b','main')
+        command('/usr/bin/git','remote','add','origin',request['source'])
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','fetch','-q','--no-tags','--depth=1',
+                'origin',request['commit'],timeout=40)
+        if command('/usr/bin/git','rev-parse','FETCH_HEAD')!=request['commit']:
+            raise ValueError('Claude Usage 插件版本校验失败。')
+        command('/usr/bin/git','-c','core.hooksPath=/dev/null','reset','-q','--hard','FETCH_HEAD')
+        command('/usr/bin/git','config','branch.main.remote','origin')
+        command('/usr/bin/git','config','branch.main.merge','refs/heads/main')
+        command(str(tools/'npm'),'ci','--include=dev','--ignore-scripts','--no-audit','--no-fund',timeout=70)
+        command(str(tools/'node'),str(stage/'node_modules/typescript/bin/tsc'),'-p','tsconfig.json',timeout=24)
+        manifest=json.loads((stage/'manifest.json').read_text(encoding='utf-8'))
+        if (manifest.get('name')!='claude-usage' or manifest.get('entry')!='dist/index.js'
+                or manifest.get('server')!='dist/server.js'
+                or not all((stage/manifest[key]).is_file() for key in ('entry','server'))):
+            raise ValueError('Claude Usage 插件缺少有效的 CloudCLI 入口。')
+        if registered():
+            print('existing');sys.exit(0)
+        stage.rename(target)
+    print('installed');sys.exit(0)
 if operation=='cloud_projects':
     import sqlite3,uuid
     if not target.is_file():
@@ -1159,13 +1215,83 @@ def wait_for_cloudcli_start(port=3001):
     raise RuntimeError('CloudCLI 已启动，但本机授权接口未就绪。请检查 CloudCLI 服务日志后重试。')
 
 
+def install_cloud_usage_plugin(node_root):
+    try:
+        result=user_files('cloud_usage_plugin','.claude-code-ui/plugins/claude-usage',
+                          source=CLOUD_USAGE_SOURCE,commit=CLOUD_USAGE_COMMIT,node=str(node_root))
+        if result.stdout.strip()=='installed':
+            log('已安装 Claude Usage 插件，登录 Claude 订阅账户后可查询额度。')
+    except (OSError,RuntimeError,subprocess.SubprocessError):
+        log('Claude Usage 插件自动安装未完成。CloudCLI 启动后可在「设置 → 插件」手动安装。')
+
+
+def cloudcli_service_definition(user, workspace):
+    cli = API_DIRECTORY.parent/'cloudcli'/CLOUDCLI_ENTRYPOINT
+    return f'''[Unit]
+Description=Safe Code CloudCLI
+After=network-online.target
+[Service]
+Type=simple
+User={user}
+WorkingDirectory={workspace}
+Environment=HOME={workspace}
+Environment=HOST=127.0.0.1
+Environment=SERVER_PORT=3001
+Environment=DATABASE_PATH={workspace}/.local/state/safe-code-cloud/auth.db
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=384
+Environment=CLAUDE_CLI_PATH={workspace}/.local/bin/claude
+Environment=PATH={NODE_ROOT}/bin:{workspace}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={NODE_ROOT}/bin/node {cli}
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={workspace} /mnt/safe-code
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+def migrate_default_cloudcli_memory_limit(entry):
+    unit = CLOUD_UNIT
+    if unit.is_symlink() or not unit.is_file():
+        return
+    try:
+        original = unit.read_text()
+        updated = original.replace(CLOUDCLI_LEGACY_MEMORY_LIMIT, '\n', 1)
+        if updated == original:
+            return
+        stock = cloudcli_service_definition(entry.pw_name, entry.pw_dir)
+        stock_public = stock.replace('Environment=HOST=127.0.0.1\n', 'Environment=HOST=0.0.0.0\n', 1)
+        # Only remove the value shipped in an unmodified base unit. Drop-ins
+        # remain authoritative, including any administrator-defined limits.
+        if updated not in (stock, stock_public):
+            return
+        cli = API_DIRECTORY.parent/'cloudcli'/CLOUDCLI_ENTRYPOINT
+        managed_service(unit, Path(entry.pw_dir), entry.pw_name, f'{NODE_ROOT}/bin/node {cli}')
+        mode = unit.stat().st_mode & 0o777
+        write(unit, updated, mode)
+        try:
+            run(['systemctl','daemon-reload'],timeout=CLOUDCLI_MEMORY_RELOAD_TIMEOUT)
+        except (OSError,RuntimeError,subprocess.TimeoutExpired):
+            write(unit, original, mode)
+            run(['systemctl','daemon-reload'],check=False,timeout=CLOUDCLI_MEMORY_RELOAD_TIMEOUT)
+            raise
+    except (OSError,RuntimeError,UnicodeError,subprocess.TimeoutExpired):
+        log('CloudCLI 的旧版默认内存上限未能更新，请检查服务设置。')
+        return
+    log('已移除 Safe Code 旧版设置的 CloudCLI 默认内存上限。')
+
+
 def setup_cloud(options):
     ensure_outbound_route()
     secure_root_directory('/mnt/safe-code',0o755)
     a=account();apt(['curl','xz-utils','ca-certificates','git'])
     setup_git_identity()
     # Node 独立放置，避免覆盖用户已有运行时。
-    node_root=Path('/opt/safe-code/node')
+    node_root=NODE_ROOT
     if not (node_root/'bin/node').exists():
         index=json.loads(run(['curl','-fsSL','https://nodejs.org/dist/index.json']).stdout)
         release=next(x for x in index if x['version'].startswith('v22.') and x.get('lts'))
@@ -1176,16 +1302,20 @@ def setup_cloud(options):
         stream(['curl','-fL','--retry','3',url+name,'-o',str(archive)])
         if hashlib.sha256(archive.read_bytes()).hexdigest()!=expected:raise RuntimeError('Node 下载校验失败。')
         run(['tar','-xJf',str(archive),'-C','/opt/safe-code']);os.rename('/opt/safe-code/'+name[:-7],node_root)
-    app=Path('/opt/safe-code/cloudcli');app.mkdir(exist_ok=True)
+    app=API_DIRECTORY.parent/'cloudcli';app.mkdir(exist_ok=True)
     env={**os.environ,'PATH':str(node_root/'bin')+':'+os.environ['PATH'],'SHARP_IGNORE_GLOBAL_LIBVIPS':'1'}
     stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--omit=optional','--no-audit','--no-fund','@cloudcli-ai/cloudcli@1.37.7'],env)
     # 补全终端搜索所需的平台程序，仍使用官方 npm registry。
     stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--no-audit','--no-fund','@vscode/ripgrep-linux-x64'],env)
-    cli=app/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    cli=app/CLOUDCLI_ENTRYPOINT
     if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
     user_write('.local/state/safe-code-cloud/.keep','')
-    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=384\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nMemoryMax=1G\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
-    path=Path('/etc/systemd/system/safe-code-cloudcli.service');changed=not path.exists() or path.read_text()!=unit
+    unit=cloudcli_service_definition(a['username'],home())
+    path=CLOUD_UNIT
+    fresh=not path.exists()
+    changed=fresh or path.read_text().replace(CLOUDCLI_LEGACY_MEMORY_LIMIT,'\n',1)!=unit
+    if fresh:
+        install_cloud_usage_plugin(node_root)
     write(path,unit)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
     if changed:run(['systemctl','restart','safe-code-cloudcli'])
@@ -1481,12 +1611,10 @@ def safe_code_api(options):
         status = safe_code_api_admin(command, {'action':'public_status'})
         if not status.get('enabled'):
             raise ValueError('请先启用 Safe Code API 公网服务。')
-        source = Path(__file__).with_name('claude_usage.py').read_text()
-        output = run([*work_python, '-I', '-'], stdin=source, timeout=18)
-        sample = json.loads(output.stdout)
-        if status.get('gatewayRevision', 0) >= 19 and sample.get('state') == 'available':
-            return safe_code_api_admin(command, {'action':'remember_subscription', 'sample':sample})
-        return sample
+        if status.get('gatewayRevision', 0) < 104:
+            return {'state':'unavailable','windows':{},'code':'claude_usage_gateway_upgrade',
+                    'reason':'请更新网关后，通过 CloudCLI 的 Claude Usage 插件查询订阅额度。'}
+        return safe_code_api_admin(command, {'action':'refresh_subscription'}, timeout=27)
     if action in ('key_host_reuse','bind_ssh_device'):
         settings = safe_code_api_admin(command, {'action':'settings'})
         # CloudCLI's gateway requires a loopback bind and uses its own device routing.
@@ -1796,7 +1924,7 @@ def repair_safe_code_api(entry, command, options, work_python):
     with_cloud=options.get('reinstallCloudCLI',False)
     cloud=API_DIRECTORY.parent/'cloudcli'
     cloud_unit=CLOUD_UNIT
-    cloud_script='node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    cloud_script=CLOUDCLI_ENTRYPOINT
     state=Path(entry.pw_dir)/API_STATE
     if path_within(state.resolve(), API_DIRECTORY.resolve()):
         raise RuntimeError('网关数据位于程序目录，无法安全重装。')
@@ -1826,8 +1954,10 @@ def repair_safe_code_api(entry, command, options, work_python):
             except (OSError,RuntimeError,subprocess.TimeoutExpired):
                 running=0  # Repair also works when the daemon is down.
             check_gateway_revision(revision, previous, running, (API_DIRECTORY/'server.py').exists())
-            return replace_gateway_programs(entry,command,source,state,work_python,revision,
-                                            (cloud,cloud_unit,cloud_script) if with_cloud else None)
+            result = replace_gateway_programs(entry,command,source,state,work_python,revision,
+                                              (cloud,cloud_unit,cloud_script) if with_cloud else None)
+            migrate_default_cloudcli_memory_limit(entry)
+            return result
 
 # Use the installed Safe Code module under the work account so the same private-file and
 # credential checks apply. Print only the outcome and the verified web login over SSH.
@@ -2137,6 +2267,8 @@ def install_safe_code_api(entry, command, options, work_python):
                             run([*configure,'--finish-public-gateway'],check=False,timeout=8)
                         except (OSError,subprocess.TimeoutExpired):
                             pass
+                    if not authorization_only:
+                        migrate_default_cloudcli_memory_limit(entry)
                     return state
                 if upgrading:
                     try:
@@ -2373,8 +2505,39 @@ def write_mount_secrets(client,urls,user='',password='',extra=None):
 def mount_davfs(target,url,config,uid,gid):
     try:completed=subprocess.run(['mount','-t','davfs',url,str(target),'-o','conf='+str(config)+',uid='+str(uid)+',gid='+str(gid)+',file_mode=0600,dir_mode=0700,noexec,nosuid,nodev'],input='',text=True,capture_output=True,timeout=75)
     except subprocess.TimeoutExpired:raise OperationError('mount_timeout','建立目录挂载超时，请检查 SSH 文件通道后重试。')
-    if completed.returncode:raise OperationError('mount_failed','目录挂载失败：'+(completed.stderr or completed.stdout or '')[-800:])
-    if not os.path.ismount(str(target)):raise OperationError('mount_failed','目标未成为实际挂载点。')
+    if completed.returncode:
+        detail=(completed.stderr or completed.stdout or '').casefold()
+        for terms,hint in (
+            (('could not connect','connection refused','connection reset','connection timed out'),
+             '服务器连接本机文件服务失败，请检查 SafeCode 是否运行及 SSH 文件通道是否连通。'),
+            (('authorization failed','authentication failed','401 unauthorized'),
+             '本机文件服务未接受挂载凭据，请在 SafeCode 重新保存目录挂载。'),
+            (('no space left on device',),'服务器磁盘空间不足，请清理空间后重试挂载。'),
+            (('fuse','unknown filesystem type'),
+             '服务器的 FUSE 或 WebDAV 挂载组件未能启动，请检查目录挂载组件后重试。'),
+        ):
+            if any(term in detail for term in terms):
+                raise OperationError('mount_failed',hint)
+        raise OperationError('mount_failed','服务器的目录挂载命令执行失败，请检查 WebDAV 挂载组件和目标目录后重试。')
+    if not os.path.ismount(str(target)):
+        raise OperationError('mount_failed','服务器未建立实际挂载点，请检查 WebDAV 挂载组件后重试。')
+
+def check_mount_channel(port,path,user,password):
+    connection=HTTPConnection('127.0.0.1',port,timeout=5)
+    try:
+        credential=base64.b64encode((user+':'+password).encode('ascii')).decode('ascii')
+        connection.request('OPTIONS',path,headers={'Authorization':'Basic '+credential})
+        response=connection.getresponse()
+        if response.status==401:
+            raise OperationError('mount_failed','本机文件服务未接受挂载凭据，请在 SafeCode 重新保存目录挂载。')
+        if response.status==403:
+            raise OperationError('mount_target_invalid','本机文件服务无法访问所选目录，请检查目录权限后重试。')
+        if response.status!=200 or '1' not in (v.strip() for v in response.getheader('DAV','').split(',')):
+            raise OperationError('mount_failed','SSH 文件通道未返回有效的 WebDAV 响应，请重新连接服务器后重试。')
+    except (OSError,HTTPException):
+        raise OperationError('mount_failed','SSH 文件通道已监听，但无法连接本机文件服务，请检查 SafeCode 是否仍在运行。') from None
+    finally:
+        connection.close()
 
 def link_mount_alias(alias,target):
     try:user_files('alias',str(Path(alias).relative_to(home())),destination=str(target))
@@ -2419,7 +2582,11 @@ def apply_mounts(options,recover=False):
     if not 1<=len(mappings)<=12:raise OperationError('invalid_argument','请选择 1–12 组目录。')
     REDACTIONS.append(password)
     listeners=run(['ss','-H','-lnt','sport = :'+str(port)]).stdout
-    if '127.0.0.1:'+str(port) not in listeners or any(x in listeners for x in ['0.0.0.0:'+str(port),'*:'+str(port),'[::]:'+str(port)]):raise OperationError('mount_failed','反向文件端口未限定为回环地址，请检查 sshd 的 GatewayPorts 设置。')
+    endpoints=set(listeners.split())
+    if any(address+':'+str(port) in endpoints for address in ('0.0.0.0','*','[::]','::')):
+        raise OperationError('mount_failed','反向文件端口未限定为回环地址，请检查 sshd 的 GatewayPorts 设置。')
+    if '127.0.0.1:'+str(port) not in endpoints:
+        raise OperationError('mount_failed','服务器上的 SSH 反向文件端口尚未监听，请重新连接服务器后重试挂载。')
     aliases=[]
     previous_record=STATE/('mount-'+client+'.json')
     previous=json.loads(previous_record.read_text()) if previous_record.exists() else {}
@@ -2445,6 +2612,8 @@ def apply_mounts(options,recover=False):
         raise OperationError('mount_target_invalid','挂载记录已丢失，但目录仍处于挂载状态。请先核对现有挂载。')
     urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
     if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
+    for i in range(len(targets)):
+        check_mount_channel(port,f'/m{i}/',user,password)
     # 先完成不会破坏旧挂载的目录、配置和 FUSE 检查，再卸载旧挂载。
     try:
         managed=Path('/mnt/safe-code');secure_root_directory(managed,0o755);managed=managed/a['username'];secure_root_directory(managed,0o755);managed=managed/client;secure_root_directory(managed,0o755)
@@ -2494,7 +2663,7 @@ def apply_mounts(options,recover=False):
             except Exception as restore_error:log('恢复原目录挂载未完成：'+str(restore_error))
         if cleanup_error is not None:
             code=error.code if isinstance(error,OperationError) else 'mount_failed'
-            raise OperationError(code,str(error)+'\n清理未完成：'+str(cleanup_error)) from error
+            raise OperationError(code,deployment_error_text(error)+'\n清理未完成。'+deployment_error_text(cleanup_error)) from error
         raise
 
 def start_job(request):

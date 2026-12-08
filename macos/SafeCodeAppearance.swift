@@ -64,7 +64,7 @@ enum GatewayStyle {
 }
 
 final class GatewayButton: NSButton {
-    enum Kind { case standard, primary, quota, tab, segment, link, dangerLink }
+    enum Kind { case standard, primary, icon, tab, segment, link, dangerLink }
     private let kind: Kind
     private var hover = false
     private var tracking: NSTrackingArea?
@@ -84,13 +84,14 @@ final class GatewayButton: NSButton {
     required init?(coder: NSCoder) { fatalError("Use init(_:kind:target:action:)") }
 
     private var isLink: Bool { kind == .link || kind == .dangerLink }
-    private var textSize: CGFloat { isLink || kind == .quota || kind == .segment ? SafeCodeType.small : SafeCodeType.medium }
+    private var textSize: CGFloat { isLink || kind == .segment ? SafeCodeType.small : SafeCodeType.medium }
     private var padding: CGFloat { isLink || kind == .tab ? 6 : 12 }
     private var textFont: NSFont {
         .systemFont(ofSize: textSize, weight: isLink || (kind == .tab && state == .on) ? .semibold : .medium)
     }
 
     override var intrinsicContentSize: NSSize {
+        if kind == .icon { return NSSize(width: 26, height: 26) }
         let width = (title as NSString).size(withAttributes: [.font: textFont]).width
         return NSSize(width: ceil(width) + padding*2 + (image == nil ? 0 : 21), height: isLink || kind == .segment ? 26 : 34)
     }
@@ -118,7 +119,7 @@ final class GatewayButton: NSButton {
         let primary = kind == .primary
         let selected = (kind == .tab || kind == .segment) && state == .on
         let opacity: CGFloat = isEnabled ? 1 : 0.55
-        if kind == .segment {
+        if kind == .segment || kind == .icon {
             if selected || hover {
                 let path = NSBezierPath(roundedRect:bounds.insetBy(dx:0.5,dy:0.5),xRadius:6,yRadius:6)
                 (selected ? GatewayStyle.surface : GatewayStyle.wash).setFill()
@@ -129,7 +130,7 @@ final class GatewayButton: NSButton {
         } else if !isLink && kind != .tab {
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
             let fill = primary ? (hover ? GatewayStyle.color(0x1a503d) : GatewayStyle.accent)
-                : (hover || kind == .quota ? GatewayStyle.wash : GatewayStyle.surface)
+                : (hover ? GatewayStyle.wash : GatewayStyle.surface)
             fill.withAlphaComponent(opacity).setFill()
             path.fill()
             (primary ? fill : GatewayStyle.line).setStroke()
@@ -142,10 +143,8 @@ final class GatewayButton: NSButton {
             NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         }
         let textColor = primary ? NSColor.white : kind == .dangerLink ? GatewayStyle.danger
-            : isLink || selected ? GatewayStyle.accent : kind == .tab || kind == .segment || kind == .quota ? GatewayStyle.muted : GatewayStyle.ink
-        let shownTitle = kind == .quota && bounds.width+1 < intrinsicContentSize.width
-            ? title.replacingOccurrences(of: "剩余", with: "") : title
-        let text = NSAttributedString(string: shownTitle, attributes: [.foregroundColor: textColor.withAlphaComponent(opacity), .font: textFont])
+            : isLink || selected ? GatewayStyle.accent : kind == .tab || kind == .segment || kind == .icon ? GatewayStyle.muted : GatewayStyle.ink
+        let text = NSAttributedString(string: title, attributes: [.foregroundColor: textColor.withAlphaComponent(opacity), .font: textFont])
         let size = text.size()
         let iconWidth: CGFloat = image == nil ? 0 : 21
         let x = max(1, floor((bounds.width-size.width-iconWidth)/2))
@@ -153,8 +152,9 @@ final class GatewayButton: NSButton {
         if let image {
             let config = NSImage.SymbolConfiguration(pointSize: SafeCodeType.small, weight: .medium)
             let tint = NSImage.SymbolConfiguration(paletteColors: [textColor.withAlphaComponent(opacity)])
+            let iconX = kind == .icon ? (bounds.width-14)/2 : x+size.width+7
             image.withSymbolConfiguration(config.applying(tint))?.draw(
-                in: NSRect(x: x+size.width+7, y: (bounds.height-14)/2, width: 14, height: 14))
+                in: NSRect(x: iconX, y: (bounds.height-14)/2, width: 14, height: 14))
         }
     }
 }

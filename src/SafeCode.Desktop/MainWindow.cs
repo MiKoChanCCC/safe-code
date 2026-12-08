@@ -17,7 +17,6 @@ public sealed class MainWindow : Window
 {
     private readonly WebView2 browser = new();
     private readonly WindowsClients clients = new();
-    private readonly ClaudeLanguageAssist languageAssist = new();
     private readonly ClientServices services;
     private readonly ClientPreferences preferences;
     private DownloadedInstaller? downloadedUpdate;
@@ -138,10 +137,6 @@ public sealed class MainWindow : Window
         if(arguments.Length>=3&&arguments[0]=="--updates-acceptance"){dataDirectory=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SafeCode-Updates-Acceptance");LocalSecrets.DirectoryOverride=dataDirectory;}
         services=new ClientServices(dataDirectory);preferences=new ClientPreferences(dataDirectory);
         clients.ResizePreferences=new RdpResizePreferences(dataDirectory);
-        if (File.Exists(Path.Combine(dataDirectory,ClaudeDesktopLanguage.AssistMarker)))
-        {
-            try { languageAssist.SetEnabled(true); } catch (InvalidOperationException) { /* The language dialog reports missing assets. */ }
-        }
         if(CanReportDiagnostics)clients.DisplayOperationCompleted=error=>
         {
             var trace=services.BeginDiagnostic("desktop_display");
@@ -236,7 +231,7 @@ public sealed class MainWindow : Window
                 if(closingApproved)Close();
                 return;
             }
-            languageAssist.SetEnabled(false);claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
+            claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
         };
     }
     private async void LoadMainPage(object sender, RoutedEventArgs e)
@@ -668,7 +663,9 @@ public sealed class MainWindow : Window
                 return await AuthorizeKeyDeviceAsync(lifetime.Token);
             case "desktopKey.refreshModels": return await KeyAccess.RefreshModelsAsync(lifetime.Token);
             case "desktopKey.balance": return await KeyAccess.ReadBalanceAsync(lifetime.Token);
-            case "desktopKey.dashboardBalance": return await KeyAccess.DashboardBalanceAsync(lifetime.Token);
+            case "desktopKey.dashboardBalance":
+                return await KeyAccess.DashboardBalanceAsync(lifetime.Token,
+                    args.TryGetProperty("refreshSubscription",out var refreshSubscription) && refreshSubscription.ValueKind==JsonValueKind.True);
             case "desktopKey.clearUsageRows": return await KeyAccess.ClearDashboardRowsAsync(Read("snapshotId"),lifetime.Token);
             case "desktopKey.cancelDevice":
                 pendingKeyDevice=null;
@@ -725,9 +722,11 @@ public sealed class MainWindow : Window
                 if(deploying)throw new InvalidOperationException("请等待当前操作完成。");
                 return await RequireGatewaySession().EnablePublicGatewayAsync(lifetime.Token);
             case "window.gateway.open":
-                var gatewaySession=RequireGatewaySession();
-                await gatewaySession.RequirePublicGatewayAsync(lifetime.Token);
-                    if(exitInProgress||installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession()))
+                bool fromApiAccess = args.TryGetProperty("fromApiAccess", out var apiGateway) && apiGateway.ValueKind == JsonValueKind.True;
+                var gatewaySession = RequireGatewaySession(fromApiAccess);
+                if (fromApiAccess) await KeyAccess.RequireManagementGatewayAsync(gatewaySession, lifetime.Token);
+                else await gatewaySession.RequirePublicGatewayAsync(lifetime.Token);
+                if(exitInProgress||installingUpdate||!ReferenceEquals(gatewaySession,RequireGatewaySession(fromApiAccess)))
                     throw new InvalidOperationException("SSH 会话已变更，请重新打开网关管理。");
                 if(gatewayWindow!=null){gatewayWindow.Activate();return true;}
                 var gateway=new GatewayWindow(browser.CoreWebView2.Environment, options=>
@@ -746,12 +745,8 @@ public sealed class MainWindow : Window
                 gateway.Closed+=(_,_)=>gatewayWindow=null;
                 gateway.Show();
                 return true;
-            case "claudeDesktop.language":
-                var languageAction = Read("action","status");
-                if (languageAction == "assist-on") languageAssist.LoadLabels();
-                var language = await WindowsClaudeDesktop.LanguageAsync(KeyAccess,dataDirectory,languageAction,lifetime.Token);
-                languageAssist.SetEnabled(language.AssistEnabled);
-                return language;
+            case "claudeDesktop.language": return await WindowsClaudeDesktop.LanguageAsync(
+                KeyAccess,dataDirectory,Read("action","status"),lifetime.Token);
             case "claudeDesktop.reopen": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,true,lifetime.Token);
             case "claudeDesktop.open": return await WindowsClaudeDesktop.OpenAsync(KeyAccess,false,lifetime.Token);
             case "codex.open": return WindowsClients.OpenCodex();
@@ -858,7 +853,7 @@ public sealed class MainWindow : Window
             case "connection.cancel": connecting?.Cancel();pendingHostTrust=null;return true;
             case "connection.disconnect":
                 if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
-                    (session?.HasMounts == true || hostControl?.Enabled == true || claudeBridge?.Running == true))
+                    (session?.HasMounts == true || WorkspaceHostControlEnabled || claudeBridge?.Running == true))
                     throw new InvalidOperationException("请先停用本机控制和正在运行的本机通道，并安全卸载目录，再切换服务器。");
                 if(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
@@ -868,7 +863,7 @@ public sealed class MainWindow : Window
                     if(session is {HasMounts:true} mounted)await mounted.UnmountAsync(lifetime.Token);
                     if(claudeBridge?.Running==true)await claudeBridge.StopAsync(lifetime.Token,suspend:true);
                     if(keyAccess?.ReusesHostControl==true)await keyAccess.StopAsync();
-                    if(hostControl?.Enabled==true)await hostControl.DisableAsync(lifetime.Token);
+                    if(WorkspaceHostControlEnabled)await hostControl!.DisableAsync(lifetime.Token);
                     gatewayWindow?.Close();
                     clients.CloseServerClients();
                     if(session is {} disconnected)await Task.Run(disconnected.Dispose);
@@ -883,7 +878,7 @@ public sealed class MainWindow : Window
                 string noticePath=Path.Combine(dataDirectory,"notice-accepted-v2");bool noticeAccepted=File.Exists(noticePath)||services.NoticeWasConfirmed;if(noticeAccepted&&!File.Exists(noticePath))File.WriteAllText(noticePath,DateTimeOffset.UtcNow.ToString("O"));return new{accepted=noticeAccepted};
             case "notice.accept": File.WriteAllText(Path.Combine(dataDirectory,"notice-accepted-v2"),DateTimeOffset.UtcNow.ToString("O"));return true;
             case "connect":
-                if(session?.HasMounts==true||hostControl?.Enabled==true||claudeBridge?.Running==true)throw new InvalidOperationException("正在保护挂载目录或本机控制通道，请先停用并安全卸载再更换连接。");
+                if(deploying||maintenanceOperations>0||session?.HasMounts==true||WorkspaceHostControlEnabled||claudeBridge?.Running==true)throw new InvalidOperationException("请先完成任务、停用本机控制，并安全卸载目录，再更换连接。");
                 if(connectionPending)throw new InvalidOperationException("连接正在处理中，请稍候。");
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
@@ -1051,8 +1046,9 @@ public sealed class MainWindow : Window
             while(logQueue.Count>1000)logQueue.Dequeue();
         }
     }
-    private SshSession RequireGatewaySession() => !connectionPending && session?.Server != null
-        ? session : throw new InvalidOperationException("请先连接服务器。");
+    private bool WorkspaceHostControlEnabled => keyDeviceTunnel == null && hostControl?.Enabled == true;
+    private SshSession RequireGatewaySession(bool fromApiAccess = false) => !connectionPending && session?.Server != null
+        ? session : throw new InvalidOperationException(fromApiAccess ? DesktopKeyAccess.ManagementLoginRequired : "请先连接服务器。");
     private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new SshSessionUnavailableException("SSH 连接已断开，请重新连接。");
     private async Task RespondAsync(string id, object? result, string? error)
     {

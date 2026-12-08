@@ -1,6 +1,7 @@
 """Standalone TLS Messages API for the SafeCode desktop bridge, independent of SSH leases."""
 import argparse
 import base64
+from contextlib import nullcontext
 import errno
 import fcntl
 import hashlib
@@ -26,7 +27,7 @@ import uuid
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from claude_usage import read_subscription
+from claude_usage import PLUGIN_SOURCE, PluginUsageUnavailable, plugin_subscription
 from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
 from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
                              DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
@@ -37,12 +38,13 @@ from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, Di
                                installed_directory, is_remote_issue)
 from pricing import usage_price
 from prompt_review import PromptBlocked, PromptReviewer
-from realtime_usage import RealtimeUsage, USAGE_FIELDS
+from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 94
+GATEWAY_REVISION = 104
+REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -142,9 +144,7 @@ class PublicManager(Manager):
             metered_tokens += added
             for field, count in observed.items():
                 covered[field] += count
-        remainder = {field: max(0, summary.get(field, 0) - covered[field]) for field in covered}
-        remainder['one_hour_cache_writes'] = min(remainder['one_hour_cache_writes'], remainder['cache_creation_input_tokens'])
-        return remainder, metered_tokens
+        return unmetered_usage(summary, covered), metered_tokens
 
 
 class AdminServer(socketserver.ThreadingUnixStreamServer):
@@ -249,6 +249,10 @@ class PublicHandler(Handler):
             balance = self.server.registry.balance(self.digest)
             if balance is None:
                 return self.device_error(401, '请提供有效的 SafeCode Key。')
+            if self.headers.get('X-SafeCode-Refresh-Subscription') == '1':
+                balance['subscription'] = self.server.refresh_subscription(minimum_interval=15)
+            else:
+                balance['subscription'] = self.server.subscription
             return self.reply(200, balance)
         if self.path.partition('?')[0] == '/v1/cloudcli/models':
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
@@ -459,7 +463,7 @@ class PublicHandler(Handler):
         # Older gateways reject these paths before dispatch instead of running a manual turn in Auto.
         path, separator, query = self.path.partition('?')
         mode = path.removeprefix('/v1/cloudcli/messages/')
-        self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode == 'native') else None
+        self.desktop_permission = mode if path.startswith('/v1/cloudcli/messages/') and (mode in DESKTOP_PERMISSION_MODES or mode in ('native','cowork')) else None
         if self.desktop_permission is not None:
             self.path = MESSAGES_PATH + separator + query
         elif path in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
@@ -769,6 +773,8 @@ class PublicServer(ThreadingHTTPServer):
         self.accounts = {}
         self.lock = threading.Lock()
         self.usage_lock = threading.Lock()
+        self.reply_subscription_done = None
+        self.last_subscription_check = float('-inf')
         self.subscription = {'state': 'unavailable', 'windows': {}}
         self.subscription_path = root/'subscription-snapshot.json'
         try:
@@ -863,7 +869,8 @@ class PublicServer(ThreadingHTTPServer):
                 m = PublicManager(folder, config, review_prompt=self.review_prompt,
                                   require_cloudcli=config.get('desktop_backend') != 'faithful')
                 m.answer_translator = self.review_prompt.answer_translator
-                m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
+                m.question_translator = self.review_prompt.question_translator
+                m.account_footer = lambda model, usage, meter: self.account_footer(digest, model, usage, meter)
                 def attach_usage(meter):
                     meters = getattr(m.accounting, 'live_usage', None)
                     if meters is not None and meter not in meters:
@@ -905,7 +912,8 @@ class PublicServer(ThreadingHTTPServer):
 
     @staticmethod
     def subscription_snapshot(sample):
-        if not isinstance(sample, dict) or type(sample.get('sampled_at')) is not int or not isinstance(sample.get('windows'), dict):
+        if (not isinstance(sample, dict) or sample.get('source') != PLUGIN_SOURCE
+                or type(sample.get('sampled_at')) is not int or not isinstance(sample.get('windows'), dict)):
             raise ValueError('无效的额度快照。')
         windows = {}
         for key in ('five_hour', 'seven_day'):
@@ -920,45 +928,109 @@ class PublicServer(ThreadingHTTPServer):
                 windows[key]['resets_at'] = window['resets_at']
         if not windows:
             raise ValueError('额度快照缺少有效窗口。')
-        return {'state': 'available', 'windows': windows, 'sampled_at': sample['sampled_at']}
+        return {'state': 'available', 'source': PLUGIN_SOURCE, 'windows': windows, 'sampled_at': sample['sampled_at']}
 
     def remember_subscription(self, sample):
         value = self.subscription_snapshot(sample)
-        if value['sampled_at'] >= self.subscription.get('sampled_at', 0):
-            atomic_write(self.subscription_path, json.dumps(value))
-            self.subscription = value
+        previous = self.subscription
+        if value['sampled_at'] < previous.get('sampled_at', 0):
+            return previous
+        if any(previous.get(key) != value.get(key) for key in ('source', 'windows', 'sampled_at')) or not self.subscription_path.is_file():
+            try:
+                atomic_write(self.subscription_path, json.dumps(value))
+            except OSError:
+                logging.getLogger(__name__).warning('Claude Usage 额度快照暂时无法写入磁盘。')
+        self.subscription = value
+        return value
+
+    def cloudcli_management_backend(self):
+        with self.lock:
+            if self.catalog_backend is None:
+                folder = self.root/'model-catalog'
+                folder.mkdir(mode=0o700, exist_ok=True)
+                self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
+            return self.catalog_backend
+
+    def refresh_subscription(self, *, minimum_interval=0):
+        if not self.usage_lock.acquire(blocking=False):
+            return {**self.subscription, 'state': 'loading'}
+        try:
+            now = time.monotonic()
+            if minimum_interval and now - self.last_subscription_check < minimum_interval:
+                return self.subscription
+            self.last_subscription_check = now
+            try:
+                if not (self.config['cloudcli'] or {}).get('desktopQuestions'):
+                    raise PluginUsageUnavailable('claude_usage_web_authorization',
+                                                 '请在网关设置中授权 CloudCLI 网页账户，再查询 Claude 用量。')
+                sample = plugin_subscription(self.cloudcli_management_backend().web_request)
+            except PluginUsageUnavailable as error:
+                previous = self.subscription if self.subscription.get('source') == PLUGIN_SOURCE and error.keep_previous else {}
+                self.subscription = {**previous, 'state': 'stale' if previous.get('windows') else 'unavailable',
+                                     'windows': previous.get('windows', {}), 'reason': str(error), 'code': error.code}
+            else:
+                saved = self.remember_subscription(sample)
+                if sample['state'] == 'stale':
+                    self.subscription = {**saved, 'state': 'stale', 'reason': sample['reason']}
+            return self.subscription
+        finally:
+            self.usage_lock.release()
+
+    def refresh_reply_subscription(self, done):
+        try:
+            self.refresh_subscription()
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger(__name__).warning('对话完成后的 Claude 用量查询未能保存。')
+        finally:
+            done.set()
+
+    def subscription_after_reply(self):
+        if not (self.config['cloudcli'] or {}).get('desktopQuestions'):
+            return self.subscription
+        with self.lock:
+            done = self.reply_subscription_done
+            if done is None or done.is_set():
+                done = self.reply_subscription_done = threading.Event()
+                worker = threading.Thread(target=self.refresh_reply_subscription, args=(done,), daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    done.set()
+        done.wait(REPLY_SUBSCRIPTION_WAIT)
         return self.subscription
 
-    def account_footer(self, digest, model, usage):
+    def account_footer(self, digest, model, usage, meter=None):
+        sample = self.subscription_after_reply()
         # The response is saved for replay before the handler posts the charge.
-        # Include this turn once, using the same prices as the ledger.
+        # Subtract only the part of this turn that the live meter has not billed.
         amount = '暂不可用'
         try:
-            balance = self.registry.balance(digest)
-            if balance is not None:
-                remaining = balance['remaining_nanos']
-                if remaining is None:
-                    amount = '不限额'
-                else:
-                    cost, _ = usage_price(model, usage)
-                    nanos = max(0, remaining - cost)
-                    amount = '< $0.0001' if 0 < nanos < 100_000 else f'${nanos / 1_000_000_000:.4f}'
+            with meter.lock if meter is not None else nullcontext():
+                balance = self.registry.balance(digest)
+                if balance is not None:
+                    remaining = balance['remaining_nanos']
+                    if remaining is None:
+                        amount = '不限额'
+                    else:
+                        unpaid = unmetered_usage(usage, meter.covered_usage()) if meter is not None else usage
+                        cost, _ = usage_price(model, unpaid)
+                        nanos = max(0, remaining - cost)
+                        amount = '< $0.0001' if 0 < nanos < 100_000 else f'${nanos / 1_000_000_000:.4f}'
         except sqlite3.Error:
             pass
 
-        sample = self.subscription
         windows = sample['windows']
         values = []
-        for key, label in (('five_hour', '5 小时'), ('seven_day', '7 天')):
+        for key, label in (('five_hour', '5 h'), ('seven_day', '7 d')):
             window = windows.get(key, {})
             used = window.get('used')
             reset = window.get('resets_at')
             if type(used) in (int, float) and 0 <= used <= 100 and (not reset or reset > time.time()):
-                values.append(f'{label}剩余 {int(100 - used + 0.5)}%')
+                values.append(f'{label} {int(100 - used + 0.5)}%')
             else:
-                values.append(f'{label}暂无记录')
+                values.append(f'{label} 暂无记录')
         quota = ' · '.join(values) if windows else '暂无记录'
-        return (f'Key 余额 {amount}', f'账户额度（上次查询） · {quota}')
+        return (f'Key 余额 {amount}', f'账户额度 · {quota}')
 
     def manage_bound_gateway(self, request, operation):
         target = request.get('gateway_target')
@@ -1070,40 +1142,20 @@ class PublicServer(ThreadingHTTPServer):
         if operation in ('model_catalog', 'project_catalog'):
             if self.config['cloudcli'] is None:
                 raise ValueError(CLOUDCLI_REQUIRED)
-            with self.lock:
-                if self.catalog_backend is None:
-                    folder = self.root/'model-catalog'
-                    folder.mkdir(mode=0o700, exist_ok=True)
-                    self.catalog_backend = CloudCliBackend(folder, self.config['cloudcli'])
+            backend = self.cloudcli_management_backend()
             if operation == 'project_catalog':
                 if not self.config['cloudcli'].get('desktopQuestions'):
                     raise ValueError('请先在网关中接入 CloudCLI 网页账户。')
                 try:
-                    return {'projects': self.catalog_backend.managed_projects()}
+                    return {'projects': backend.managed_projects()}
                 except CloudCliError as error:
                     raise ValueError(str(error)) from None
             try:
-                return {'models': self.catalog_backend.managed_models()}
+                return {'models': backend.managed_models()}
             except CloudCliError as error:
                 raise ValueError(str(error)) from None
-        if operation == 'remember_subscription':
-            with self.usage_lock:
-                return self.remember_subscription(request.get('sample'))
         if operation == 'refresh_subscription':
-            if not self.usage_lock.acquire(blocking=False):
-                return {'state': 'loading', 'windows': self.subscription['windows']}
-            try:
-                try:
-                    windows = read_subscription(timeout=6)
-                except (OSError, ValueError, AttributeError, TypeError):
-                    windows = {}
-                if windows:
-                    self.remember_subscription({'windows': windows, 'sampled_at': int(time.time())})
-                else:
-                    self.subscription = {**self.subscription, 'state': 'stale' if self.subscription['windows'] else 'unavailable'}
-                return self.subscription
-            finally:
-                self.usage_lock.release()
+            return self.refresh_subscription()
         if operation == 'set_concurrency':
             concurrency = request.get('concurrency')
             try:

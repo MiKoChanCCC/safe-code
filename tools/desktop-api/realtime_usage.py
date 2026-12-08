@@ -14,6 +14,12 @@ from pricing import TOKEN_FIELDS
 USAGE_FIELDS = (*TOKEN_FIELDS, 'one_hour_cache_writes')
 
 
+def unmetered_usage(summary, covered):
+    remainder = {field: max(0, summary.get(field, 0) - covered.get(field, 0)) for field in USAGE_FIELDS}
+    remainder['one_hour_cache_writes'] = min(remainder['one_hour_cache_writes'], remainder['cache_creation_input_tokens'])
+    return remainder
+
+
 class RealtimeUsage:
     def __init__(self, registry, key_id, home):
         self.registry = registry
@@ -129,8 +135,12 @@ class RealtimeUsage:
         with self.lock:
             return self.unlogged
 
+    def covered_usage(self):
+        # The caller holds the lock so the sample and the debited balance agree.
+        return {field: sum(counts[field] for counts in self.samples.values()) for field in USAGE_FIELDS}
+
     def take_settlement(self):
         with self.lock:
-            covered = {field: sum(counts[field] for counts in self.samples.values()) for field in USAGE_FIELDS}
+            covered = self.covered_usage()
             tokens, self.unlogged = self.unlogged, 0
             return tokens, covered

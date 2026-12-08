@@ -295,10 +295,30 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       localeSelection=Object.hasOwn(localePresets,settings?.localeRegion)?settings.localeRegion:'';
     }
     function lockWorkspace(locked){for(const id of ['deployment-panel','maintenance-panel'])$( '#'+id).inert=locked;$('#workspace-screen').classList.toggle('is-connecting',locked);$('#maintenance-mode').disabled=locked;}
+    const stopConnectionKey=$('#disable-key-mode');
+    function renderConnectionKeyAction(){
+      stopConnectionKey.hidden=$('#workspace-screen').dataset.phase!=='failed'||!keyState.configured;
+      stopConnectionKey.disabled=keyBusy;
+      stopConnectionKey.textContent=keyState.unbindPending?'重试停用 API Key 模式':'一键停用 API Key 模式';
+    }
     function connectionProgress(text,failed=false){
       const phase=failed?'failed':'connecting';
       if($('#workspace-screen').dataset.phase!==phase){setWorkspacePhase(phase);if(!$('#workspace-screen').hidden)resizeScreen('workspace');}
-      $('#connection-progress').hidden=false;$('#connection-progress').classList.toggle('failed',failed);$('#connection-progress-text').textContent=text;$('#cancel-connect').hidden=failed;$('#retry-connect').hidden=!failed;$('#edit-connection').hidden=!failed;if(failed){busy=false;renderTasks();const values=$$('.network-top strong');for(const value of values)value.textContent='—';$('#rating-state').textContent='未连接';$('#ip-location').textContent='等待连接服务器';$('#server-address').textContent='待确认';}}
+      $('#connection-progress').hidden=false;
+      $('#connection-progress').classList.toggle('failed',failed);
+      $('#connection-progress-text').textContent=text;
+      $('#cancel-connect').hidden=failed;
+      $('#retry-connect').hidden=!failed;
+      $('#edit-connection').hidden=!failed;
+      if(failed){
+        busy=false;renderTasks();
+        for(const value of $$('.network-top strong'))value.textContent='—';
+        $('#rating-state').textContent='未连接';
+        $('#ip-location').textContent='等待连接服务器';
+        $('#server-address').textContent='待确认';
+      }
+      renderConnectionKeyAction();
+    }
     function stopConnectionMonitors(){
       clearInterval(metricsTimer);clearInterval(resourceTimer);clearInterval(environmentTimer);
       clearTimeout(publicGatewayTimer);
@@ -412,6 +432,21 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#back').textContent=previousServer?'重新连接上一台服务器':'返回使用声明';$('#ip').focus();
     };
     $('#retry-connect').onclick=()=>{if(lastSettings)void connect(lastSettings);};
+    stopConnectionKey.onclick=async()=>{
+      if(stopConnectionKey.hidden||keyBusy)return;
+      clearTimeout(startupRetryTimer);
+      const attempt=connectionAttempt;
+      const controls=[$('#retry-connect'),$('#edit-connection'),$('#cancel-connect')];
+      for(const button of controls)button.disabled=true;
+      connectionProgress('正在停用 API Key 模式…',true);
+      try{
+        const result=await keyAction('disable');
+        if(attempt!==connectionAttempt)return;
+        if(result&&!result.configured)connectionProgress('已停用 API Key 模式。点击「重试」继续连接服务器。',true);
+        else connectionProgress(keyProgress.textContent,true);
+        $('#connection-progress-text').focus({preventScroll:true});
+      }finally{for(const button of controls)button.disabled=false;}
+    };
     let previousServer = null;
     let enteringServer = false;
     let connectedPort = 22;
@@ -1396,7 +1431,9 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     const keyEnable=$('#desktop-key-enable'), keyReplace=$('#desktop-key-replace'), keyResume=$('#desktop-key-resume');
     let keyReplacing=false, keyDeviceSetup=null;
     const apiScreen=$('#api-screen'), apiUsage=$('#api-usage-message'), apiTable=$('#api-model-table');
-    let apiModeWrite=Promise.resolve();
+    const apiSubscription=$('#api-subscription');
+    const apiManageGateway=$('#api-manage-gateway');
+    let apiModeWrite=Promise.resolve(), apiGatewayOpening=false;
     function rememberApiMode(enabled){
       apiModeWrite=apiModeWrite.then(()=>native('desktopKey.mode',{enabled})).catch(()=>{});
     }
@@ -1419,6 +1456,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#api-device').textContent=keyState.deviceAlias||'';
       $('#api-web-account-warning').hidden=!keyState.running||keyState.missingWebAccount!==true;
       $('#api-manage-key').textContent=keyState.running?'接入设置':'恢复接入';
+      apiManageGateway.disabled=!keyState.running||keyBusy||apiGatewayOpening;
+      apiManageGateway.textContent=apiGatewayOpening?'正在打开…':'管理网关';
       setLaunchAvailability('api-open-claude',!!keyState.running&&!keyBusy);
       $('#api-usage-refresh').disabled=!keyState.running||apiFetching;
       $('#api-usage-clear').disabled=!keyState.running||apiFetching||!usageSnapshot||apiTable.hidden;
@@ -1427,19 +1466,24 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     function resetApiUsage(message){
       apiRequest++;apiFetching=false;usageSnapshot=null;
       $('#api-balance').textContent=$('#api-spend').textContent='—';
+      apiSubscription.hidden=true;renderClaudeSubscription(apiSubscription,null);
       $('#api-models').replaceChildren();apiTable.hidden=true;
       apiUsage.hidden=false;apiUsage.textContent=message;
     }
-    async function refreshApiUsage(){
+    async function refreshApiUsage(refreshSubscription=false){
       if(apiScreen.hidden||!keyState.running||apiFetching)return;
       apiFetching=true;renderApi();
       const request=++apiRequest;
       try{
-        const data=await native('desktopKey.dashboardBalance');
+        const data=await native('desktopKey.dashboardBalance',{refreshSubscription});
         if(request!==apiRequest)return;
         usageSnapshot=data.snapshotId;
         $('#api-balance').textContent=data.remainingNanos===null?'不限额':money(data.remainingNanos);
         $('#api-spend').textContent=money(data.usedNanos);
+        renderClaudeSubscription(apiSubscription,data.subscription || {
+          state:'unavailable',reason:'请更新网关后查询订阅额度。'
+        },true);
+        apiSubscription.hidden=false;
         const rows=Array.isArray(data.models)?data.models:[];
         const elements=rows.map(model=>{
           const row=document.createElement('tr');
@@ -1471,7 +1515,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       }
       if(keyDialog.open)keyDialog.close();
       resetApiUsage(keyState.running?'正在查询用量…':'恢复接入后即可查看用量。');
-      renderApi();void refreshApiUsage();
+      renderApi();void refreshApiUsage(true);
     }
     function closeApiAccess(){
       rememberApiMode(false);
@@ -1479,7 +1523,14 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       showScreen(apiReturn==='workspace'&&connectionReady?'workspace':'login');
     }
     $('#api-server-mode').onclick=closeApiAccess;
-    $('#api-usage-refresh').onclick=refreshApiUsage;
+    apiManageGateway.onclick=async()=>{
+      if(apiManageGateway.disabled)return;
+      apiGatewayOpening=true;renderApi();
+      try{await native('window.gateway.open',{fromApiAccess:true},{ms:35000,message:'打开网关管理超时。'});}
+      catch(error){await showAppMessage(userErrorText(error),{title:'无法打开网关管理'});}
+      finally{apiGatewayOpening=false;renderApi();}
+    };
+    $('#api-usage-refresh').onclick=()=>refreshApiUsage(true);
     $('#api-usage-clear').onclick=async()=>{
       if(!usageSnapshot||apiFetching)return;
       const request=++apiRequest;
@@ -1503,41 +1554,31 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       const title = '客户端汉化';
       try {
         const state = await native('claudeDesktop.language', {action:'status'});
-        const assistance = async enable => {
-          const description = enable
-            ? 'SafeCode 运行时，会在 Claude Desktop 窗口中的英文导航和常用按钮旁显示中文标注。' + (isMac ? '请在系统「隐私与安全性 → 辅助功能」中允许 Safe Code。' : '')
-            : state.assistIssue || '关闭后，Claude Desktop 中的中文标注会消失。';
-          if (!await showAppMessage(description, {title, confirm:enable?'启用中文标注':'关闭中文标注',cancel:'取消'})) return;
-          const next = await native('claudeDesktop.language', {action:enable?'assist-on':'assist-off'});
-          if (next.assistEnabled !== enable) throw Error('中文标注设置未保存，请重试。');
-          await showAppMessage(enable ? '中文标注已启用。切回 Claude Desktop 查看，重开客户端后也会继续显示。' : '中文标注已关闭。', {title});
-        };
-        if (state.assistEnabled) { await assistance(false); return; }
-        if (state.assistAvailable && !state.managed) { await assistance(true); return; }
-        if (!state.managed && !state.menuAvailable && !state.catalogAvailable) {
-          await showAppMessage(state.unavailableReason || '当前 Claude Desktop 版本没有可用的简体中文资源。请确认已安装客户端，更新后再试。', {title});
+        if (!state.managed && !state.nativeAvailable && !state.catalogAvailable) {
+          await showAppMessage(state.unavailableReason || '此版本暂不支持简体中文界面。', {title});
           return;
         }
-        if (!state.managed && state.chineseMenus && !state.catalogAvailable) {
-          await showAppMessage('Claude Desktop 已在使用简体中文菜单。当前版本的 Code 页面使用独立的签名资源，部分内容仍会显示英文。', {title});
+        if (!state.managed && state.nativeSelected) {
+          await showAppMessage('Claude Desktop 已选择内置简体中文。', {title});
           return;
         }
         const scope = state.catalogAvailable
-          ? '将使用 GitHub 项目 javaht/claude-desktop-zh-cn 1.4.28 的词库翻译可匹配的界面文字。'
-          : '这个版本支持内置简体中文菜单和原生提示。Code 页面使用独立的签名资源，部分内容仍会显示英文。';
+          ? '将为支持外部词库的旧版 Claude Desktop 安装与当前版本匹配的简体中文译文。'
+          : '将把 Claude Desktop 的界面语言切换为内置简体中文。';
         const message = state.needsRecovery ? '上次汉化中断。请先恢复原语言，再重新安装。' : state.managed
-          ? (state.assistAvailable ? '以前的设置只涉及原生菜单，Code 主界面仍是英文。先恢复旧设置，随后可以启用本机中文标注。' : '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。')
+          ? '将恢复汉化前的语言。之后在 Claude Desktop 中另行更改过的设置会保留。' + (state.unavailableReason ? '\n\n' + state.unavailableReason : '')
           : scope;
         const confirmed = await showAppMessage(message + '\n\n请先完全退出 Claude Desktop，下次打开时生效。', {
-          title, confirm:state.managed ? '恢复原语言' : state.catalogAvailable ? '安装简体中文' : '启用中文菜单', cancel:'取消'
+          title, confirm:state.managed ? '恢复原语言' : state.catalogAvailable ? '安装简体中文' : '启用简体中文', cancel:'取消'
         });
         if (!confirmed) return;
         const updated = await native('claudeDesktop.language', {action:state.managed ? 'restore' : 'install'});
+        const applied = state.managed ? !updated.managed : updated.nativeSelected || updated.translated > 0;
+        if (!applied) throw Error('语言设置未完成，请重新打开「客户端汉化」检查状态。');
         const result = state.managed ? '本次汉化已撤销。'
           : updated.translated ? '已安装简体中文词库，匹配到 ' + updated.translated + ' 条界面文字。'
-          : updated.chineseMenus ? '已设置 Claude Desktop 原生菜单语言，Code 主界面另有语言设置。' : '当前版本没有匹配的界面译文。';
+          : '已选择 Claude Desktop 内置简体中文。';
         await showAppMessage(result + ' 下次打开 Claude Desktop 时生效。', {title});
-        if (state.assistAvailable && state.managed && !updated.managed) await assistance(true);
       } catch (error) {
         await showAppMessage(userErrorText(error), {title});
       } finally {
@@ -1794,6 +1835,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       setLaunchAvailability('desktop-key-open',keyState.running&&!keyBusy&&!keyReplacing);
       $('#desktop-key-close').disabled=keyBusy;
       renderDesktopAccess();
+      renderConnectionKeyAction();
       if(!apiScreen.hidden)renderApi();
     }
     async function keyAction(op,args={}){
@@ -1815,7 +1857,11 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
         if(op==='enable'&&keyState.running)keyReplacing=false;
         keyProgress.textContent=describeKey(op,args);
         if(op==='enable'&&keyState.running)showApiAccess();
-        if(op==='disable'&&!keyState.unbindPending&&!apiScreen.hidden){keyDialog.close();closeApiAccess();}
+        if(op==='disable'&&!keyState.configured){
+          if(apiScreen.hidden)rememberApiMode(false);
+          else{keyDialog.close();closeApiAccess();}
+        }
+        return result;
       }catch(error){
         keyProgress.textContent=userErrorText(error);
       }finally{keyBusy=false;renderKey();if(keyDialog.open)void readLegacyHistory();}
@@ -2130,37 +2176,8 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     };
     $('#socks-disable').onclick=()=>runSocksOperation('正在停用代理并恢复原出口…',()=>changeSocks('socks.disable',{}));
     // 验收入口仅在桌面启动参数指定了私密配置文件时由宿主调用。
-    if (window.__safeCodeAcceptance || window.__safeCodeLanguageAcceptance) {
-      window.safeCodeCheckLanguage=async enable=>{
-        await startupReady;
-        showScreen('api');
-        const state=()=>native('claudeDesktop.language',{action:'status'});
-        const initial=await state();
-        if(!initial.assistAvailable)throw Error('未识别到可标注的 Code 界面。');
-        if(initial.assistEnabled===enable)return {enabled:enable,alreadySet:true};
-        const confirm=$('#app-message-confirm'), body=$('#app-message-body');
-        const wait=async predicate=>{
-          for(let i=0;i<450;i++){if(predicate())return;await new Promise(r=>setTimeout(r,50));}
-          throw Error('等待客户端汉化确认窗口超时。');
-        };
-        languageButton.click();
-        await wait(()=>$('#app-message-dialog').open&&confirm.textContent===(enable?'启用中文标注':'关闭中文标注'));
-        const original=body.textContent;
-        confirm.click();
-        await wait(()=>$('#app-message-dialog').open&&body.textContent!==original);
-        const message=body.textContent;
-        confirm.click();
-        if((await state()).assistEnabled!==enable)throw Error(message);
-        return {enabled:enable,message};
-      };
-    }
     window.safeCodeRunAcceptance=async config=>{
       try{
-        if (window.__safeCodeAcceptance && typeof config.languageAssist==='boolean') {
-          const language=await window.safeCodeCheckLanguage(config.languageAssist);
-          if(config.languageAssist)await new Promise(r=>setTimeout(r,30000));
-          await native('acceptance.done',{success:true,language});return;
-        }
         await native('acceptance.capture',{tag:'notice'});if($('#accept').getBoundingClientRect().bottom>innerHeight||$('#exit').getBoundingClientRect().bottom>innerHeight)throw new Error('声明按钮超出窗口。');$('#username').value=config.username;$('#ip').value=config.host;originalShowScreen('login');await native('window.resize',{wide:false});await native('acceptance.capture',{tag:'login'});const connectBounds=$('#connect').getBoundingClientRect();const lowest=Math.max(connectBounds.bottom,advanced.getBoundingClientRect().bottom,$('#back').getBoundingClientRect().bottom);const loginLayout={buttonBottom:connectBounds.bottom,controlsBottom:lowest,viewportHeight:innerHeight,visible:lowest<=innerHeight};if(!loginLayout.visible)throw new Error('登录连接按钮超出窗口。');const restored=await native('login.load');const restoredLogin=restored?.host===config.host&&restored?.username===config.username&&restored?.password===config.password;let result=await connect(config);config.password='';
         if(!deploymentSettingsReady())throw new Error('部署验收需要先为该连接手动保存工作用户和本土化设置。');
         result=await native('deploy',{step:'ssh',username:'workspace'});applyServer(result);await metricsTask;

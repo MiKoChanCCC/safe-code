@@ -267,8 +267,22 @@ dialog::backdrop { background: #31313152; }
   .model-layout { flex-wrap: wrap; }
 }
 
-.gateway-quota { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; min-width: 0; min-height: 28px; font-size: var(--type-small); color: var(--muted); font-variant-numeric: tabular-nums; }
-.gateway-quota > span { white-space: nowrap; }
+.gateway-quota {
+  display: inline-flex; align-items: center; flex-wrap: wrap; max-width: 100%; margin-inline-start: auto;
+  min-height: 32px; padding-inline-end: 5px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--surface); color: var(--muted); font-size: var(--type-small); line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.gateway-quota > span { padding: 5px 10px; }
+.quota-heading { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.quota-window {
+  display: grid; grid-template-columns: 5em 5ch; align-items: baseline; gap: 2px 5px;
+  border-inline-start: 1px solid var(--line); white-space: nowrap;
+}
+.quota-timezone { display: block; margin-top: 2px; }
+.quota-timezone, .quota-reset { font-size: 11px; font-weight: 400; line-height: 14px; }
+.quota-reset { grid-column: 1 / -1; }
+.quota-note { flex: 1 1 140px; min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
 .gateway-quota strong{color:var(--accent)}
 .quota-refresh{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;min-height:0;background:transparent;border:0;color:inherit;border-radius:4px;cursor:pointer}
 .quota-refresh:disabled{opacity:.45;cursor:wait}

@@ -720,8 +720,9 @@ DESKTOP_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk')
 
 def desktop_permission_mode(data, selected=None):
     """Use a session selection or a versioned native signal, never client tool rules."""
-    if selected == 'native':
-        selected = None  # Desktop has no saved selection yet. The native request may supply it.
+    fallback = 'default' if selected == 'cowork' else None
+    if selected in ('native', 'cowork'):
+        selected = None
     safeguards = data.get('safeguards')
     contexts = [item.get('classifier_context') for item in safeguards
                 if isinstance(item, dict) and item.get('type') == 'dangerous_tool_use'] if isinstance(safeguards, list) else []
@@ -736,8 +737,8 @@ def desktop_permission_mode(data, selected=None):
             if selected is not None and wire is not None and selected != wire:
                 raise CloudCliError('本次请求与桌面会话的权限模式不一致，请确认当前模式后重试。', 409,
                                     route_reason='permission_mode_mismatch')
-            return selected or wire
-    return selected
+            return selected or wire or fallback
+    return selected or fallback
 
 
 SIDE_QUESTION_PREFIX = '<system-reminder>This is a side question from the user.'
@@ -1519,6 +1520,7 @@ class CloudCliApproval:
     plan: Optional[str] = None
     upstream_tool: Optional[str] = None
     form: Optional[CloudCliForm] = None
+    source_questions: Optional[list] = None
 
     @property
     def tool_name(self):
@@ -1600,6 +1602,61 @@ class CloudCliApproval:
             return None
         return cls(session, request_id, original, block)
 
+    def localize_questions(self, translate):
+        if self.tool_name != 'AskUserQuestion':
+            return
+        original = self.block['input']['questions']
+        displayed = copy.deepcopy(original)
+        fields = []
+        for item in displayed:
+            fields.extend((item, role) for role in ('question', 'header'))
+            for option in item['options']:
+                fields.extend((option, role) for role in ('label', 'description'))
+        translated = translate([(role, owner[role]) for owner, role in fields])
+        if not isinstance(translated, list) or len(translated) != len(fields):
+            return
+        for (owner, role), value in zip(fields, translated):
+            if not isinstance(value, str):
+                return
+            if value != owner[role] and role in ('question', 'label'):
+                value = value.strip()
+                if not value or not value.isprintable() or '", "' in value or '"="' in value:
+                    return
+            owner[role] = value
+        if displayed == original or len({item['question'] for item in displayed}) != len(displayed):
+            return
+        for source, item in zip(original, displayed):
+            labels = [option['label'] for option in item['options']]
+            if len(set(labels)) != len(labels):
+                return
+            if item['multiSelect'] and any(', ' in label for label in labels):
+                if labels != [option['label'] for option in source['options']]:
+                    return
+        block = {**self.block, 'input': {'questions': displayed}}
+        try:
+            size = len(json.dumps(block, ensure_ascii=False).encode())
+        except UnicodeError:
+            return
+        if size <= 24000:
+            self.source_questions = original
+            self.block = block
+
+    def source_answers(self, answers):
+        # Rendered text can identify a choice in Desktop, but only the CloudCLI
+        # labels and question keys are sent in its permission response.
+        original = {}
+        for source, item in zip(self.source_questions, self.block['input']['questions']):
+            options = {shown['label']: real['label'] for shown, real in zip(item['options'], source['options'])}
+            answer = answers[item['question']]
+            if answer in options:
+                answer = options[answer]
+            elif item['multiSelect']:
+                choices = answer.split(', ')
+                if all(choice in options for choice in choices):
+                    answer = ', '.join(options[choice] for choice in choices)
+            original[source['question']] = answer
+        return original
+
     def decision(self, result, *, note='', review=None):
         decision = {'type': 'chat.permission-response', 'requestId': self.request_id, 'allow': False}
         if note and (self.tool_name != 'AskUserQuestion' or result.get('is_error') is True):
@@ -1634,6 +1691,9 @@ class CloudCliApproval:
             if selected == '拒绝':
                 return {**decision, 'message': 'The user denied this tool request in Claude Desktop.'}
             raise CloudCliError('请为此次工具请求选择「允许一次」或「拒绝」。', 400)
+        if self.source_questions is not None:
+            answers = self.source_answers(answers)
+            questions = list(answers)
         updated = {**self.original, 'answers': answers}
         if note:
             # The native tool returns annotations alongside the choices, in question order.
@@ -1707,12 +1767,21 @@ SSH_TRANSPORT_ERROR = re.compile(
     r'|kex_exchange_identification: read: Connection reset by peer\b'
     r'|Connection (?:reset|closed) by [^\n]+ port \d+\b'
     r'|client_loop: send disconnect: Broken pipe\b)', re.M)
+ANSWER_FENCE = re.compile(r'[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)')
+TOOL_RESULT_MILESTONES = {
+    'Bash': '命令已返回结果',
+    'Edit': '文件修改操作已返回',
+    'MultiEdit': '文件修改操作已返回',
+    'NotebookEdit': '文件修改操作已返回',
+    'Write': '文件修改操作已返回',
+}
 
 
 class CloudCliProgress:
     """Send assistant text and native thinking, with brief summaries for remote activity."""
 
-    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None, *, translate_answer=None):
+    def __init__(self, stream, web_origin, native_tools=(), model=None, tool_approvals=False, device=None, *,
+                 translate_answer=None, translate_question=None):
         self.stream = stream
         self.web_origin = web_origin
         self.native_tools = native_tools
@@ -1744,9 +1813,13 @@ class CloudCliProgress:
         self.pending = ''
         self.sent = 0
         self.translate_answer = translate_answer
+        self.translate_question = translate_question
         self.answer_parts = []
+        self.answer_line = ''
+        self.answer_fence = None
         self.has_assistant_text = False
         self.notice_chars = {'activity': 0, 'action': 0, 'alert': 0}
+        self.milestones = set()
         self.last_todo_list = None
         self.thinking_chars = 0
         self.tools = {}
@@ -1754,7 +1827,6 @@ class CloudCliProgress:
         self.agent_labels = {}
         self.task_labels = {}
         self.task_page_shown = False
-        self.tool_failures = set()
         self.reported_results = set()
         self.announced_tools = set()
         self.previewed_results = set()
@@ -1770,7 +1842,6 @@ class CloudCliProgress:
         self.permissions = {}
         self.questions = {}
         self.unrecognized = set()
-        self.context_budget = None
         self.account_footer = None
         self.model = model
         self.reported_model = None
@@ -1783,19 +1854,51 @@ class CloudCliProgress:
         self.flush_answer()
         self.write_part(text, kind)
 
-    def write_answer(self, text):
+    def write_answer(self, text, *, complete=False):
+        if not text or self.output_closed:
+            return
         if self.translate_answer is None:
             self.write_part(text)
-        elif text and not self.output_closed:
-            self.answer_parts.append(text)
+            return
+        if complete or self.stream is None or not getattr(self.stream, 'send_events', True):
+            self.answer_parts.append(self.answer_line+text)
+            self.answer_line = ''
+            return
+
+        # A paragraph may span several deltas, including its blank separator.
+        lines = (self.answer_line + text).split('\n')
+        self.answer_line = lines.pop()
+        ready = 0
+        for line in lines:
+            self.answer_parts.append(line+'\n')
+            fence = ANSWER_FENCE.fullmatch(line.rstrip('\r'))
+            if fence:
+                marker, info = fence.groups()
+                if self.answer_fence is None:
+                    self.answer_fence = marker
+                elif marker.startswith(self.answer_fence) and not info.strip():
+                    self.answer_fence = None
+            if self.answer_fence is None and not line.strip():
+                ready = len(self.answer_parts)
+        if ready:
+            paragraphs = ''.join(self.answer_parts[:ready])
+            del self.answer_parts[:ready]
+            self.write_translated_answer(paragraphs)
 
     def flush_answer(self):
-        if not self.answer_parts:
+        if not (self.answer_parts or self.answer_line):
             return
-        text = ''.join(self.answer_parts)
+        text = ''.join(self.answer_parts)+self.answer_line
         self.answer_parts.clear()
+        self.answer_line = ''
+        self.answer_fence = None
+        self.write_translated_answer(text)
+
+    def write_translated_answer(self, text):
         if not self.output_closed:
-            self.write_part(self.translate_answer(text))
+            body = text.rstrip(' \t\r\n')
+            translated = self.translate_answer(body) if body else ''
+            self.write_part(translated+text[len(body):])
 
     def write_part(self, text, kind='text'):
         if not text or self.output_closed:
@@ -1858,6 +1961,12 @@ class CloudCliProgress:
             return
         self.notice_chars[bucket] += len(body)
         self.write(body+'\n\n', kind)
+
+    def milestone(self, title):
+        if self.stream is None or not getattr(self.stream, 'send_events', True) or title in self.milestones:
+            return
+        self.milestones.add(title)
+        self.write(f'\n\n> **SafeCode** · {title}\n\n')
 
     @staticmethod
     def fields(data, keys):
@@ -1961,6 +2070,8 @@ class CloudCliProgress:
         summary = event.get('summary')
         summary = summary.strip() if isinstance(summary, str) else ''
         has_new_summary = bool(summary and summary not in (description, self.task_labels[task]))
+        if status == 'completed':
+            self.milestone('后台任务已完成')
         if status == 'completed' and previous == 'running':
             detail = '任务 ID  '+self.preview(task, 100)
             if has_new_summary:
@@ -2021,20 +2132,6 @@ class CloudCliProgress:
             return
         self.activity_detail_bytes += cost
         self.notice(title, output)
-
-    def summarize_activity(self):
-        if not self.activity_reported:
-            return
-        summary = []
-        if self.tools:
-            summary.append(f'工具调用 {len(self.tools)} 次')
-        if self.tasks:
-            summary.append(f'后台任务 {len(self.tasks)} 项')
-        failed = len(self.tool_failures) + sum(status == 'failed' for status in self.tasks.values())
-        if failed:
-            summary.append(f'其中 {failed} 项操作未成功')
-        summary.append(self.open_session()+'查看过程详情')
-        self.notice(' · '.join(summary), alert=bool(failed))
 
     def track_device_command(self, identifier, data):
         command = data.get('command') if isinstance(data, dict) else None
@@ -2101,8 +2198,6 @@ class CloudCliProgress:
             elif retry and self.device_failure and not failed and output.strip():
                 self.device_failure = self.device_retry_reported = False
                 self.notice(f'{self.device_name} 的后续命令已返回结果')
-        if failed:
-            self.tool_failures.add(identifier)
         if identifier in self.reported_results:
             return
         self.reported_results.add(identifier)
@@ -2124,6 +2219,8 @@ class CloudCliProgress:
         else:
             detail = None if tool == 'Bash' else self.result_preview(output)
             self.activity_detail(f'`{tool}` {state}', detail, alert=failed)
+            if not failed and tool in TOOL_RESULT_MILESTONES:
+                self.milestone(TOOL_RESULT_MILESTONES[tool])
 
     def incomplete(self, message, status=502):
         if self.device_failure:
@@ -2164,12 +2261,12 @@ class CloudCliProgress:
                 '本地命令输出' if event.get('isLocalCommandStdout') else '上下文压缩')
             self.notice(title, value)
         elif self.pending.startswith(value):
-            self.write_answer(value[self.sent:])
+            self.write_answer(value[self.sent:], complete=True)
             self.pending = self.pending[len(value):]
             self.sent = max(0, self.sent-len(value))
             self.has_assistant_text |= bool(value.strip())
         else:
-            self.write_answer(value[self.sent:] if value.startswith(self.pending) else value)
+            self.write_answer(value[self.sent:] if value.startswith(self.pending) else value, complete=True)
             self.pending = ''
             self.sent = 0
             self.has_assistant_text |= bool(value.strip())
@@ -2243,9 +2340,7 @@ class CloudCliProgress:
             title = '已回到你编辑的位置，正在重新执行' if self.edit_anchor is not None else 'CloudCLI 调整了本轮上下文'
             self.notice(title, event.get('summary') or event.get('content'))
         elif kind == 'status':
-            if event.get('text') == 'token_budget':
-                self.context_budget = event.get('tokenBudget')
-            else:
+            if event.get('text') != 'token_budget':
                 self.notice('CloudCLI 状态', event.get('text') or event.get('content') or event.get('status'))
         elif isinstance(kind, str) and kind not in ('complete', 'session_created', 'stream_delta', 'stream_end'):
             if kind not in self.unrecognized:
@@ -2255,21 +2350,17 @@ class CloudCliProgress:
     def finish(self, usage=None):
         for data in self.deferred_questions:
             self.question(data, 'tool_use', action='可以在当前 Desktop 对话中回复。')
-        self.summarize_activity()
         if self.other_models:
             self.notice('CloudCLI 报告本轮使用了其他模型', '\n'.join(sorted(self.other_models)), alert=True)
-        if isinstance(self.context_budget, dict):
-            used, total = self.context_budget.get('used'), self.context_budget.get('total')
-            if type(used) is int and type(total) is int and used >= 0 and total > 0:
-                self.notice(f'上下文用量 {used:,} / {total:,} tokens')
         if self.permissions:
             self.notice('CloudCLI 已结束本轮，仍有请求未报告处理结果',
                         action=self.open_session()+'查看状态。')
         if not self.has_assistant_text and not self.sent:
             self.notice('CloudCLI 已完成本轮，未返回额外的助手文字', alert=True)
         if self.account_footer is not None and usage is not None:
-            for line in self.account_footer(self.reported_model or self.model, usage):
-                self.notice(line)
+            self.flush_answer()
+            lines = self.account_footer(self.reported_model or self.model, usage, self.live_usage)
+            self.write_part(''.join('\n\n> **SafeCode** · '+line for line in lines)+'\n\n')
         return self.take_content()
 
     def take_content(self):
@@ -2368,8 +2459,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
             if opened:
                 if progress.on_session:
                     progress.on_session(candidate)
-                if progress.stream is not None and getattr(progress.stream, 'send_events', True):
-                    progress.notice('已接收任务')
+                if not any(part['type'] == 'text' for part in progress.parts):
+                    progress.milestone('已接收任务')
         if kind == 'text' and event.get('role') == 'assistant' and not event.get('parentToolUseId'):
             content = event.get('content')
             if event.get('isApiErrorMessage') is True or event.get('is_api_error_message') is True:
@@ -2442,6 +2533,8 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
                 if progress.output_closed:
                     continue
                 with response.keepalive() if isinstance(response, CloudCliSocketEvents) else nullcontext():
+                    if progress.translate_question is not None:
+                        question.localize_questions(progress.translate_question)
                     yield question
                 continue
         progress.feed(event)
@@ -3016,6 +3109,12 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS request_operations (identity TEXT PRIMARY KEY, '
                        'operation TEXT NOT NULL, pending INTEGER NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS request_operations_pending ON request_operations(operation) WHERE pending=1')
+            db.execute('CREATE TABLE IF NOT EXISTS interrupted_continuations (scope TEXT PRIMARY KEY, '
+                       'request TEXT NOT NULL, session TEXT NOT NULL, '
+                       'history TEXT NOT NULL, fingerprint TEXT NOT NULL, dispatched INTEGER NOT NULL, ended INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS desktop_scope_aliases (scope TEXT PRIMARY KEY, original TEXT NOT NULL, '
+                       'retry_fingerprint TEXT NOT NULL)')
+            db.execute('CREATE INDEX IF NOT EXISTS desktop_scope_retries ON desktop_scope_aliases(retry_fingerprint)')
             # A receipt identifies an issued card. It never authorizes a tool decision.
             db.execute('CREATE TABLE IF NOT EXISTS question_receipts (scope TEXT PRIMARY KEY, history TEXT NOT NULL, '
                        'card TEXT NOT NULL, session TEXT NOT NULL, model TEXT NOT NULL, project TEXT NOT NULL, '
@@ -3551,14 +3650,16 @@ class CloudCliBackend:
 
     def desktop_followup_scopes(self, include_imported):
         with closing(sqlite3.connect(self.path)) as db:
-            rows = db.execute('SELECT scope FROM sessions LEFT JOIN imported_session_receipts USING(scope) '
-                              'WHERE scope GLOB ? AND (? OR imported_session_receipts.scope IS NULL) '
-                              'GROUP BY scope ORDER BY MAX(created) DESC LIMIT 512',
+            rows = db.execute('SELECT COALESCE(a.scope,s.scope) FROM sessions s '
+                              'LEFT JOIN imported_session_receipts i ON i.scope=s.scope '
+                              'LEFT JOIN desktop_scope_aliases a ON a.original=s.scope '
+                              'WHERE s.scope GLOB ? AND (? OR i.scope IS NULL) '
+                              'GROUP BY COALESCE(a.scope,s.scope) ORDER BY MAX(s.created) DESC LIMIT 512',
                               (self.identity+':*',include_imported)).fetchall()
         return [scope for (name,) in rows if re.fullmatch(r'[a-f0-9-]{36}', scope := name.rpartition(':')[2])]
 
     def desktop_followup_export(self, scope, include_imported):
-        namespace = self.identity+':'+scope
+        namespace = self.identity+':'+self.canonical_desktop_scope(scope)
         with closing(sqlite3.connect(self.path)) as db:
             states = db.execute('SELECT DISTINCT s.session,t.tip_anchor,t.updated,f.after FROM sessions s '
                                 'JOIN session_state t USING(scope,session) '
@@ -4724,6 +4825,7 @@ class CloudCliBackend:
         if namespace.rpartition(':')[2]:
             # A Desktop thread has one live tip. Keep old receipts for duplicate detection.
             db.execute('DELETE FROM sessions WHERE scope=? AND session<>?', (namespace, session))
+            db.execute('DELETE FROM interrupted_continuations WHERE scope=?', (namespace,))
         now = time.time()
         db.execute('DELETE FROM sessions WHERE scope=? AND (history=? OR session=?)', (namespace, previous_history, session))
         db.executemany('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?)',
@@ -4731,6 +4833,99 @@ class CloudCliBackend:
         if (project != self.config['projectPath'] or
                 workspace is not None and (self.device or 'projectWorkspaces' in (self.config['hostControl'] or {}))):
             db.execute('INSERT OR REPLACE INTO session_projects VALUES (?, ?, ?, ?)', (session, project, workspace, now))
+
+    def defer_interrupted_continuation(self, namespace, request, session, history, fingerprint, dispatched, ended):
+        # A provider outage can prevent verification while the response is failing.
+        # Keep the confirmed checkpoint and the original request's replay guard.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT OR REPLACE INTO interrupted_continuations SELECT ?,?,?,?,?,?,? '
+                       'WHERE EXISTS (SELECT 1 FROM sessions WHERE scope=? AND session=?) '
+                       'AND EXISTS (SELECT 1 FROM requests JOIN request_operations USING (identity) '
+                       'WHERE identity=? AND scope=? AND reply IS NULL AND pending=1)',
+                       (namespace, request, session, history, fingerprint, dispatched, ended,
+                        namespace, session, request, namespace))
+
+    def canonical_desktop_scope(self, scope):
+        if not scope:
+            return scope
+        with closing(sqlite3.connect(self.path)) as db:
+            alias = db.execute('SELECT original FROM desktop_scope_aliases WHERE scope=?',
+                               (self.identity+':'+scope,)).fetchone()
+        return alias[0].rpartition(':')[2] if alias else scope
+
+    def interrupted_retry_source(self, scope, messages, partial_history, data, context_1m):
+        # Desktop may assign a new UUID when it retries a failed send. Require
+        # the interrupted prompt at the tip of the copied history, not a shared
+        # project or an arbitrary earlier prefix.
+        namespace = self.identity+':'+scope
+        with closing(sqlite3.connect(self.path)) as db:
+            if db.execute('SELECT 1 FROM sessions WHERE scope=? UNION ALL SELECT 1 FROM requests WHERE scope=? '
+                          'UNION ALL SELECT 1 FROM desktop_web_history WHERE scope=? LIMIT 1',
+                          (namespace, namespace, scope)).fetchone():
+                return None
+            receipts = db.execute('SELECT c.scope,c.session,c.history FROM interrupted_continuations c '
+                                  'JOIN requests r ON r.identity=c.request AND r.scope=c.scope '
+                                  'JOIN request_operations o ON o.identity=r.identity '
+                                  'WHERE c.scope GLOB ? AND c.scope<>? AND r.reply IS NULL AND o.pending=1 '
+                                  'AND EXISTS (SELECT 1 FROM sessions s WHERE s.scope=c.scope AND s.session=c.session)',
+                                  (self.identity+':*', namespace)).fetchall()
+            if not receipts and not db.execute('SELECT 1 FROM desktop_scope_aliases WHERE scope GLOB ? LIMIT 1',
+                                               (self.identity+':*',)).fetchone():
+                return None
+            matches = []
+            if receipts:
+                tail = partial_history
+                if tail and tail[-1]['role']=='assistant':
+                    tail = tail[:-1]
+                continued = history_signature(tail, 'cloudcli') if tail and tail[-1]['role']=='user' else None
+                submitted = history_signature(messages, 'cloudcli')
+                if any(checkpoint==submitted for _,_,checkpoint in receipts):
+                    raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409,
+                                        route_reason='previous_unconfirmed')
+                matches = [(source, session) for source,session,checkpoint in receipts if checkpoint==continued]
+            fingerprint = desktop_retry_fingerprint(data, context_1m)
+            if not matches:
+                matches = db.execute('SELECT DISTINCT original,NULL FROM desktop_scope_aliases '
+                                     'WHERE scope GLOB ? AND retry_fingerprint=? LIMIT 2',
+                                     (self.identity+':*', fingerprint)).fetchall()
+            if len(matches)>1:
+                raise CloudCliHistoryMismatch('暂时无法唯一确认原 CloudCLI 会话，请从原桌面对话重试。', 409,
+                                              route_reason='session_unmatched')
+            return (*matches[0], fingerprint) if matches else None
+
+    @staticmethod
+    def bind_desktop_retry_scope(db, alias, namespace, fingerprint):
+        db.execute('INSERT OR IGNORE INTO desktop_scope_aliases SELECT ?,?,? '
+                   'WHERE NOT EXISTS (SELECT 1 FROM requests WHERE scope=?) '
+                   'AND NOT EXISTS (SELECT 1 FROM sessions WHERE scope=?)',
+                   (alias, namespace, fingerprint, alias, alias))
+        if db.execute('SELECT original FROM desktop_scope_aliases WHERE scope=?',(alias,)).fetchone() != (namespace,):
+            raise CloudCliHistoryMismatch('这条桌面对话已建立其他会话绑定，请刷新后重试。', 409,
+                                          route_reason='session_unmatched')
+
+    def verify_interrupted_continuation(self, db, namespace, session, history):
+        receipt = db.execute('SELECT c.history,c.fingerprint,c.dispatched,c.ended '
+                             'FROM interrupted_continuations c '
+                             'JOIN requests r ON r.identity=c.request AND r.scope=c.scope '
+                             'JOIN request_operations o ON o.identity=r.identity '
+                             'WHERE c.scope=? AND c.session=? AND o.pending=1 AND r.reply IS NULL',
+                             (namespace, session)).fetchone()
+        if receipt is None:
+            return False
+        checkpoint, fingerprint, dispatched, ended = receipt
+        if checkpoint not in history_prefixes(history):
+            return False
+        self.require_idle_branch_source(session)
+        if self.resolve_turn_anchor(session, fingerprint, dispatched, ended, timeout=5, wait_for_index=True) is None:
+            # Only an explicit missing-session response can authorize recovery
+            # into a new chat. A temporarily unreadable anchor is inconclusive.
+            try:
+                self.web_request('GET', '/api/providers/sessions/'+session)
+            except CloudCliSessionMissing as error:
+                raise CloudCliSessionMissing(str(error), error.status, route_reason='interrupted_source_missing') from error
+            raise CloudCliHistoryMismatch('暂时无法核实原 CloudCLI 会话的中断位置，请先在网页查看上一轮，再回到原会话重试。',
+                                          409, route_reason='previous_unconfirmed')
+        return True
 
     @staticmethod
     def confirmed_partial_history(db, namespace, partial_history):
@@ -4859,10 +5054,17 @@ class CloudCliBackend:
         return best, furthest
 
     def session_binding(self, db, namespace, prefix, position, compact_context, interrupted_prefixes=(),
-                        partial_history=None, legacy_prefix=None):
+                        partial_history=None, legacy_prefix=None, *, interrupted_session=None):
         fields = ('SELECT DISTINCT sessions.session, project, workspace, model, tip_anchor FROM sessions '
                   'LEFT JOIN session_projects USING (session) '
                   'LEFT JOIN session_state USING (scope, session) WHERE sessions.scope=?')
+        if interrupted_session is not None:
+            binding = db.execute(fields+' AND sessions.session=?', (namespace, interrupted_session)).fetchone()
+            if binding and partial_history and self.verify_interrupted_continuation(
+                    db, namespace, interrupted_session, partial_history):
+                return binding, None
+            raise CloudCliHistoryMismatch('原 CloudCLI 会话的中断记录已变化，请刷新原会话后重试。', 409,
+                                          route_reason='previous_unconfirmed')
         if position:
             for candidate in (prefix, *interrupted_prefixes, legacy_prefix):
                 if candidate is None:
@@ -4889,6 +5091,8 @@ class CloudCliBackend:
             if bindings:
                 if len(bindings) == 1:
                     binding = bindings[0]
+                    if partial_history and self.verify_interrupted_continuation(db, namespace, binding[0], partial_history):
+                        return binding, None
                     target = db.execute('SELECT anchor FROM edit_turns WHERE scope=? AND session=? AND prefix=? '
                                         'AND position=?', (namespace, binding[0], prefix, position)).fetchone()
                     anchor = target[0] if target else None
@@ -5273,7 +5477,7 @@ class CloudCliBackend:
     def resume_active(self, data, *, session_header=None, stream=None, context_1m=False, authorize=None, permission_mode=None, **_):
         if stream is None or not isinstance(data, dict):
             return None
-        scope = conversation_scope(data, session_header)
+        scope = self.canonical_desktop_scope(conversation_scope(data, session_header))
         if not scope:
             return None
         with self.active_lock:
@@ -5326,7 +5530,7 @@ class CloudCliBackend:
                      authorize=None, permission_mode=None):
         if not getattr(stream, 'desktop_turn_id', None) or not stream.send_events:
             return None
-        scope = conversation_scope(data, session_header)
+        scope = self.canonical_desktop_scope(conversation_scope(data, session_header))
         messages = data.get('messages')
         if (not scope or not isinstance(messages, list) or len(messages) < 2
                 or any(not isinstance(item, dict) or item.get('role') not in ('user', 'assistant', 'system')
@@ -5452,7 +5656,7 @@ class CloudCliBackend:
             yield
 
     def request_previous_stop(self, data, session_header):
-        scope = conversation_scope(data, session_header)
+        scope = self.canonical_desktop_scope(conversation_scope(data, session_header))
         messages = data.get('messages')
         if (not scope or not isinstance(messages, list) or not messages
                 or any(not isinstance(item, dict) or item.get('role') not in ('user', 'assistant', 'system')
@@ -5489,7 +5693,8 @@ class CloudCliBackend:
         messages = [m for m in original if m['role'] != 'system']
         if not messages or messages[-1]['role'] != 'user':
             raise CloudCliError('最后一条 CloudCLI 消息必须是用户任务。', 400)
-        scope = conversation_scope(data, session_header)
+        requested_scope = conversation_scope(data, session_header)
+        scope = self.canonical_desktop_scope(requested_scope)
         side = desktop_side_question(data)
         if side is not None:
             return self.side_answer(manager, data, messages, scope, *side, model, effort, stream)
@@ -5509,6 +5714,14 @@ class CloudCliBackend:
         if not messages or messages[-1]['role'] != 'user':
             raise CloudCliError('上一轮已停止，请发送新的任务。', 400)
         latest = blocks(messages[-1].get('content'))
+        retry_session = alias_fingerprint = None
+        if (scope and scope==requested_scope and self.config.get('desktopQuestions') and
+                not any(part.get('type')=='tool_result' for part in latest)):
+            retry = self.interrupted_retry_source(scope, messages, partial_history, data, context_1m)
+            if retry is not None:
+                source, retry_session, alias_fingerprint = retry
+                scope = source.rpartition(':')[2]
+                stopped_requests = ()
         namespace = self.identity+':'+scope
         skipped_card = skip_checkpoint = None
         if any(isinstance(part, dict) and part.get('type') == 'tool_result' for part in latest):
@@ -5566,7 +5779,9 @@ class CloudCliBackend:
             return self.local_reply(data['model'], 'OK')
         if (not attachments and len(original) == 1 and not scope
                 and not data.get('tools') and not data.get('system') and task == '.'):
-            raise CloudCliError('请为本轮 CloudCLI 任务输入文字。', 400)
+            # Older Desktop builds send an unscoped connectivity probe without
+            # the one-token limit. It must not start a CloudCLI turn.
+            return self.local_reply(data['model'], 'OK')
         if not attachments and len(messages) == 1 and not data.get('tools'):
             title_task = ''.join(SYSTEM_REMINDER.sub('', part) for part in texts).strip()
             title = cloudcli_title_response(title_task, data)
@@ -5699,7 +5914,12 @@ class CloudCliBackend:
                             raise CloudCliError('本轮已中断。请在原对话发送下一条消息。', 400)
                         raise CloudCliError('上一轮已提交，尚无已确认的结果。请先在 CloudCLI 核对执行状态。', 409,
                                             route_reason='previous_unconfirmed')
+                    if alias_fingerprint is not None:
+                        self.bind_desktop_retry_scope(db, self.identity+':'+requested_scope, namespace, alias_fingerprint)
                     return json.loads(prior[0])
+                if alias_fingerprint is not None and retry_session is None:
+                    raise CloudCliError('这条重试消息此前已提交，暂时无法恢复结果，请从原对话核对。', 409,
+                                        route_reason='previous_unconfirmed')
                 if desktop_mode == 'auto' and not web_account:
                     raise CloudCliError('此网关尚未配置 Auto 权限检查所需的 CloudCLI 网页授权。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
                 if desktop_mode in ('default', 'acceptEdits', 'dontAsk') and not web_account:
@@ -5745,17 +5965,19 @@ class CloudCliBackend:
                     if any(item.get('sessionId') == imported_id and item.get('background') is not True
                            for item in self.running_sessions() if isinstance(item, dict)):
                         raise CloudCliError('网页原会话正在执行，请等当前回复结束再发送。', 409)
-                may_restore = (imported is None and (portable or not raw) and manager.restore_desktop_history and position
-                            and not db.execute('SELECT 1 FROM requests JOIN request_operations USING(identity) '
-                                               'WHERE scope=? AND pending=1 LIMIT 1', (namespace,)).fetchone()
+                restore_allowed = (imported is None and (portable or not raw) and manager.restore_desktop_history and position
                             and not db.execute('SELECT 1 FROM question_receipts WHERE scope=?', (namespace,)).fetchone())
+                may_restore = (restore_allowed and retry_session is None
+                            and not db.execute('SELECT 1 FROM requests JOIN request_operations USING(identity) '
+                                               'WHERE scope=? AND pending=1 LIMIT 1', (namespace,)).fetchone())
 
                 if saved is None:
                     try:
                         followup_prefixes = self.desktop_followup_prefixes(db, namespace, messages[:-1])
                         saved, edit = self.session_binding(db, namespace, before, position, compact_context,
-                                                           (*interrupted_prefixes,*followup_prefixes), partial_history, legacy_prefix)
-                    except (CloudCliHistoryMismatch, CloudCliSessionMissing):
+                                                           (*interrupted_prefixes,*followup_prefixes), partial_history,
+                                                           legacy_prefix, interrupted_session=retry_session)
+                    except (CloudCliHistoryMismatch, CloudCliSessionMissing) as error:
                         if synced_import and position and portable:
                             saved, matched = self.portable_binding(scope, messages[:-1], bindings, imported_id)
                             if saved and saved[0] == imported_id:
@@ -5771,6 +5993,9 @@ class CloudCliBackend:
                             if visible_tip is None or not head or visible_tip != head[-1].get('content'):
                                 raise CloudCliHistoryMismatch('网页原会话已更新，请重新打开桌面端同步后继续。', 409)
                             saved = (imported_id, imported_path, '', None, None)
+                        elif (isinstance(error,CloudCliSessionMissing) and
+                              error.route_reason=='interrupted_source_missing' and restore_allowed):
+                            restore_from = 0
                         elif not may_restore:
                             raise
                         else:
@@ -5912,6 +6137,8 @@ class CloudCliBackend:
                     self.prepare_project(project, workspace)
                 # Commit before POST. A lost connection or process exit cannot
                 # cause an automatic second dispatch of this scoped task.
+                if alias_fingerprint is not None:
+                    self.bind_desktop_retry_scope(db, self.identity+':'+requested_scope, namespace, alias_fingerprint)
                 db.execute('DELETE FROM question_receipts WHERE scope=? OR created<?', (namespace, now-30*86400))
                 db.execute('INSERT INTO requests VALUES (?, ?, NULL, ?)', (identity, namespace, now))
                 if imported is not None:
@@ -5923,7 +6150,8 @@ class CloudCliBackend:
             progress = CloudCliProgress(stream, self.config.get('webOrigin'), native_tools, model,
                                         tool_approvals,
                                         None if existing_project else self.device,
-                                        translate_answer=manager.answer_translator() if manager.answer_translator else None)
+                                        translate_answer=manager.answer_translator() if manager.answer_translator else None,
+                                        translate_question=manager.question_translator() if manager.question_translator else None)
             progress.permission_mode = desktop_mode or ('auto' if existing_project or manager.default_cloudcli_auto else 'default')
             progress.account_footer = manager.account_footer
             progress.stop_requested = active_turn.stop_requested
@@ -5991,6 +6219,14 @@ class CloudCliBackend:
                         db.execute('DELETE FROM request_operations WHERE identity=?', (identity,))
                 elif not (isinstance(error, (CloudCliError, ConnectionAbortedError))
                           and self.save_interrupted_turn(messages, namespace, progress, before, project, workspace)):
+                    session = payload.get('sessionId')
+                    if (scope and session and progress.session in (None, session) and progress.edit_anchor is None
+                            and progress.forwarded_text and progress.dispatch_ms is not None
+                            and isinstance(error, (CloudCliError, ConnectionAbortedError))):
+                        self.defer_interrupted_continuation(
+                            namespace, identity, session, history_signature(messages, 'cloudcli'),
+                            hashlib.sha256(progress.forwarded_text.encode()).hexdigest(),
+                            progress.dispatch_ms, int(time.time()*1000))
                     self.invalidate_edit(namespace, payload.get('sessionId'), progress)
                 raise
 
@@ -6314,6 +6550,7 @@ class Manager:
         self.directory, self.config = Path(directory), config
         self.review_prompt = review_prompt
         self.answer_translator = None
+        self.question_translator = None
         settings = config['cloudcli'] if 'cloudcli' in config else load_cloudcli_config()
         if settings is not None:
             settings = cloudcli_config(settings)
