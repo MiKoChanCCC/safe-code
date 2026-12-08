@@ -42,9 +42,17 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var nextPage: GatewayButton!
     private var pagination: NSView!
     private static let keysPerPage = 15
+    private static let quotaTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
     private var toolbarButtons: [NSButton] = []
     private var reviewButton: NSButton!
     private var quotaButton: NSButton!
+    private let quotaResetLabel = GatewayStyle.label("", color: GatewayStyle.muted, size: SafeCodeType.small)
     private var snapshot: [String: Any] = [:]
     private var visibleRows: [[String: Any]] = []
     private var keyHistory: [String: Any]?
@@ -127,7 +135,12 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         header.setCustomSpacing(16, after: title)
         append(header, to: root)
         append(GatewayStyle.rule(), to: root)
-        let policies = row([reviewButton, slots, NSView(), quotaButton])
+        quotaResetLabel.isHidden = true
+        let quota = NSStackView(views: [quotaButton, quotaResetLabel])
+        quota.orientation = .vertical
+        quota.alignment = .trailing
+        quota.spacing = 3
+        let policies = row([reviewButton, slots, NSView(), quota])
         append(policies, to: root)
 
         let totals = NSView()
@@ -390,27 +403,31 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let reason = (value["reason"] as? String).map(userErrorText)
         let state = value["state"] as? String
         var details: [String] = []
-        if state == "stale", let sampled = (value["sampled_at"] as? NSNumber)?.doubleValue {
-            details.append("上次查询 " + formatQuotaDate(sampled))
+        if state == "stale", let sampled = (value["sampled_at"] as? NSNumber)?.doubleValue, sampled.isFinite {
+            details.append("上次查询 北京时间 " + Self.quotaTime.string(from: Date(timeIntervalSince1970: sampled)))
         }
+        var resetLabels: [String] = []
+        var hasResetTime = false
         let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
-            guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
-            let reset = (windows[name]?["resets_at"] as? NSNumber)?.doubleValue
-            if let reset, reset <= now { return nil }
+            guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue, used.isFinite else { return nil }
+            if let reset = (windows[name]?["resets_at"] as? NSNumber)?.doubleValue, reset.isFinite, reset != 0 {
+                guard reset > now else { return nil }
+                let at = Self.quotaTime.string(from: Date(timeIntervalSince1970: reset))
+                resetLabels.append(label + " " + at + " 重置")
+                hasResetTime = true
+            } else {
+                resetLabels.append(label + "暂无重置时间")
+            }
             let remaining = max(0, min(100, 100-used))
-            let amount = label + "剩余 " + Display.percent(remaining)
-            details.append(reset.map { amount + "，重置于 " + formatQuotaDate($0) } ?? amount)
-            return amount
+            return label + "剩余 " + Display.percent(remaining)
         }
         if let reason { details.append(reason) }
         quotaAvailable = state == "available" && !labels.isEmpty
         quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-        quotaButton.toolTip = details.isEmpty ? quotaButton.title : details.joined(separator: "\n")
+        quotaButton.toolTip = details.isEmpty ? nil : details.joined(separator: "\n")
+        quotaResetLabel.stringValue = ((hasResetTime ? ["北京时间"] : []) + resetLabels).joined(separator: " · ")
+        quotaResetLabel.isHidden = resetLabels.isEmpty
         if showError && !quotaAvailable { showNotice(reason ?? "用量暂不可用，请稍后重试。") }
-    }
-
-    private func formatQuotaDate(_ seconds: Double) -> String {
-        DateFormatter.localizedString(from: Date(timeIntervalSince1970: seconds), dateStyle: .short, timeStyle: .short)
     }
 
     @objc private func queryQuota() {
@@ -431,6 +448,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             case .failure(let error):
                 self.quotaButton.title = "Claude 用量"
                 self.quotaButton.toolTip = userErrorText(error.localizedDescription)
+                self.quotaResetLabel.isHidden = true
                 self.showNotice(userErrorText(error.localizedDescription))
             }
             self.updateButtons()

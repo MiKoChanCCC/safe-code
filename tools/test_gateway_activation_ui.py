@@ -106,7 +106,7 @@ def test_gateway_activation():
             headless=True,
         )
         try:
-            page = browser.new_page(viewport={'width': 850, 'height': 600})
+            page = browser.new_page(viewport={'width': 850, 'height': 600}, timezone_id='America/Los_Angeles')
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
 
@@ -123,6 +123,8 @@ def test_gateway_activation():
             quota = page.locator('#gateway-claude-limits')
             expect(quota.locator('[data-limit="five_hour"]')).to_have_text('76.5%')
             expect(quota.locator('[data-limit="seven_day"]')).to_have_text('8%')
+            expect(quota.locator('.quota-timezone')).to_be_hidden()
+            expect(quota.locator('[data-reset="five_hour"]')).to_have_text('暂无重置时间')
             assert page.evaluate('window.usageLookups') == 1
             page.locator('#refresh').click()
             expect(page.locator('#refresh')).to_be_enabled()
@@ -136,16 +138,28 @@ def test_gateway_activation():
             quota.get_by_role('button', name='查询 Claude 用量').click()
             expect(quota.get_by_role('status')).to_have_text('请在 CloudCLI 中安装 Claude Usage 插件。')
             expect(quota.locator('[data-limit="five_hour"]')).to_be_hidden()
+            expect(quota.locator('[data-reset="five_hour"]')).to_be_hidden()
+            page.clock.set_fixed_time(datetime(2026, 12, 8, 16, tzinfo=timezone.utc))
             page.evaluate("""window.subscriptionFixture = {
                 state: 'available', source: 'cloudcli_plugin',
-                windows: {five_hour: {used: 36, resets_at: Math.floor(Date.now()/1000)+3600},
-                          seven_day: {used: 10, resets_at: Math.floor(Date.now()/1000)+86400}}
+                windows: {five_hour: {used: 36, resets_at: Date.parse('2026-12-08T09:30:00-08:00')/1000},
+                          seven_day: {used: 10, resets_at: Date.parse('2026-12-13T22:00:00+09:00')/1000}}
             }""")
             quota.get_by_role('button', name='查询 Claude 用量').click()
             expect(quota.get_by_role('status', include_hidden=True)).to_be_hidden()
             expect(quota.locator('[data-limit="five_hour"]')).to_have_text('64%')
             expect(quota.locator('[data-limit="seven_day"]')).to_have_text('90%')
-            assert quota.get_attribute('title').count('重置于') == 2
+            expect(quota.locator('.quota-timezone')).to_be_visible()
+            expect(quota.locator('[data-reset="five_hour"]')).to_have_text('12/09 01:30 重置')
+            expect(quota.locator('[data-reset="seven_day"]')).to_have_text('12/13 21:00 重置')
+            expect(quota.locator('[data-reset="five_hour"]')).to_be_visible()
+            expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
+            expect(quota).to_have_attribute('title', '')
+
+            page.evaluate("window.subscriptionFixture.windows.five_hour.resets_at=Date.now()/1000-1")
+            quota.get_by_role('button', name='查询 Claude 用量').click()
+            expect(quota.locator('[data-reset="five_hour"]')).to_be_hidden()
+            expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
             page.evaluate('delete window.subscriptionFixture')
 
             review_button = page.locator('#gateway-prompt-review')

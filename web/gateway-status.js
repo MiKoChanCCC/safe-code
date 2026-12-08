@@ -1,5 +1,10 @@
 'use strict';
 
+const claudeQuotaTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+
 function renderClaudeSubscription(container, subscription, showReason = false) {
   const state = subscription?.state;
   container.dataset.state = state ?? 'unavailable';
@@ -10,11 +15,15 @@ function renderClaudeSubscription(container, subscription, showReason = false) {
     note.textContent = needsPlugin || showReason && state === 'unavailable' ? reason || '暂无记录' : '';
     note.hidden = !note.textContent;
   }
+  const timezoneLabel = container.querySelector('.quota-timezone');
   const details = [];
+  const now = Date.now();
+  let hasResetTime = false;
   for (const [name, label] of [['five_hour', '5 小时'], ['seven_day', '7 天']]) {
     const usage = subscription?.windows?.[name];
-    const reset = usage?.resets_at;
-    const percent = Number.isFinite(usage?.used) && (!reset || reset * 1000 > Date.now())
+    const reset = new Date((usage?.resets_at ?? 0) * 1000).getTime();
+    const hasReset = Number.isFinite(reset) && reset !== 0;
+    const percent = Number.isFinite(usage?.used) && (!hasReset || reset > now)
       ? Math.max(0, Math.min(100, 100 - usage.used)) : null;
     const value = container.querySelector('[data-limit="' + name + '"]');
     value.parentElement.hidden = percent == null;
@@ -22,13 +31,21 @@ function renderClaudeSubscription(container, subscription, showReason = false) {
     const display = percent.toLocaleString('zh-CN', {maximumFractionDigits: 1}) + '%';
     value.textContent = display;
     value.dataset.low = String(percent <= 15);
-    const at = reset ? new Date(reset * 1000).toLocaleString('zh-CN', {hour12: false}) : '';
-    details.push(label + '剩余 ' + display + (at ? '，重置于 ' + at : ''));
+    const at = hasReset ? claudeQuotaTime.format(reset) : '';
+    const resetLabel = container.querySelector('[data-reset="' + name + '"]');
+    if (resetLabel) {
+      resetLabel.textContent = at ? at + ' 重置' : '暂无重置时间';
+      hasResetTime ||= Boolean(at);
+    } else {
+      details.push(label + '剩余 ' + display + (at ? '，北京时间 ' + at + ' 重置' : ''));
+    }
   }
-  const lastRead = state === 'stale' && Number.isFinite(subscription?.sampled_at)
-    ? '上次查询 ' + new Date(subscription.sampled_at * 1000).toLocaleString('zh-CN', {hour12: false}) : '';
+  if (timezoneLabel) timezoneLabel.hidden = !hasResetTime;
+  const sampledAt = new Date(subscription?.sampled_at * 1000).getTime();
+  const lastRead = state === 'stale' && Number.isFinite(sampledAt)
+    ? '上次查询 北京时间 ' + claudeQuotaTime.format(sampledAt) : '';
   container.title = [lastRead, ...details, reason].filter(Boolean).join(' · ')
-    || '点击刷新查询网关所用 Claude 账户的订阅用量';
+    || (timezoneLabel ? '' : '点击刷新查询网关所用 Claude 账户的订阅用量');
 }
 
 function bindClaudeUsageRefresh(container, lookup, accept) {

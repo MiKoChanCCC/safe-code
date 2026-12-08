@@ -46,7 +46,10 @@
     <section class="api-usage" aria-labelledby="api-usage-title">
       <header class="api-usage-heading"><div><button type="button" class="text-button" id="api-usage-clear" title="隐藏当前列表，模型再次产生用量时显示累计值" disabled>清空</button><h2 id="api-usage-title">模型用量</h2><p>当前 Key 累计</p></div><div>
         <div id="api-subscription" class="gateway-quota" role="group" aria-label="Claude 订阅用量" hidden>
-          <span>Claude 用量</span><span class="quota-note" role="status" hidden></span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span>
+          <span>Claude 用量<small class="quota-timezone" hidden>北京时间</small></span>
+          <span class="quota-note" role="status" hidden></span>
+          <span hidden>5 小时剩余 <strong data-limit="five_hour"></strong><small class="quota-reset" data-reset="five_hour"></small></span>
+          <span hidden>7 天剩余 <strong data-limit="seven_day"></strong><small class="quota-reset" data-reset="seven_day"></small></span>
         </div>
         <button class="text-button" type="button" id="api-usage-refresh">刷新用量</button>
       </div></header>

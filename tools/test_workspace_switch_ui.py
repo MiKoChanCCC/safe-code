@@ -1,5 +1,6 @@
 """Workspace phases, reduced motion and saved SSH profile switching through the normal UI."""
 import argparse
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 
@@ -67,7 +68,7 @@ window.chrome = {webview:{postMessage({id,op,args}) {
   }
   if(op==='desktopKey.status'||op==='desktopKey.enable')result=window.apiKey??{configured:false,running:false};
   if(op==='desktopKey.dashboardBalance')result={remainingNanos:98900000000,usedNanos:1100000000,
-    snapshotId:'usage-fixture',models:[{model:'claude-sonnet',input:18500,output:1300,cacheRead:6200,cacheWrite:0,costNanos:1100000000,unpricedTokens:0}]};
+    snapshotId:'usage-fixture',subscription:window.apiSubscription,models:[{model:'claude-sonnet',input:18500,output:1300,cacheRead:6200,cacheWrite:0,costNanos:1100000000,unpricedTokens:0}]};
   if(op==='window.gateway.open'&&args.fromApiAccess) {
     if(!window.adminHost)error='请通过「服务器模式」登录签发当前 Key 的服务器，再回到 API 接入打开网关管理。';
     else if(window.adminHost!==window.issuer)error='当前服务器与正在使用的 Key 不匹配。';
@@ -81,6 +82,12 @@ window.chrome = {webview:{postMessage({id,op,args}) {
 
 def check_api_shortcuts(page, platform, capture):
     page.locator('#disconnect-server').click()
+    page.clock.set_fixed_time(datetime(2026, 12, 8, 16, tzinfo=timezone.utc))
+    page.evaluate("""window.apiSubscription = {
+      state: 'available', source: 'cloudcli_plugin',
+      windows: {five_hour: {used: 2, resets_at: Date.parse('2026-12-08T09:30:00-08:00')/1000},
+                seven_day: {used: 0, resets_at: Date.parse('2026-12-13T22:00:00+09:00')/1000}}
+    }""")
     page.locator('#desktop-key-login').click()
     page.locator('#desktop-key-input').fill('sc1.isolated-fixture')
     page.locator('#desktop-key-enable').click()
@@ -115,8 +122,19 @@ def check_api_shortcuts(page, platform, capture):
         && !ops.some(m=>['desktopKey.disable','desktopKey.mode','connection.disconnect','connect','claudeDesktop.reopen'].includes(m.op));
     }""")
     page.set_viewport_size({'width':660,'height':495})
+    quota = page.locator('#api-subscription')
+    expect(quota.locator('.quota-timezone')).to_have_text('北京时间')
+    for window, displayed in [('five_hour', '12/09 01:30 重置'), ('seven_day', '12/13 21:00 重置')]:
+        reset = quota.locator(f'[data-reset="{window}"]')
+        expect(reset).to_have_text(displayed)
+        expect(reset).to_be_visible()
+    expect(quota).to_have_attribute('title', '')
     assert page.locator('.api-actions').evaluate('footer=>footer.scrollWidth===footer.clientWidth')
     capture('api-manage-gateway')
+    page.set_viewport_size({'width':360,'height':560})
+    assert page.locator('.api-usage-heading').evaluate('header=>header.scrollWidth===header.clientWidth')
+    expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
+    page.set_viewport_size({'width':660,'height':495})
 
     page.locator('#api-server-mode').click()
     page.locator('#disconnect-server').click()
@@ -201,6 +219,7 @@ def run(evidence=None):
                                      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'))
         for platform in ('windows', 'macos'):
             page = browser.new_page(viewport={'width': 820, 'height': 700}, device_scale_factor=1.5,
+                                    timezone_id='America/Los_Angeles',
                                     reduced_motion='no-preference' if platform == 'windows' else 'reduce')
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
