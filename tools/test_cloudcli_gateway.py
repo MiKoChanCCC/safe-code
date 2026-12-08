@@ -3442,6 +3442,94 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertFalse(self.cloud.requests)
         self.assertNoNativeFallback()
 
+    def test_closed_question_recovers_only_the_missed_reply_and_keeps_the_original_session(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        namespace = backend.identity+':'+self.session
+        card = {'type':'tool_use', 'name':'AskUserQuestion', 'id':'toolu_missed_fixture', 'input':{}}
+        old = [{'role':'user', 'content':'First task.'},
+               {'role':'assistant','content':[{'type':'text','text':'Already displayed.'},card]}]
+        approved = {'type':'tool_result', 'tool_use_id':card['id'], 'content':'Allow once'}
+        issued = time.time()-10
+        anchor = str(uuid.uuid4())
+
+        def native(role, seconds, content, **extra):
+            return {'sessionId':CLOUD_SESSION,'kind':'text','role':role,'content':content,
+                    'id':str(uuid.uuid4()),'timestamp':datetime.fromtimestamp(issued+seconds,timezone.utc).isoformat(),
+                    **extra}
+
+        self.cloud.existing_session = {'sessionId':CLOUD_SESSION,'provider':'claude','isArchived':False,
+                                       'project':{'fullPath':str(self.project)}}
+        self.cloud.history = [native('user',-2,'First task.',transcriptAnchorId=anchor),
+                              native('assistant',-1,'Already displayed.'),
+                              *[native('assistant',1,'Hidden subagent.',parentToolUseId='subagent') for _ in range(64)],
+                              native('user',2,'<task-notification>Finished</task-notification>'),
+                              native('assistant',3,'Progress that Desktop missed.'),
+                              native('assistant',4,'Final reply from the web.')]
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO question_receipts VALUES (?,?,?,?,?,?,?,?)',
+                       (namespace,gateway.history_signature(old,'cloudcli'),card['id'],CLOUD_SESSION,
+                        MODEL,str(self.project),None,issued))
+
+        read_only = {'type':'text','text':'A private recovery trigger.'}
+        mixed = [*old,{'role':'user','content':[approved,read_only]}]
+        split = [*old,{'role':'user','content':[approved]},
+                 {'role':'assistant','content':'API Error: 409 '+gateway.CLOSED_QUESTION_WAIT},
+                 {'role':'user','content':'A second recovery trigger.'}]
+        payload = conversation('unused', messages=mixed)
+        self.cloud.running_since = int(issued*1000)
+        self.assertEqual(self.request(payload)[0],409)
+        self.cloud.running_since = None
+        self.assertEqual(self.request(payload,session=str(uuid.uuid4()))[0],409)
+        with patch.object(self.manager,'review_prompt',side_effect=AssertionError('Unmatched history must stay read-only.')):
+            stale = [{'role':'user','content':'Changed earlier history.'},old[1],split[-1]]
+            self.assertEqual(self.request(conversation('unused',messages=stale))[0],409)
+        other = {'role':'user','content':[dict(approved,tool_use_id='different'),read_only]}
+        self.assertEqual(self.request(conversation('unused',messages=[*old,other]))[0],409)
+        self.cloud.history.append(native('user',5,'A different web task.',transcriptAnchorId=str(uuid.uuid4())))
+        self.assertEqual(self.request(payload)[0],409)
+        self.cloud.history.pop()
+
+        with patch.object(self.manager,'review_prompt',side_effect=AssertionError('Review would dispatch inference.')):
+            status, first = self.request(payload)
+            self.assertEqual(status,200,first)
+            self.assertEqual(self.request(payload),(status,first))
+            status, replayed = self.request(conversation('unused',messages=split,stream=True))
+        self.assertEqual(status,200,replayed)
+        self.assertEqual(replayed[-1]['type'],'message_stop')
+        self.assertEqual(first['content'][0]['text'],shown(event['delta'] for event in replayed
+                                                          if event['type']=='content_block_delta'))
+        self.assertTrue(all(value==0 for value in first['usage'].values()))
+        text = first['content'][0]['text']
+        self.assertIn('本次输入未发送',text)
+        self.assertIn('Progress that Desktop missed.\n\nFinal reply from the web.',text)
+        for excluded in ('Already displayed.','Hidden subagent.','Allow once','private recovery trigger'):
+            self.assertNotIn(excluded,text)
+        self.assertFalse(self.cloud.requests)
+        self.assertFalse(self.cloud.created_sessions)
+
+        with closing(sqlite3.connect(backend.path)) as db:
+            self.assertEqual(db.execute('SELECT tip_anchor FROM session_state WHERE scope=?',
+                                        (namespace,)).fetchone(),(anchor,))
+            scrubbed = backend.without_repair_triggers(db,namespace,[*mixed,first,{'role':'user','content':[read_only]}])
+            self.assertEqual(scrubbed[-3]['content'],[approved])
+            self.assertEqual(scrubbed[-1]['content'],[read_only])
+        commands = []
+        events = [{'kind':'text','role':'assistant','content':'Normal continuation.','sessionId':CLOUD_SESSION},
+                  {'kind':'complete','sessionId':CLOUD_SESSION,'exitCode':0}]
+        followup = [*mixed,first,{'role':'user','content':[read_only]}]
+        with patch.object(gateway,'cloudcli_websocket',return_value=(
+                lambda *a, **kw: ChatSocketFixture(commands.append,events), OSError)):
+            status, reply = self.request(conversation('unused',messages=followup,tools=[
+                {'name':'AskUserQuestion','input_schema':{'type':'object'}}]))
+        self.assertEqual(status,200,reply)
+        send, = [action for action in commands if action['type']=='chat.send']
+        self.assertEqual(send['sessionId'],CLOUD_SESSION)
+        self.assertTrue(send['content'].startswith(read_only['text']))
+        self.assertFalse(any(action['type'] in ('chat.abort','chat.permission-response') for action in commands))
+        self.assertEqual(self.request(payload)[0],409)
+        self.assertNoNativeFallback()
+
     def test_followup_waits_for_the_same_closed_question_to_finish(self):
         self.enable_cloudcli_web_fixture()
         backend = self.manager.cloudcli

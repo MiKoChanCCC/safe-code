@@ -43,7 +43,7 @@ from realtime_usage import RealtimeUsage, USAGE_FIELDS, unmetered_usage
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 104
+GATEWAY_REVISION = 105
 REPLY_SUBSCRIPTION_WAIT = 1.5
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
@@ -429,7 +429,8 @@ class PublicHandler(Handler):
             reason = self.device_failure or report['errorType']
         elif status == 409 and stage == 'session_route':
             reasons = ('question_closing', 'session_unmatched', 'previous_unconfirmed',
-                       'source_session_running', 'source_state_unknown', 'side_reply_pending')
+                       'source_session_running', 'source_state_unknown', 'side_reply_pending',
+                       'question_source_advanced', 'question_reply_unavailable')
             reason = self.route_conflict if self.route_conflict in reasons else 'session_conflict'
         elif status == 409 and stage in ('gateway_validation', 'gateway_queue'):
             reasons = ('permission_mode_missing', 'permission_mode_in_flight', 'permission_mode_mismatch')
