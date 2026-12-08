@@ -123,7 +123,7 @@ def test_gateway_activation():
             quota = page.locator('#gateway-claude-limits')
             expect(quota.locator('[data-limit="five_hour"]')).to_have_text('76.5%')
             expect(quota.locator('[data-limit="seven_day"]')).to_have_text('8%')
-            expect(quota.locator('.quota-timezone')).to_be_hidden()
+            expect(quota.locator('.quota-timezone')).to_be_visible()
             expect(quota.locator('[data-reset="five_hour"]')).to_have_text('暂无重置时间')
             assert page.evaluate('window.usageLookups') == 1
             page.locator('#refresh').click()
@@ -139,6 +139,7 @@ def test_gateway_activation():
             expect(quota.get_by_role('status')).to_have_text('请在 CloudCLI 中安装 Claude Usage 插件。')
             expect(quota.locator('[data-limit="five_hour"]')).to_be_hidden()
             expect(quota.locator('[data-reset="five_hour"]')).to_be_hidden()
+            expect(quota.locator('.quota-timezone')).to_be_hidden()
             page.clock.set_fixed_time(datetime(2026, 12, 8, 16, tzinfo=timezone.utc))
             page.evaluate("""window.subscriptionFixture = {
                 state: 'available', source: 'cloudcli_plugin',
@@ -149,12 +150,18 @@ def test_gateway_activation():
             expect(quota.get_by_role('status', include_hidden=True)).to_be_hidden()
             expect(quota.locator('[data-limit="five_hour"]')).to_have_text('64%')
             expect(quota.locator('[data-limit="seven_day"]')).to_have_text('90%')
+            expect(quota.locator('.quota-timezone')).to_have_text('重置 · 北京时间')
             expect(quota.locator('.quota-timezone')).to_be_visible()
-            expect(quota.locator('[data-reset="five_hour"]')).to_have_text('12/09 01:30 重置')
-            expect(quota.locator('[data-reset="seven_day"]')).to_have_text('12/13 21:00 重置')
+            expect(quota.locator('[data-reset="five_hour"]')).to_have_text('12/09 01:30')
+            expect(quota.locator('[data-reset="seven_day"]')).to_have_text('12/13 21:00')
             expect(quota.locator('[data-reset="five_hour"]')).to_be_visible()
             expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
             expect(quota).to_have_attribute('title', '')
+            assert quota.evaluate("""rail => {
+                const [first, second] = rail.querySelectorAll('.quota-window');
+                return first.getBoundingClientRect().top === second.getBoundingClientRect().top
+                  && first.offsetWidth === second.offsetWidth;
+            }""")
 
             page.evaluate("window.subscriptionFixture.windows.five_hour.resets_at=Date.now()/1000-1")
             quota.get_by_role('button', name='查询 Claude 用量').click()

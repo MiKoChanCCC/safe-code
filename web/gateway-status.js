@@ -18,7 +18,7 @@ function renderClaudeSubscription(container, subscription, showReason = false) {
   const timezoneLabel = container.querySelector('.quota-timezone');
   const details = [];
   const now = Date.now();
-  let hasResetTime = false;
+  let hasReading = false;
   for (const [name, label] of [['five_hour', '5 小时'], ['seven_day', '7 天']]) {
     const usage = subscription?.windows?.[name];
     const reset = new Date((usage?.resets_at ?? 0) * 1000).getTime();
@@ -28,19 +28,19 @@ function renderClaudeSubscription(container, subscription, showReason = false) {
     const value = container.querySelector('[data-limit="' + name + '"]');
     value.parentElement.hidden = percent == null;
     if (percent == null) continue;
+    hasReading = true;
     const display = percent.toLocaleString('zh-CN', {maximumFractionDigits: 1}) + '%';
     value.textContent = display;
     value.dataset.low = String(percent <= 15);
     const at = hasReset ? claudeQuotaTime.format(reset) : '';
     const resetLabel = container.querySelector('[data-reset="' + name + '"]');
     if (resetLabel) {
-      resetLabel.textContent = at ? at + ' 重置' : '暂无重置时间';
-      hasResetTime ||= Boolean(at);
+      resetLabel.textContent = at || '暂无重置时间';
     } else {
       details.push(label + '剩余 ' + display + (at ? '，北京时间 ' + at + ' 重置' : ''));
     }
   }
-  if (timezoneLabel) timezoneLabel.hidden = !hasResetTime;
+  if (timezoneLabel) timezoneLabel.hidden = !hasReading;
   const sampledAt = new Date(subscription?.sampled_at * 1000).getTime();
   const lastRead = state === 'stale' && Number.isFinite(sampledAt)
     ? '上次查询 北京时间 ' + claudeQuotaTime.format(sampledAt) : '';

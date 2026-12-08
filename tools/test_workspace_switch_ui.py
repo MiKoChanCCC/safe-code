@@ -123,18 +123,33 @@ def check_api_shortcuts(page, platform, capture):
     }""")
     page.set_viewport_size({'width':660,'height':495})
     quota = page.locator('#api-subscription')
-    expect(quota.locator('.quota-timezone')).to_have_text('北京时间')
-    for window, displayed in [('five_hour', '12/09 01:30 重置'), ('seven_day', '12/13 21:00 重置')]:
+    expect(quota.locator('.quota-timezone')).to_have_text('重置 · 北京时间')
+    expect(quota.locator('.quota-timezone')).to_be_visible()
+    for window, displayed in [('five_hour', '12/09 01:30'), ('seven_day', '12/13 21:00')]:
         reset = quota.locator(f'[data-reset="{window}"]')
         expect(reset).to_have_text(displayed)
         expect(reset).to_be_visible()
     expect(quota).to_have_attribute('title', '')
+    assert quota.evaluate("""rail => {
+        const [first, second] = rail.querySelectorAll('.quota-window');
+        return rail.parentElement.classList.contains('api-summary')
+          && first.getBoundingClientRect().top === second.getBoundingClientRect().top;
+    }""")
     assert page.locator('.api-actions').evaluate('footer=>footer.scrollWidth===footer.clientWidth')
     capture('api-manage-gateway')
     page.set_viewport_size({'width':360,'height':560})
     assert page.locator('.api-usage-heading').evaluate('header=>header.scrollWidth===header.clientWidth')
+    assert quota.evaluate("""rail => {
+        const [first, second] = rail.querySelectorAll('.quota-window');
+        return rail.scrollWidth === rail.clientWidth
+          && first.getBoundingClientRect().top === second.getBoundingClientRect().top;
+    }""")
     expect(quota.locator('[data-reset="seven_day"]')).to_be_visible()
     page.set_viewport_size({'width':660,'height':495})
+    page.evaluate('window.apiSubscription.windows.five_hour.used = 3')
+    page.locator('#api-usage-refresh').click()
+    expect(quota.locator('[data-limit="five_hour"]')).to_have_text('97%')
+    assert page.evaluate("calls.some(call=>call.op==='desktopKey.dashboardBalance'&&call.args.refreshSubscription===true)")
 
     page.locator('#api-server-mode').click()
     page.locator('#disconnect-server').click()
