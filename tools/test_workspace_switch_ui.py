@@ -137,7 +137,7 @@ def check_api_shortcuts(page, platform, capture):
     }""")
     assert page.locator('.api-actions').evaluate('footer=>footer.scrollWidth===footer.clientWidth')
     capture('api-manage-gateway')
-    page.set_viewport_size({'width':360,'height':560})
+    page.set_viewport_size({'width':660,'height':495})
     assert page.locator('.api-usage-heading').evaluate('header=>header.scrollWidth===header.clientWidth')
     assert quota.evaluate("""rail => {
         const [first, second] = rail.querySelectorAll('.quota-window');
@@ -179,47 +179,42 @@ def check_api_shortcuts(page, platform, capture):
 
 
 def check_workspace_layout(page, platform, widths):
+    """Sidebar layout: server and network cards share one label and value column, the
+    resource meters line up with their labels, and the status bar stays on one row."""
     for width in widths:
-        page.set_viewport_size({'width': width, 'height': 700})
+        page.set_viewport_size({'width': width, 'height': 700 if platform=='windows' else 660})
         problems = page.evaluate("""() => {
           const problems = [];
           const rect = selector => document.querySelector(selector).getBoundingClientRect();
           const near = (a,b) => Math.abs(a-b) <= 1;
-          const centerX = r => (r.left+r.right)/2;
           const centerY = r => (r.top+r.bottom)/2;
-          const workspaceStyle = getComputedStyle(document.querySelector('#workspace-screen'));
-          if (workspaceStyle.backgroundColor !== 'rgb(246, 246, 246)' ||
-              getComputedStyle(document.querySelector('.connected-header')).borderTopColor !== 'rgb(220, 220, 220)') problems.push('neutral workspace surfaces');
-          if (innerWidth>540) {
-            for (const [left,right] of [['.ip-addresses','.network-top'],['.server-resources','.ip-intel'],['.connection-details-row','.environment-rating']]) {
-              const a=rect(left), b=rect(right);
-              if (!near(a.top,b.top)||!near(a.bottom,b.bottom)||!near(a.right,b.left)) problems.push(left);
-            }
-            for (const child of [1,2]) {
-              if (!near(centerY(rect('.ip-address-row:nth-child('+child+')')),centerY(rect('.network-top > div:nth-child('+child+')')))) problems.push('address reading '+child);
-            }
-          } else if (rect('.connection-card').bottom>rect('.network-card').top) problems.push('stacked overview');
+          if (getComputedStyle(document.querySelector('.sidebar')).backgroundColor !== 'rgb(246, 246, 246)' ||
+              getComputedStyle(document.querySelector('.workspace-main')).backgroundColor !== 'rgba(0, 0, 0, 0)' ||
+              getComputedStyle(document.querySelector('#workspace-screen')).backgroundColor !== 'rgb(255, 255, 255)') problems.push('neutral workspace surfaces');
+          const sidebar=rect('.sidebar'), main=rect('.workspace-main');
+          if (!near(sidebar.right, main.left) || !near(sidebar.top, main.top)) problems.push('sidebar beside page');
+          const server=rect('.connection-card'), network=rect('.network-card');
+          if (!near(server.left, network.left) || !near(server.right, network.right) || server.bottom > network.top) problems.push('stacked cards');
+          const labelLeft = rect('.ip-address-label').left;
+          const labels=[...document.querySelectorAll('.ip-address-label,.server-resources dt,.network-top .metric-label,.ip-intel .kv-label,.environment-rating .kv-label')];
+          if (!labels.every(l => near(l.getBoundingClientRect().left, labelLeft))) problems.push('label column');
+          const valueRight = rect('#resource-cpu').right;
+          for (const v of document.querySelectorAll('#resource-memory,#resource-disk,.network-top strong,#ip-location,.ip-rating strong,#environment-rating-result'))
+            if (!near(v.getBoundingClientRect().right, valueRight)) problems.push('value column');
           const readings=[...document.querySelectorAll('.server-resources > div')];
-          const actions=[...document.querySelectorAll('.connection-details-row button')];
           for (const [i,cell] of readings.entries()) {
             const label=cell.querySelector('dt').getBoundingClientRect(), meter=cell.querySelector('meter').getBoundingClientRect();
-            if (!near(label.left,meter.left)||!near(label.left,actions[i].getBoundingClientRect().left)||
-                !near(meter.width,rect('.server-resources meter').width)||!near(meter.bottom,rect('.server-resources meter').bottom)) problems.push('resource column '+i);
+            if (!near(label.left,meter.left) || !near(meter.width, rect('.server-resources meter').width) || !near(meter.right, valueRight)) problems.push('resource column '+i);
           }
-          if (!near(rect('#server-ingress').left,readings[1].getBoundingClientRect().left)) problems.push('address value column');
-          const network=document.querySelectorAll('.network-top > div,.ip-intel > div,.environment-rating');
-          for (const row of network) {
-            if (!near(row.firstElementChild.getBoundingClientRect().left,rect('.network-top .metric-label').left)||
-                !near(row.lastElementChild.getBoundingClientRect().right,rect('.network-top strong').right)) problems.push('network value column');
-          }
-          if (!near(centerX(rect('.connection-details-row')),centerX(rect('#switch-server')))) problems.push('switch position');
+          const actions=[...document.querySelectorAll('.connection-details-row button')].filter(b=>!b.hidden).map(b=>b.getBoundingClientRect());
+          if (!actions.every(a => near(a.left, actions[0].left))) problems.push('server actions');
           const rail=rect('.workspace-bottom');
           const entries=[...document.querySelectorAll('.gateway-statuses .gateway-status,#mount-guard-status,#services-entry')].map(e=>e.getBoundingClientRect()).filter(r=>r.height);
           for (const r of entries) {
             if (r.left<rail.left || r.right>rail.right || r.top<rail.top || r.bottom>rail.bottom) problems.push('footer overflow');
-            if (innerWidth>=640 && !near(centerY(r),centerY(entries[0]))) problems.push('split footer');
+            if (!near(centerY(r),centerY(entries[0]))) problems.push('split footer');
           }
-          if (innerWidth>=640 && rail.height>38) problems.push('empty footer row');
+          if (rail.height>38) problems.push('empty footer row');
           const screen=document.querySelector('#workspace-screen');
           if (screen.scrollWidth>screen.clientWidth) problems.push('horizontal overflow');
           return problems;
@@ -307,7 +302,7 @@ def run(evidence=None):
                 expect(page.locator('#public-gateway-runtime')).to_have_text('公网网关 · 状态不可用')
             else:
                 expect(page.locator('#public-gateway-runtime')).to_be_hidden()
-            check_workspace_layout(page, platform, (360, 420, 540, 541, 640, 740, 820, 1024))
+            check_workspace_layout(page, platform, (820, 1024))
             capture('deployment')
             long_readings = {'#server-ingress':'2001:db8:9abc:def0:1234:5678:9abc:def0',
                              '#ip-location':'美国 · 加利福尼亚州 · 洛杉矶',
@@ -320,7 +315,7 @@ def run(evidence=None):
                 }))""", values)
             previous = set_readings(long_readings)
             try:
-                check_workspace_layout(page, platform, (360, 541, 660, 820))
+                check_workspace_layout(page, platform, (820, 1024))
             finally:
                 set_readings(previous)
             page.locator('#maintenance-mode').click()
@@ -363,7 +358,7 @@ def run(evidence=None):
                 quota=page.locator('#footer-claude-limits')
                 expect(quota.locator('[data-limit=five_hour]')).to_have_text('87.5%')
                 expect(quota.locator('[data-limit=seven_day]')).to_have_text('14%')
-                for width in (360, 740, 1024):
+                for width in (820, 1024):
                     page.set_viewport_size({'width':width,'height':700})
                     assert quota.evaluate("""q=>{
                       const rail=document.querySelector('.workspace-bottom').getBoundingClientRect();

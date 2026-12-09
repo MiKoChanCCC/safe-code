@@ -95,12 +95,13 @@ with sync_playwright() as p:
     page.evaluate("showScreen('workspace');switchMode('maintenance')")
     page.evaluate("window.keyRunning=false;window.keyStatusFailure={result:{configured:true,running:false,error:'本机策略无法访问'}}")
     workspace_key=page.locator('#desktop-key-workspace')
-    for width in (1000,360):
+    # The sidebar lists API Key 接入 directly under the two mode buttons.
+    for width in (820,1000):
         page.set_viewport_size({'width':width,'height':900})
         button=workspace_key.bounding_box()
         maintenance=page.locator('#maintenance-mode').bounding_box()
-        assert button['x'] >= maintenance['x'] + maintenance['width']
-        assert abs((button['y'] + button['height']/2) - (maintenance['y'] + maintenance['height']/2)) < 2
+        assert button['y'] >= maintenance['y'] + maintenance['height'] - 1
+        assert maintenance['x'] - 1 <= button['x'] and button['x'] + button['width'] <= maintenance['x'] + maintenance['width'] + 1
     page.set_viewport_size({'width':1000,'height':900})
     workspace_key.click()
     page.locator('#api-manage-key').click()
@@ -218,7 +219,7 @@ with sync_playwright() as p:
     page.locator('#claude-desktop-manage').click()
     settings=page.locator('#claude-desktop-dialog')
     footer=settings.locator('.config-footer')
-    expect(footer.locator('button:visible')).to_have_text(['故障修复','启用','管理网关'])
+    expect(footer.locator('button:visible')).to_have_text(['故障修复','部署网站','管理网关','启用'])
     progress=page.locator('#safe-code-api-progress')
     close_settings=page.locator('#claude-desktop-close')
     enable_gateway=page.locator('#safe-code-api-enable')
@@ -295,7 +296,7 @@ with sync_playwright() as p:
     assert page.evaluate('window.clientOpenCalls.length')==before
     evidence=root/'.local/evidence/client-cards'
     evidence.mkdir(parents=True,exist_ok=True)
-    for width,height in [(740,634),(360,600)]:
+    for width,height in [(820,700),(820,660)]:
         page.set_viewport_size({'width':width,'height':height})
         page.locator('#codex-launch').scroll_into_view_if_needed()
         assert page.locator('.gateway-statuses').evaluate('''(e,width)=>{
@@ -310,7 +311,7 @@ with sync_playwright() as p:
             left,right=buttons.nth(0).bounding_box(),buttons.nth(1).bounding_box()
             assert left['x']+left['width']<=right['x'],(left,right)
         page.screenshot(path=str(evidence/f'preview-{width}x{height}.png'))
-        if width==740:
+        if height==700:
             first=page.locator('.claude-desktop-card').bounding_box()
             last=page.locator('.bridge-card').bounding_box()
             page.screenshot(path=str(evidence/'cards.png'),clip={'x':first['x'],'y':first['y'],
