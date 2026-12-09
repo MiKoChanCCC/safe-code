@@ -846,6 +846,7 @@ class SafeCodeApiTest(unittest.TestCase):
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
               patch.object(agent, 'managed_service') as managed,
+              patch.object(agent, 'install_cloud_usage_plugin') as install_usage,
               patch.object(agent, 'protect_gateway_programs'),
               patch.object(agent.os, 'access', return_value=True),
               patch.object(agent.os, 'chown'),
@@ -869,12 +870,14 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertFalse(app.exists())
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
+            install_usage.assert_not_called()
             (self.root/'legacy-key-data').write_text('fixture')
             stock = agent.cloudcli_service_definition(entry.pw_name, entry.pw_dir)
             self.assertNotIn('MemoryMax=', stock)
             cloud_unit.write_text(stock.replace('\n[Install]\n', '\nMemoryMax=1G\n[Install]\n'))
             runner.reset_mock()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli','gatewayRevision':91})
+            install_usage.assert_called_once_with(agent.NODE_ROOT)
             self.assertEqual(cloud_unit.read_text(), stock)
             managed.assert_called_once()
             runner.assert_any_call(['systemctl','daemon-reload'], timeout=120)

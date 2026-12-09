@@ -2269,6 +2269,10 @@ def install_safe_code_api(entry, command, options, work_python):
                             pass
                     if not authorization_only:
                         migrate_default_cloudcli_memory_limit(entry)
+                        if upgrading and CLOUD_UNIT.is_file():
+                            # CloudCLI scans its plugin directory on demand. The existing
+                            # installer leaves installed plugins and their settings alone.
+                            install_cloud_usage_plugin(NODE_ROOT)
                     return state
                 if upgrading:
                     try:

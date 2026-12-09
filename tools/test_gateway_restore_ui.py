@@ -37,7 +37,7 @@ with sync_playwright() as p:
             page.wait_for_function("calls.includes('connect')")
             if failure:
                 page.wait_for_selector('#workspace-screen[data-phase="failed"]')
-                assert 'SSH unavailable' in page.locator('#connection-progress-text').inner_text()
+                assert page.locator('#connection-progress-text').inner_text() == '操作未完成，请重试。若再次出现，请通过「更新与反馈」提交问题。'
                 assert page.locator('#retry-connect').is_visible() and page.locator('#edit-connection').is_visible()
             else:
                 page.wait_for_function("calls.includes('bridge.status')")
