@@ -2289,7 +2289,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           await $('#login-form').onsubmit({preventDefault(){}});
           if($('#workspace-screen').hidden||!$('#developer-preview'))throw new Error('开发预览没有正常进入');
           await sizeRequest;await new Promise(r=>setTimeout(r,460));
-          if(innerWidth<660 || $('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台未展开');
+          if(innerWidth!==820||innerHeight!==700||$('#steps .step').getBoundingClientRect().width<=0)throw new Error('工作台窗口大小不正确');
           const meters=$$('#server-resources meter');
           if(meters.length!==3||meters.some(m=>m.hasAttribute('value')))throw new Error('离线预览的资源读数未清空');
           if(config.resourceSample)setResources(config.resourceSample);
@@ -2298,12 +2298,14 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           renderPublicGatewayStatus(null);
           $('#public-gateway-footer').hidden=false;
           const bounds=selector=>$(selector).getBoundingClientRect();
-          const dividerOffsets=[
-            bounds('.server-resources').top-bounds('.ip-intel').top,
-            bounds('.connection-details-row').top-bounds('.environment-rating').top
-          ];
-          const statusTops=['#mount-guard-status','#claude-gateway-status','#codex-gateway-status','#public-gateway-runtime','#services-entry'].map(s=>bounds(s).top);
-          if(dividerOffsets.some(offset=>Math.abs(offset)>1)||Math.max(...statusTops)-Math.min(...statusTops)>1)throw new Error('工作台分隔线或底栏未对齐');
+          const sidebar=bounds('.sidebar'),content=bounds('.workspace-main');
+          const server=bounds('.connection-card'),network=bounds('.network-card');
+          const sidebarOffsets=[sidebar.right-content.left,sidebar.top-content.top,server.left-network.left,server.right-network.right];
+          const statusCenters=['#mount-guard-status','#claude-gateway-status','#codex-gateway-status','#public-gateway-runtime','#services-entry']
+            .map(bounds).map(rect=>(rect.top+rect.bottom)/2);
+          const workspace=$('#workspace-screen');
+          if(sidebarOffsets.some(offset=>Math.abs(offset)>1)||server.bottom>network.top||workspace.scrollWidth>workspace.clientWidth||
+             Math.max(...statusCenters)-Math.min(...statusCenters)>1)throw new Error('工作台侧栏或底栏未对齐');
           const footerHeight=bounds('.workspace-bottom').height;
           await native('acceptance.capture',{tag:'deployment'});
           const sample={host:'192.0.2.42',username:'dev',port:22};
@@ -2314,7 +2316,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
           if(selected?.port!==2222)throw new Error('未选中不同端口的服务器');
           switchMode('maintenance');if($('#maintenance-panel').hidden)throw new Error('维护模式不可见');
           await new Promise(r=>setTimeout(r,460));await native('acceptance.capture',{tag:'maintenance'});
-          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,dividerOffsets,footerHeight,resourcePercentages});
+          await native('acceptance.done',{success:true,developerPreview:true,noServer:true,compactConnection:true,savedServerSelection:true,sidebarOffsets,footerHeight,resourcePercentages});
         }catch(error){await native('acceptance.done',{success:false,error:error.message});}return;
       }
 

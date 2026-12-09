@@ -1269,11 +1269,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           document.querySelector('#host-state').textContent='已连接';
           document.querySelector('#claude-gateway-status').textContent='Claude 已接入';
           document.querySelector('#claude-gateway-status').classList.remove('inactive');
-          await waitFor(()=>innerWidth===820,'home window width');
+          await waitFor(()=>innerWidth===820&&innerHeight===660,'workspace window size');
           const box=selector=>document.querySelector(selector).getBoundingClientRect();
-          const aligned=(a,b)=>Math.abs(box(a).top-box(b).top)<=1;
-          if(!aligned('.server-resources','.ip-intel')||!aligned('.connection-details-row','.environment-rating'))throw Error('Workspace dividers do not align');
-          if(!aligned('#mount-guard-status','#services-entry')||box('#public-gateway-runtime').height||box('.workspace-bottom').height>38)throw Error('Unexpected macOS workspace footer layout');
+          const near=(a,b)=>Math.abs(a-b)<=1;
+          const sidebar=box('.sidebar'),content=box('.workspace-main'),server=box('.connection-card'),network=box('.network-card');
+          const workspace=document.querySelector('#workspace-screen');
+          if(!near(sidebar.right,content.left)||!near(sidebar.top,content.top)||!near(server.left,network.left)||
+             !near(server.right,network.right)||server.bottom>network.top||workspace.scrollWidth>workspace.clientWidth)
+            throw Error('Workspace sidebar and page do not align');
+          const centerY=r=>(r.top+r.bottom)/2;
+          if(!near(centerY(box('#mount-guard-status')),centerY(box('#services-entry')))||
+             box('#public-gateway-runtime').height||box('.workspace-bottom').height>38)throw Error('Unexpected macOS workspace footer layout');
           const sample={host:'192.0.2.42',username:'workspace',port:22};
           let selected;
           openServerPicker(sample,async()=>[sample,{...sample,host:'192.0.2.43'}],p=>{selected=p});
@@ -1299,7 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           const entry=document.querySelector('#claude-desktop-manage');
           entry.disabled=false;
           entry.textContent='网关设置 · 有更新';
-          document.querySelector('.maintenance-panel').scrollTop=10000;
+          document.querySelector('.maintenance-panel .page-scroll').scrollTop=10000;
           await rpc('window.smoke.screenshot',{name:'homepage'});
         }
         const desktopDialog=document.querySelector('#claude-desktop-dialog');
