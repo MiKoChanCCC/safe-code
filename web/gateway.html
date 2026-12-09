@@ -266,35 +266,46 @@
       <header class="dialog-heading"><h2 id="editor-title">创建密钥</h2><button type="button" class="close" data-close aria-label="关闭">×</button></header>
       <div class="dialog-content">
         <p class="muted"><strong>安全前提：</strong>Key 仅限本人自用；向他人分发或转售订阅违反 Anthropic 条款，显著抬高封号风险。</p>
-        <label>备注<input type="text" id="note" maxlength="120" placeholder="例如：工作笔记本"></label>
-        <label>每分钟请求上限<input type="number" id="rpm" min="0" max="600" step="1" value="0" required><small>设为 0 时不限频。</small></label>
-        <label id="budget-field" hidden>累计额度（美元）<input type="number" id="budget" min="0" max="1000000" step="0.01" placeholder="留空不限额" disabled><small id="budget-detail">从额度扣除估算费用。余额用完后暂停新请求。</small></label>
-        <div class="key-policy-fields">
-          <label><span id="model-policy-label">模型管理</span><select id="model-policy" aria-labelledby="model-policy-label"><option value="all">全部模型（网关提供）</option><option value="selected">仅允许所选模型</option></select></label>
-          <label><span id="expiry-policy-label">失效时间</span><select id="expiry-policy" aria-labelledby="expiry-policy-label"><option value="never">永不过期</option><option value="scheduled">指定时间</option></select></label>
-          <label id="backend-field" hidden><span id="backend-policy-label">对话后端</span><select id="backend-policy" aria-labelledby="backend-policy-label"><option value="">跟随网关默认</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select><small>CloudCLI：任务交远端执行，旧行为。忠实代理：提示词/工具/历史透传、工具在本机执行，更还原原版。切换后新对话生效。</small></label>
-        </div>
-        <div id="model-picker" hidden>
-          <div class="model-picker-status"><p id="model-status" class="muted" role="status"></p><button id="reload-models" type="button" hidden>重试</button></div>
-          <div id="allowed-models" class="model-options" role="group" aria-label="允许使用的模型"></div>
-          <small>「Default」「Best」等自动选项由 CloudCLI 决定实际使用的模型。</small>
-        </div>
-        <label id="expiry-field" hidden>到期日期与时间<input id="key-expiry" type="datetime-local" max="9999-12-31T23:59" disabled required><small>按本机时区显示，到期后停止接受新请求。</small></label>
-        <div id="desktop-policy" hidden>
-          <label><span><input id="developer-mode" type="checkbox"> 开发者模式（自用建议打开）</span><small>用此 Key 打开桌面 Code 时，同步 CloudCLI 网页历史。</small></label>
-          <label id="raw-messages-field" hidden><span><input id="raw-messages" type="checkbox"> 跳过网关附加提示词（不建议打开）</span><small>省略网关附加的工作环境与设备说明。</small></label>
-        </div>
-        <p id="desktop-policy-hint" class="muted" hidden></p>
-        <details id="project-settings" hidden>
-          <summary>绑定 CloudCLI 项目</summary>
-          <p><small>在 Windows 或 Mac 的 Code 里选择对应文件夹后，新会话会进入网页上的原项目。此设置需要已配对的桌面设备。</small></p>
-          <p id="project-status" class="muted" role="status" hidden></p>
-          <div id="project-bindings"></div>
-          <button id="add-project" type="button" hidden>添加项目绑定</button>
-          <button id="reload-projects" type="button" hidden>重试</button>
-        </details>
-        <p id="key-policy-upgrade" class="muted" hidden>请先在 Safe Code 的「网关设置」升级 VPS 网关，以设置模型权限和失效时间。</p>
-        <small id="premium-key-notice" hidden></small>
+        <section class="form-section" aria-labelledby="key-section-basic">
+          <h3 class="form-section-title" id="key-section-basic">基本信息</h3>
+          <label>备注<input type="text" id="note" maxlength="120" placeholder="例如：工作笔记本"></label>
+          <div class="form-row">
+            <label>每分钟请求上限<input type="number" id="rpm" min="0" max="600" step="1" value="0" required><small>设为 0 时不限频。</small></label>
+            <label id="budget-field" hidden>累计额度（美元）<input type="number" id="budget" min="0" max="1000000" step="0.01" placeholder="留空不限额" disabled><small id="budget-detail">从额度扣除估算费用。余额用完后暂停新请求。</small></label>
+          </div>
+        </section>
+        <section class="form-section" aria-labelledby="key-section-scope">
+          <h3 class="form-section-title" id="key-section-scope">使用范围</h3>
+          <div class="key-policy-fields form-row">
+            <label><span id="model-policy-label">模型管理</span><select id="model-policy" aria-labelledby="model-policy-label"><option value="all">全部模型（网关提供）</option><option value="selected">仅允许所选模型</option></select></label>
+            <label><span id="expiry-policy-label">失效时间</span><select id="expiry-policy" aria-labelledby="expiry-policy-label"><option value="never">永不过期</option><option value="scheduled">指定时间</option></select></label>
+            <label id="backend-field" hidden><span id="backend-policy-label">对话后端</span><select id="backend-policy" aria-labelledby="backend-policy-label"><option value="">跟随网关默认</option><option value="cloudcli">CloudCLI 任务转发</option><option value="faithful">忠实代理（还原原版）</option></select><small>CloudCLI：任务交远端执行，旧行为。忠实代理：提示词/工具/历史透传、工具在本机执行，更还原原版。切换后新对话生效。</small></label>
+          </div>
+          <div id="model-picker" hidden>
+            <div class="model-picker-status"><p id="model-status" class="muted" role="status"></p><button id="reload-models" type="button" hidden>重试</button></div>
+            <div id="allowed-models" class="model-options" role="group" aria-label="允许使用的模型"></div>
+            <small>「Default」「Best」等自动选项由 CloudCLI 决定实际使用的模型。</small>
+          </div>
+          <label id="expiry-field" hidden>到期日期与时间<input id="key-expiry" type="datetime-local" max="9999-12-31T23:59" disabled required><small>按本机时区显示，到期后停止接受新请求。</small></label>
+          <p id="key-policy-upgrade" class="form-note" hidden>请先在 Safe Code 的「网关设置」升级 VPS 网关，以设置模型权限和失效时间。</p>
+        </section>
+        <section class="form-section" aria-labelledby="key-section-desktop">
+          <h3 class="form-section-title" id="key-section-desktop">桌面 Code</h3>
+          <div id="desktop-policy" hidden>
+            <label class="option-card"><input id="developer-mode" type="checkbox"><span>开发者模式（自用建议打开）<small>用此 Key 打开桌面 Code 时，同步 CloudCLI 网页历史。</small></span></label>
+            <label id="raw-messages-field" class="option-card" hidden><input id="raw-messages" type="checkbox"><span>跳过网关附加提示词（不建议打开）<small>省略网关附加的工作环境与设备说明。</small></span></label>
+          </div>
+          <p id="desktop-policy-hint" class="form-note" hidden></p>
+          <details id="project-settings" hidden>
+            <summary>绑定 CloudCLI 项目</summary>
+            <p><small>在 Windows 或 Mac 的 Code 里选择对应文件夹后，新会话会进入网页上的原项目。此设置需要已配对的桌面设备。</small></p>
+            <p id="project-status" class="muted" role="status" hidden></p>
+            <div id="project-bindings"></div>
+            <button id="add-project" type="button" hidden>添加项目绑定</button>
+            <button id="reload-projects" type="button" hidden>重试</button>
+          </details>
+        </section>
+        <small id="premium-key-notice" class="form-note" hidden></small>
         <div id="activation-field" class="activation-field" hidden>
           <div class="activation-heading">
             <label for="activation-code">激活码</label>

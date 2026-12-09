@@ -42,6 +42,8 @@ def deployment_error_text(error):
 LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','ssh','cloud','mount_install','safe_code_api_repair'}
 CLOUD_USAGE_SOURCE='https://github.com/HandyS11/cloudcli-plugin-claude-usage.git'
 CLOUD_USAGE_COMMIT='34629981900442cf706b5f471131d98e14710b7c'
+CLOUD_USAGE_ARCHIVE='https://codeload.github.com/HandyS11/cloudcli-plugin-claude-usage/tar.gz/'+CLOUD_USAGE_COMMIT
+CLOUD_USAGE_ARCHIVE_SHA256='87e3fce0295f5cfba25232f101268f80f7664c6d5bf75cb0853e7d6ed979c1aa'
 CLOUDCLI_ENTRYPOINT=Path('node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
 CLOUDCLI_LEGACY_MEMORY_LIMIT='\nMemoryMax=1G\n'
 CLOUDCLI_MEMORY_RELOAD_TIMEOUT=120
@@ -178,7 +180,7 @@ if operation=='cloud_onboarding':
     finally:connection.close()
     sys.exit(0)
 if operation=='cloud_usage_plugin':
-    import re,subprocess,tempfile
+    import hashlib,io,shutil,subprocess,tarfile,urllib.request
     if relative!=pathlib.Path('.claude-code-ui/plugins/claude-usage') or not re.fullmatch('[0-9a-f]{40}',request['commit']):
         raise ValueError('Claude Usage 插件安装参数无效。')
     plugins=target.parent
@@ -210,13 +212,37 @@ if operation=='cloud_usage_plugin':
 
         command('/usr/bin/git','-c','core.hooksPath=/dev/null','init','-q','-b','main')
         command('/usr/bin/git','remote','add','origin',request['source'])
-        command('/usr/bin/git','-c','core.hooksPath=/dev/null','fetch','-q','--no-tags','--depth=1',
-                'origin',request['commit'],timeout=40)
-        if command('/usr/bin/git','rev-parse','FETCH_HEAD')!=request['commit']:
-            raise ValueError('Claude Usage 插件版本校验失败。')
-        command('/usr/bin/git','-c','core.hooksPath=/dev/null','reset','-q','--hard','FETCH_HEAD')
-        command('/usr/bin/git','config','branch.main.remote','origin')
-        command('/usr/bin/git','config','branch.main.merge','refs/heads/main')
+        try:
+            command('/usr/bin/git','-c','core.hooksPath=/dev/null','fetch','-q','--no-tags','--depth=1',
+                    'origin',request['commit'],timeout=40)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            # Some VPS networks can reach GitHub's archives but not the Git service.
+            maximum_size=4*1024*1024
+            with urllib.request.urlopen(request['archive'],timeout=20) as response:
+                data=response.read(maximum_size+1)
+            if len(data)>maximum_size or hashlib.sha256(data).hexdigest()!=request['archiveSha256']:
+                raise ValueError('Claude Usage 插件归档校验失败。')
+            shutil.rmtree(stage/'.git')
+            prefix='cloudcli-plugin-claude-usage-'+request['commit']
+            with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as archive:
+                for member in archive:
+                    path=pathlib.PurePosixPath(member.name)
+                    if not path.parts or path.parts[0]!=prefix or '..' in path.parts:
+                        raise ValueError('Claude Usage 插件归档目录无效。')
+                    if member.isdir():
+                        continue
+                    if not member.isfile() or len(path.parts)<2:
+                        raise ValueError('Claude Usage 插件归档包含无效文件。')
+                    destination=stage.joinpath(*path.parts[1:])
+                    destination.parent.mkdir(parents=True,exist_ok=True)
+                    with archive.extractfile(member) as source, destination.open('xb') as output:
+                        shutil.copyfileobj(source,output)
+        else:
+            if command('/usr/bin/git','rev-parse','FETCH_HEAD')!=request['commit']:
+                raise ValueError('Claude Usage 插件版本校验失败。')
+            command('/usr/bin/git','-c','core.hooksPath=/dev/null','reset','-q','--hard','FETCH_HEAD')
+            command('/usr/bin/git','config','branch.main.remote','origin')
+            command('/usr/bin/git','config','branch.main.merge','refs/heads/main')
         command(str(tools/'npm'),'ci','--include=dev','--ignore-scripts','--no-audit','--no-fund',timeout=70)
         command(str(tools/'node'),str(stage/'node_modules/typescript/bin/tsc'),'-p','tsconfig.json',timeout=24)
         manifest=json.loads((stage/'manifest.json').read_text(encoding='utf-8'))
@@ -1218,7 +1244,8 @@ def wait_for_cloudcli_start(port=3001):
 def install_cloud_usage_plugin(node_root):
     try:
         result=user_files('cloud_usage_plugin','.claude-code-ui/plugins/claude-usage',
-                          source=CLOUD_USAGE_SOURCE,commit=CLOUD_USAGE_COMMIT,node=str(node_root))
+                          source=CLOUD_USAGE_SOURCE,commit=CLOUD_USAGE_COMMIT,node=str(node_root),
+                          archive=CLOUD_USAGE_ARCHIVE,archiveSha256=CLOUD_USAGE_ARCHIVE_SHA256)
         if result.stdout.strip()=='installed':
             log('已安装 Claude Usage 插件，登录 Claude 订阅账户后可查询额度。')
     except (OSError,RuntimeError,subprocess.SubprocessError):
@@ -2269,6 +2296,10 @@ def install_safe_code_api(entry, command, options, work_python):
                             pass
                     if not authorization_only:
                         migrate_default_cloudcli_memory_limit(entry)
+                        if upgrading and CLOUD_UNIT.is_file():
+                            # CloudCLI scans its plugin directory on demand. The existing
+                            # installer leaves installed plugins and their settings alone.
+                            install_cloud_usage_plugin(NODE_ROOT)
                     return state
                 if upgrading:
                     try:

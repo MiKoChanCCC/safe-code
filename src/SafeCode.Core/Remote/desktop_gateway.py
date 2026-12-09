@@ -953,6 +953,8 @@ def history_prefixes(messages):
 
 
 DESKTOP_INTERRUPTIONS = frozenset(('[Request interrupted by user]', '[Request interrupted by user for tool use]'))
+CLOSED_QUESTION_WAIT = '原追问仍在关闭，请稍后重试。'
+DESKTOP_ANSWER_RETRY = frozenset(('继续', 'continue', 'try again'))
 
 
 def recovery_transcript(history, attachments=None):
@@ -1051,6 +1053,38 @@ def desktop_assistant_text(message):
     if any(item.get('type') != 'text' or not isinstance(item.get('text'), str) for item in visible):
         return None
     return ''.join(item['text'] for item in visible)
+
+
+def desktop_question_retry(messages):
+    """Recognize typed text at an issued card, with an optional local answer and error."""
+    if len(messages) < 2:
+        return None
+    latest = blocks(messages[-1].get('content'))
+    text = [value for part in latest if part.get('type') == 'text'
+            and (value := SYSTEM_REMINDER.sub('', part['text']).strip())]
+    if not text or any(part.get('type') not in ('text', 'tool_result') for part in latest):
+        return None
+    index = len(messages)-2
+    if desktop_assistant_text(messages[index]) in ('API Error: 409 '+CLOSED_QUESTION_WAIT, 'No response requested.'):
+        index -= 1
+    answered = []
+    if index >= 0 and messages[index]['role'] == 'user':
+        answer = list(visible_history(messages[index:index+1]))
+        answered = answer[0]['content'] if answer else []
+        index -= 1
+    if index < 0 or messages[index]['role'] != 'assistant':
+        return None
+    cards = [part['id'] for part in blocks(messages[index]['content'])
+             if part.get('type') == 'tool_use' and part.get('name') == 'AskUserQuestion'
+             and isinstance(part.get('id'), str)]
+    if len(cards) != 1:
+        return None
+    answers = answered + [part for part in latest if part.get('type') == 'tool_result']
+    if len(answers) > 1 or any(part.get('type') != 'tool_result' or part.get('tool_use_id') != cards[0]
+                               for part in answers):
+        return None
+    original_retry = bool(answers and len(text) == 1 and text[0].casefold() in DESKTOP_ANSWER_RETRY)
+    return cards[0], index+1, original_retry
 
 
 def split_desktop_interruptions(messages):
@@ -3119,6 +3153,8 @@ class CloudCliBackend:
             db.execute('CREATE TABLE IF NOT EXISTS question_receipts (scope TEXT PRIMARY KEY, history TEXT NOT NULL, '
                        'card TEXT NOT NULL, session TEXT NOT NULL, model TEXT NOT NULL, project TEXT NOT NULL, '
                        'workspace TEXT, created REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS desktop_question_repairs (scope TEXT NOT NULL, '
+                       'trigger TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY (scope,trigger))')
             db.execute('CREATE TABLE IF NOT EXISTS session_state (scope TEXT NOT NULL, session TEXT NOT NULL, '
                        'model TEXT NOT NULL, tip_anchor TEXT, updated REAL NOT NULL, PRIMARY KEY (scope, session))')
             db.execute('CREATE TABLE IF NOT EXISTS edit_turns (scope TEXT NOT NULL, session TEXT NOT NULL, '
@@ -4500,9 +4536,141 @@ class CloudCliBackend:
         if history not in histories or (card is not None and card != issued_card):
             return None
         if any(not isinstance(entry, dict) or entry.get('sessionId') == session for entry in self.running_sessions()):
-            raise CloudCliError('原追问仍在关闭，请稍后重试。', 409,
+            raise CloudCliError(CLOSED_QUESTION_WAIT, 409,
                                 route_reason='question_closing')
         return session, project, workspace, model, None
+
+    def closed_question_tail(self, session, project, issued):
+        if not CLOUDCLI_SESSION_ID.fullmatch(session):
+            raise CloudCliHistoryMismatch('原网页会话标识无效，请核对原会话。', 409)
+        self.require_idle_branch_source(session)
+        response = self.web_request('GET', f'/api/providers/sessions/{session}', timeout=5)
+        source = response.get('data') if isinstance(response, dict) else None
+        if (not isinstance(source, dict) or source.get('sessionId') != session
+                or source.get('provider') != 'claude' or source.get('isArchived') is not False
+                or not isinstance(source.get('project'), dict) or source['project'].get('fullPath') != project):
+            raise CloudCliHistoryMismatch('原网页会话的项目已变更，请核对原会话后再试。', 409)
+
+        after = round(issued*1000)
+        texts, size = [], 0
+        for rows, _ in self.history_pages(session, 10):
+            for row in reversed(rows):
+                if not isinstance(row, dict) or row.get('sessionId') != session:
+                    raise CloudCliHistoryMismatch('暂时无法核实原网页会话的历史，请稍后重试。', 409)
+                if row.get('kind') != 'text' or row.get('parentToolUseId'):
+                    continue
+                value = row.get('content')
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                seen = self.history_timestamp(row)
+                if seen is None:
+                    raise CloudCliHistoryMismatch('原网页会话的消息缺少时间，请重新打开原会话。', 409)
+                if row.get('role') == 'user':
+                    if (value.lstrip().startswith('<task-notification>')
+                            or not SYSTEM_REMINDER.sub('', value).strip()):
+                        continue
+                    if seen > after:
+                        raise CloudCliHistoryMismatch('网页端在中断后已开始另一轮任务，请核对原会话再继续。', 409,
+                                                      route_reason='question_source_advanced')
+                    anchor = row.get('transcriptAnchorId')
+                    if texts and isinstance(anchor, str) and CLOUDCLI_SESSION_ID.fullmatch(anchor):
+                        self.require_idle_branch_source(session)
+                        return anchor, '\n\n'.join(reversed(texts))
+                    break
+                if (seen > after and row.get('role') == 'assistant'
+                        and not (row.get('isApiErrorMessage') or row.get('is_api_error_message'))):
+                    size += len(value.encode())
+                    if size > 2 * 1024 * 1024:
+                        raise CloudCliError('待补齐的网页回复超出容量，请在原网页会话查看。', 413)
+                    texts.append(value)
+            else:
+                continue
+            break
+        raise CloudCliHistoryMismatch('暂未读到可核实的原网页回复，请稍后在原桌面对话再发送一次。', 409,
+                                      route_reason='question_reply_unavailable')
+
+    def recover_closed_question(self, data, messages, namespace, scope, check_model):
+        if not scope or not self.config.get('desktopQuestions'):
+            return None
+        retry = desktop_question_retry(messages)
+        if retry is None:
+            return None
+        card, end, original_retry = retry
+        with closing(sqlite3.connect(self.path)) as db:
+            receipt = db.execute('SELECT history,session,model,project,workspace,created FROM question_receipts '
+                                 'WHERE scope=? AND card=? AND created>=?',
+                                 (namespace,card,time.time()-30*86400)).fetchone()
+            if not receipt:
+                if db.execute('SELECT 1 FROM desktop_question_repairs WHERE scope=? AND card=? LIMIT 1',
+                              (namespace,card)).fetchone():
+                    raise CloudCliHistoryMismatch('原回复已补齐，请从最新的桌面对话记录继续。', 409)
+                return None
+        expected, session, model, project, workspace, issued = receipt
+        with (self.conversation_slot(namespace), self.configuration_lock(),
+              closing(sqlite3.connect(self.path)) as db, db):
+            if namespace in self.paused_turns:
+                return None
+            if expected != history_signature(messages[:end], 'cloudcli'):
+                raise CloudCliHistoryMismatch('桌面记录与原网页会话的断点不一致，请核对原对话。', 409,
+                                              route_reason='session_unmatched')
+            current = db.execute('SELECT created FROM question_receipts WHERE scope=? AND card=?',
+                                 (namespace,card)).fetchone()
+            if current != (issued,) or db.execute('SELECT 1 FROM sessions WHERE scope=? AND session<>?',
+                                                  (namespace,session)).fetchone():
+                raise CloudCliHistoryMismatch('原桌面对话的绑定已变化，请刷新后再试。', 409)
+            # Preserve the native card-retry notice when no previous live tip was established.
+            if original_retry and not db.execute('SELECT 1 FROM sessions WHERE scope=? AND session=?',
+                                                 (namespace,session)).fetchone():
+                return None
+            if check_model is not None:
+                check_model(model)
+            developer, _ = self.desktop_policy() if self.device and self.desktop_policy is not None else (False,False)
+            imported = self.imported_session(db, namespace, scope, developer)
+            if imported is not None and imported[1] != session:
+                raise CloudCliHistoryMismatch('原网页会话的绑定已变化，请重新同步。', 409)
+            if workspace == '' and not imported and not (developer and any(
+                    row['path'] == project for row in self.managed_projects())):
+                self.bound_project(self.project_bindings() if self.project_bindings is not None else [], saved_path=project)
+            elif workspace and self.device and self.device.get('workspace_machine') and not self.same_session_device(
+                    db, session, self.host_instruction(project, workspace)):
+                raise CloudCliHistoryMismatch('原对话绑定的设备已更换，请用原设备恢复。', 409)
+            diagnostic(stage='session_route', routeReason='closed_question_history_repair')
+            trigger = history_signature(messages, 'cloudcli')
+            identity = 'repair-question:' + namespace + ':' + trigger
+            cached = db.execute('SELECT reply FROM requests WHERE identity=? AND scope=?',
+                                (identity,namespace)).fetchone()
+            if cached and cached[0] is not None:
+                return json.loads(cached[0])
+            anchor, text = self.closed_question_tail(session, project, issued)
+            reply = self.local_reply(data['model'],
+                                     '> **SafeCode** · 已补齐网页回复，本次输入未发送。\n\n'+text)
+            confirmed = history_signature([*messages, reply], 'cloudcli')
+            now = time.time()
+            repaired = db.execute('SELECT 1 FROM desktop_question_repairs WHERE scope=? AND card=? LIMIT 1',
+                                  (namespace,card)).fetchone()
+            if repaired:
+                db.execute('INSERT OR IGNORE INTO sessions VALUES (?,?,?,?)', (namespace,confirmed,session,now))
+            else:
+                self.save_session(db, namespace, expected, session, project, workspace, [confirmed])
+                db.execute('INSERT OR REPLACE INTO session_state VALUES (?,?,?,?,?)',
+                           (namespace,session,model,anchor,now))
+                db.execute('DELETE FROM desktop_followups WHERE scope=?', (namespace,))
+            db.execute('INSERT OR IGNORE INTO desktop_question_repairs VALUES (?,?,?)', (namespace,trigger,card))
+            db.execute('INSERT OR REPLACE INTO requests VALUES (?,?,?,?)',
+                       (identity,namespace,json.dumps(reply,ensure_ascii=False),now))
+            return reply
+
+    @staticmethod
+    def without_repair_triggers(db, namespace, messages):
+        triggers = {row[0] for row in db.execute('SELECT trigger FROM desktop_question_repairs WHERE scope=?',
+                                                (namespace,))}
+        if not triggers:
+            return messages
+        # Only remove text at the recorded position. A later identical user message is a real task.
+        indexes = {index-1 for digest, index in history_prefixes(messages).items() if digest in triggers}
+        return [message if index not in indexes else {'role':'user', 'content':[
+            block for block in blocks(message['content']) if block.get('type') == 'tool_result']}
+                for index, message in enumerate(messages)]
 
     def remember_answer_history(self, namespace, messages, answer, reply, *, legacy_marker):
         # A cached reply can outlive its head. Only link renderings of a checkpoint that still exists.
@@ -4585,7 +4753,7 @@ class CloudCliBackend:
             text = SYSTEM_REMINDER.sub('', part['text']).strip()
             if text:
                 follow_up.append(text)
-        retry = len(follow_up) == 1 and follow_up[0].casefold() in ('继续', 'continue', 'try again')
+        retry = len(follow_up) == 1 and follow_up[0].casefold() in DESKTOP_ANSWER_RETRY
         note = '' if retry else '\n'.join(follow_up)
         expected = history_signature(messages[:-1], 'cloudcli')
         answer = {k: v for k, v in answers[0].items() if k != 'cache_control'}
@@ -5730,6 +5898,9 @@ class CloudCliBackend:
                 raise CloudCliError('找不到与当前桌面对话匹配的待答问题。', 409)
             skip = self.skipped_form_followup(messages, latest)
             if skip is None:
+                repaired = self.recover_closed_question(data, messages, namespace, scope, check_model)
+                if repaired is not None:
+                    return repaired
                 return self.answer(manager, data, messages, latest, namespace, stream, check_model)
             skip_checkpoint = history_signature([*messages[:-1], {'role':'user','content':[latest[0]]}], 'cloudcli')
             skipped_card, latest = skip
@@ -5800,7 +5971,8 @@ class CloudCliBackend:
                 try:
                     receipt = self.compact_checkpoint(db, namespace, before, data['model'])
                     if manager.restore_desktop_history:
-                        extract = portable_history(recovery_transcript(messages[:-1]),12000).replace('<',r'\u003c')
+                        clean = self.without_repair_triggers(db, namespace, messages[:-1])
+                        extract = portable_history(recovery_transcript(clean),12000).replace('<',r'\u003c')
                         block = receipt['content'][0]
                         block['text'] = block['text'].removesuffix('</summary>')+'\n'+extract+'</summary>'
                     return receipt
@@ -5809,7 +5981,7 @@ class CloudCliBackend:
                     # instead of a UUID which only the lost binding could resolve.
                     if not manager.restore_desktop_history:
                         raise
-                    transcript = recovery_transcript(messages[:-1])
+                    transcript = recovery_transcript(self.without_repair_triggers(db, namespace, messages[:-1]))
                     if not transcript:
                         raise
                     excerpt = portable_history(transcript, 24000).replace('<',r'\u003c')
@@ -5819,6 +5991,10 @@ class CloudCliBackend:
                                 route_reason='permission_mode_missing')
         if chat_mode and not web_account:
             raise CloudCliError('此网关尚未配置 CloudCLI 网页账户授权，无法使用截图、附件或计划模式。请让签发这把 Key 的管理员在 Safe Code「公网网关 → 网关设置」中选择「补录 CloudCLI 网页授权」，完成后回到原对话重试。', 400)
+        if retry_session is None and not stopped_requests:
+            repaired = self.recover_closed_question(data, messages, namespace, scope, check_model)
+            if repaired is not None:
+                return repaired
         forwarded_task = (manager.review_prompt(dispatch_task)
                           if dispatch_task and manager.review_prompt is not None else dispatch_task)
         payload = {'provider': 'claude', 'message': forwarded_task if raw else forwarded_task or 'Please review the attached files.',
@@ -6112,12 +6288,13 @@ class CloudCliBackend:
                     recovery_note = '设备配对已更换，已在当前设备连接上接续桌面历史'
                 if restore_from and saved:
                     recovery_note = '已将另一网关的后续内容带入当前 CloudCLI 原会话'
+                portable_messages = self.without_repair_triggers(db, namespace, messages[:-1])
                 def prepare_message(start):
                     nonlocal recovery_note
                     user_task = forwarded_task
                     if start is not None:
                         archive = attachments if self.config.get('desktopQuestions') else None
-                        transcript, source = recovery_context(messages[start:-1], archive, context_1m)
+                        transcript, source = recovery_context(portable_messages[start:], archive, context_1m)
                         if source:
                             recovery_note += '。'+RECOVERY_STATUS[source]
                         if compact_context and re.fullmatch(r'Continue the existing CloudCLI conversation\. SafeCode checkpoint [a-f0-9]{32}\.',compact_context.strip()):
