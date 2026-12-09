@@ -260,7 +260,7 @@ class CloudCLIStreamTests(unittest.TestCase):
             batch = json.loads(payload)
             batches.append(batch)
             self.assertEqual(policy, review_module.ANSWER_LINES_TRANSLATION_POLICY)
-            self.assertEqual(options, {'translate':True, 'timeout':5})
+            self.assertEqual(options, {'translate':True, 'timeout':5 if len(batches)<=2 else 4})
             self.assertNotIn('printf', payload)
             self.assertNotIn('/ticket/status', payload)
             if len(batches) > 1:
@@ -279,13 +279,62 @@ class CloudCLIStreamTests(unittest.TestCase):
                     lines[index] = '保留这段续行。'
             return json.dumps({'lines':lines})
 
-        with patch.object(reviewer, 'deepseek_response', side_effect=provider):
+        with (patch.object(reviewer, 'deepseek_response', side_effect=provider),
+              self.assertLogs(review_module.__name__, 'WARNING') as logged):
             translated = reviewer.translate_answer('fixture', source)
-        self.assertEqual(len(batches), 2)
+        self.assertEqual(len(batches), 3)
+        self.assertNotIn('0', batches[2])
+        self.assertNotIn('1', batches[2])
+        self.assertIn('2', batches[2])
+        self.assertIn('reason=timeout', logged.output[0])
         expected = (source.replace('# What it does:', '# 功能')
                           .replace('- For 鲸鲸, check `/tickets/`.', '- 请 鲸鲸 检查 `/tickets/`。')
                           .replace('Keep this continuation.', '保留这段续行。'))
         self.assertEqual(translated, expected)
+
+    def test_short_mixed_markdown_retries_only_the_line_rejected_by_literal_validation(self):
+        reviewer = object.__new__(review_module.PromptReviewer)
+        source = ('**Test results:**\r\n'
+                  '- **托盘:** The restart keeps the active view.\r\n'
+                  '- Open `/tmp/example` to see the report.  ')
+        calls = []
+
+        def provider(_key, payload, policy, **options):
+            self.assertEqual(policy, review_module.ANSWER_LINES_TRANSLATION_POLICY)
+            batch = json.loads(payload)
+            calls.append(batch)
+            if len(calls) == 1:
+                self.assertEqual(set(batch), {'0','1','2'})
+                self.assertEqual(options['timeout'],10)
+                prefix, name = review_module.ANSWER_PLACEHOLDER.findall(batch['1'])
+                return json.dumps({'lines':{'0':'**测试结果：**', '1':f'{prefix}**{name}**：重启后继续显示原有视图。',
+                                            '2':'打开报告。'}})
+            self.assertEqual(set(batch), {'2'})
+            self.assertEqual(options['timeout'],4)
+            prefix, path = review_module.ANSWER_PLACEHOLDER.findall(batch['2'])
+            return json.dumps({'lines':{'2':f'{prefix}打开 {path} 查看报告。'}})
+
+        with patch.object(reviewer,'deepseek_response',side_effect=provider):
+            self.assertEqual(reviewer.translate_answer('fixture',source),
+                             '**测试结果：**\r\n'
+                             '- **托盘**：重启后继续显示原有视图。\r\n'
+                             '- 打开 `/tmp/example` 查看报告。  ')
+        self.assertEqual(len(calls),2)
+
+    def test_single_paragraph_uses_the_bounded_line_retry_after_a_timeout(self):
+        reviewer = object.__new__(review_module.PromptReviewer)
+        source = 'Read `README.md` before updating.'
+
+        def provider(_key, payload, policy, **options):
+            if policy == review_module.ANSWER_TRANSLATION_POLICY:
+                raise TimeoutError
+            self.assertEqual(options['timeout'],4)
+            literal, = review_module.ANSWER_PLACEHOLDER.findall(json.loads(payload)['0'])
+            return json.dumps({'lines':{'0':f'更新前先阅读 {literal}。'}})
+
+        with patch.object(reviewer,'deepseek_response',side_effect=provider) as deepseek:
+            self.assertEqual(reviewer.translate_answer('fixture',source),'更新前先阅读 `README.md`。')
+            self.assertEqual(deepseek.call_count,2)
 
     def test_question_translation_batches_visible_fields_and_preserves_literals(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -3092,13 +3141,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertTrue(public_gateway.PromptReviewer(state, None).status()['answer_translation'])
             source = 'Run `git status` to continue.\n\n```sh\necho hello\n```\n已经是中文。'
             self.cloud.reply = (200, cloud_turn(source))
-            translated = '运行 [[SC_LITERAL_0]] 后继续。[[SC_LITERAL_1]][[SC_LITERAL_2]][[SC_LITERAL_3]][[SC_LITERAL_4]][[SC_LITERAL_5]]'
+            translated = '运行 [[SC_LITERAL_0]] 后继续。'
             expected = '运行 `git status` 后继续。\n\n```sh\necho hello\n```\n已经是中文。'
 
-            def translation_response(text):
-                return json.dumps({'choices': [{'message': {'content': json.dumps({'chinese': text})}}]}).encode()
+            def translation_response(**fields):
+                return json.dumps({'choices': [{'message': {'content': json.dumps(fields)}}]}).encode()
 
-            upstream.read.return_value = translation_response(translated)
+            upstream.read.return_value = translation_response(lines={'0': translated})
             status, answer = request(conversation('请用普通模式回答。'))
             self.assertEqual(status, 200)
             self.assertIn(expected, ''.join(part.get('text', '') for part in answer['content']))
@@ -3109,7 +3158,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertNotIn('echo hello', sent['messages'][1]['content'])
             self.assertNotIn('请用普通模式回答', sent['messages'][1]['content'])
             first_paragraph, separator, _ = source.partition('\n\n')
-            upstream.read.return_value = translation_response('运行 [[SC_LITERAL_0]] 后继续。')
+            upstream.read.return_value = translation_response(chinese=translated)
             for insert_at, early_ack in ((2, True), (1, False)):
                 with self.subTest(early_ack=early_ack):
                     messages = cloud_turn(source)
@@ -3127,7 +3176,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertEqual(text.count('> **SafeCode** · 已接收任务'), int(early_ack))
                     self.assertIn('event: message_stop', events)
 
-            upstream.read.return_value = translation_response('缺少保留内容，应显示原文。')
+            upstream.read.return_value = translation_response(lines={'0':'缺少保留内容，应显示原文。'})
             status, answer = request(conversation('请测试无效翻译。'))
             self.assertEqual(status, 200)
             self.assertIn(source, ''.join(part.get('text', '') for part in answer['content']))
